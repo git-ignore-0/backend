@@ -3,12 +3,21 @@ from decimal import Decimal
 from django.utils.text import slugify
 from rest_framework import serializers
 
+from commerce.inventory import MAX_INVENTORY_WIRE_QUANTITY
+from commerce.models import (
+    MAX_STORE_ORDER_AMOUNT_VND,
+    STORE_CHECKOUT_MAX_LINES,
+    STORE_CHECKOUT_MAX_QUANTITY,
+    STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
+    ProductStatus,
+)
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from members.administrative_units import province_exists, ward_choices
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
 MAX_POSITIVE_INTEGER = 2_147_483_647
 MAX_POSITIVE_BIG_INTEGER = 9_223_372_036_854_775_807
+ADMIN_ORDER_KINDS = ("new", "historical")
 
 
 class StrictBooleanField(serializers.BooleanField):
@@ -199,13 +208,55 @@ class ProductWriteSerializer(StrictSerializer):
         return validate_unique_locales(value)
 
 
+class ProductCreateSerializer(ProductWriteSerializer):
+    idempotency_key = serializers.UUIDField(required=False)
+
+
+class ProductUpdateSerializer(ProductWriteSerializer):
+    version = serializers.IntegerField(min_value=1, required=False)
+
+
+class ProductVersionSerializer(StrictSerializer):
+    version = serializers.IntegerField(min_value=1, required=False)
+
+
+class ProductTransitionSerializer(ProductVersionSerializer):
+    target_status = serializers.ChoiceField(choices=ProductStatus.choices)
+    expected_status = serializers.ChoiceField(choices=ProductStatus.choices)
+
+
+class AdminCreationQuerySerializer(StrictSerializer):
+    creation_key = serializers.UUIDField()
+
+
 class ProductQuerySerializer(StrictSerializer):
     search = serializers.CharField(max_length=200, allow_blank=True, required=False, default="")
     category_id = serializers.UUIDField(required=False)
     is_active = serializers.BooleanField(required=False)
     is_published = serializers.BooleanField(required=False)
+    status = serializers.ChoiceField(choices=ProductStatus.choices, required=False)
     csa_eligible = serializers.BooleanField(required=False)
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
+    order_kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS, required=False)
+    product_ids = serializers.CharField(
+        max_length=37 * STORE_CHECKOUT_MAX_LINES - 1, required=False
+    )
+
+    def validate_product_ids(self, value):
+        ids = serializers.ListField(
+            child=serializers.UUIDField(),
+            max_length=STORE_CHECKOUT_MAX_LINES,
+        ).run_validation(value.split(","))
+        if len(ids) != len(set(ids)):
+            raise serializers.ValidationError("Product IDs must be unique.")
+        return ids
+
+    def validate(self, attrs):
+        if "status" in attrs and {"is_active", "is_published"} & attrs.keys():
+            raise serializers.ValidationError({"status": "Use one status filter format."})
+        if "product_ids" in attrs and "order_kind" not in attrs:
+            raise serializers.ValidationError({"product_ids": "Requires an order kind."})
+        return attrs
 
 
 class PublicStoreLocaleSerializer(StrictSerializer):
@@ -237,15 +288,25 @@ class PublicStoreProductQuerySerializer(PublicStoreLocaleSerializer):
         return attrs
 
 
+class StoreExpectedAvailabilityField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        quantity = super().to_internal_value(data)
+        # Keep historical coercions for old requests. Expanded availability must be a JSON
+        # integer, so a float rounded by the JSON decoder cannot match the current stock.
+        if quantity > MAX_POSITIVE_INTEGER and type(data) is not int:
+            self.fail("invalid")
+        return quantity
+
+
 class StoreCheckoutLineSerializer(StrictSerializer):
     product_id = serializers.UUIDField()
-    quantity = serializers.IntegerField(min_value=1, max_value=999)
+    quantity = serializers.IntegerField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
     use_quota = serializers.BooleanField()
     expected_unit_price_vnd = serializers.IntegerField(
         min_value=1, max_value=MAX_POSITIVE_BIG_INTEGER
     )
-    expected_available_quantity = serializers.IntegerField(
-        min_value=0, max_value=MAX_POSITIVE_INTEGER
+    expected_available_quantity = StoreExpectedAvailabilityField(
+        min_value=0, max_value=MAX_INVENTORY_WIRE_QUANTITY
     )
     expected_quota_quantity = serializers.IntegerField(min_value=0, max_value=999)
 
@@ -256,7 +317,7 @@ class StoreGuestAddressSerializer(ShippingAddressSerializer):
 
 class StoreVoucherLineSerializer(StrictSerializer):
     product_id = serializers.UUIDField()
-    quantity = serializers.IntegerField(min_value=1, max_value=999)
+    quantity = serializers.IntegerField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
     use_quota = serializers.BooleanField()
 
 
@@ -265,7 +326,9 @@ class StoreQuoteSerializer(StrictSerializer):
     guest = StoreGuestAddressSerializer(required=False)
     coupon_code = serializers.CharField(max_length=64, trim_whitespace=True, required=False)
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
-    lines = StoreVoucherLineSerializer(many=True, allow_empty=False, max_length=50)
+    lines = StoreVoucherLineSerializer(
+        many=True, allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
+    )
 
 
 class StoreVoucherPreviewSerializer(StoreQuoteSerializer):
@@ -278,7 +341,9 @@ class StoreCheckoutSerializer(StrictSerializer):
     expected_voucher_quote = serializers.CharField(max_length=64, required=False)
     idempotency_key = serializers.UUIDField()
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
-    lines = StoreCheckoutLineSerializer(many=True, allow_empty=False, max_length=50)
+    lines = StoreCheckoutLineSerializer(
+        many=True, allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
+    )
     guest = StoreGuestAddressSerializer(required=False)
     expected_shipping_fee_vnd = serializers.IntegerField(
         min_value=0, max_value=MAX_POSITIVE_BIG_INTEGER
@@ -288,6 +353,64 @@ class StoreCheckoutSerializer(StrictSerializer):
     shipping_address_version = serializers.RegexField(
         r"\A[a-f0-9]{64}\Z", max_length=64, required=False, trim_whitespace=False
     )
+
+
+class StoreOrderQuantityField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if type(data) is not int:
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class StoreOrderMoneyField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if type(data) is not int and not (
+            isinstance(data, str) and data.isascii() and data.isdecimal()
+        ):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class AdminStoreOrderLineSerializer(StrictSerializer):
+    product_id = serializers.UUIDField()
+    quantity = StoreOrderQuantityField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
+    unit_price_vnd = StoreOrderMoneyField(
+        min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
+    )
+
+
+class AdminStoreOrderQuoteSerializer(StrictSerializer):
+    kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS)
+    buyer_user_id = serializers.UUIDField(required=False)
+    guest = StoreGuestAddressSerializer(required=False)
+    delivery_date = serializers.DateField()
+    locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
+    include_line_snapshot = serializers.BooleanField(required=False)
+    lines = AdminStoreOrderLineSerializer(
+        many=True, allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
+    )
+    shipping_fee_vnd = StoreOrderMoneyField(
+        min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
+    )
+
+    def validate(self, attrs):
+        if ("buyer_user_id" in attrs) == ("guest" in attrs):
+            raise serializers.ValidationError("Provide exactly one of buyer_user_id or guest.")
+        historical = attrs["kind"] == "historical"
+        if ("shipping_fee_vnd" in attrs) != historical:
+            raise serializers.ValidationError(
+                {"shipping_fee_vnd": "Required for historical orders only."}
+            )
+        if any(("unit_price_vnd" in line) != historical for line in attrs["lines"]):
+            raise serializers.ValidationError(
+                {"lines": "Every line must include unit_price_vnd for historical orders only."}
+            )
+        return attrs
+
+
+class AdminStoreOrderCreateSerializer(AdminStoreOrderQuoteSerializer):
+    idempotency_key = serializers.UUIDField()
+    confirmation = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
 
 
 class StoreOrderAccessSerializer(StrictSerializer):
@@ -314,18 +437,36 @@ class StoreRefundRequestAccessSerializer(StoreOrderAccessSerializer):
 class StoreAllocationSerializer(StrictSerializer):
     line_id = serializers.UUIDField()
     batch_id = serializers.UUIDField()
-    quantity = serializers.IntegerField(min_value=1, max_value=999999)
+    quantity = serializers.IntegerField(min_value=1, max_value=STORE_LEGACY_ALLOCATION_MAX_QUANTITY)
+
+
+class StoreApprovalSourceSerializer(StrictSerializer):
+    line_id = serializers.UUIDField()
+    farm_id = serializers.UUIDField()
 
 
 class StoreApproveSerializer(StrictSerializer):
     idempotency_key = serializers.UUIDField()
-    allocations = StoreAllocationSerializer(many=True, allow_empty=False)
+    allocations = StoreAllocationSerializer(many=True, allow_empty=False, required=False)
+    sources = StoreApprovalSourceSerializer(
+        many=True, allow_empty=False, max_length=100, required=False
+    )
 
     def validate_allocations(self, value):
         pairs = [(item["line_id"], item["batch_id"]) for item in value]
         if len(pairs) != len(set(pairs)):
             raise serializers.ValidationError("Each line and batch pair may appear only once.")
         return value
+
+    def validate_sources(self, value):
+        if len(value) != len({item["line_id"] for item in value}):
+            raise serializers.ValidationError("Each line may appear only once.")
+        return value
+
+    def validate(self, attrs):
+        if ("sources" in attrs) == ("allocations" in attrs):
+            raise serializers.ValidationError("Provide exactly one of sources or allocations.")
+        return attrs
 
 
 class StoreOrderQuerySerializer(StrictSerializer):

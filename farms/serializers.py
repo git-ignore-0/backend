@@ -1,11 +1,39 @@
-from django.utils import timezone
 from rest_framework import serializers
 
+from commerce.models import ProductStatus
 from commerce.serializers import StrictSerializer
+from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from content.models import TRACKER_FARM_MAX_PHOTOS, TRACKER_SIGNUP_COUNT_MAX
 
 
+class JSONUUIDField(serializers.UUIDField):
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid", value=data)
+        return super().to_internal_value(data)
+
+
+class JSONIntegerField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        # DRF also accepts strings and integral decimals such as 1.0.
+        if type(data) is not int:
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
 class FarmWriteSerializer(StrictSerializer):
+    contact_phone = serializers.CharField(
+        max_length=13, required=False, allow_blank=True, default=""
+    )
+
+    def validate_contact_phone(self, value):
+        if not value:
+            return ""
+        try:
+            return normalize_vietnam_phone(value)
+        except InvalidPhoneNumber as error:
+            raise serializers.ValidationError(str(error)) from error
+
     name_en = serializers.CharField(max_length=240)
     name_vi = serializers.CharField(max_length=240)
     location_en = serializers.CharField(max_length=240)
@@ -54,19 +82,43 @@ class StockBatchWriteSerializer(StrictSerializer):
     end_date = serializers.DateField()
     quantity_units = serializers.IntegerField(min_value=1, max_value=2_147_483_647)
 
+
+# Match the existing Store multi-line write bound; reject, never split a transaction.
+FARM_BULK_MAX_ITEMS = 50
+
+
+class FarmRemovedSourceRevisionSerializer(StrictSerializer):
+    id = JSONUUIDField()
+    version = JSONIntegerField(min_value=1)
+
+
+class FarmProductLinkItemSerializer(StrictSerializer):
+    product_id = JSONUUIDField()
+    expected_source = FarmRemovedSourceRevisionSerializer(allow_null=True)
+
+
+class FarmProductLinkSerializer(StrictSerializer):
+    idempotency_key = JSONUUIDField()
+    product_ids = serializers.ListField(
+        child=JSONUUIDField(), required=False, allow_empty=False, max_length=FARM_BULK_MAX_ITEMS
+    )
+    items = FarmProductLinkItemSerializer(
+        many=True, required=False, allow_empty=False, max_length=FARM_BULK_MAX_ITEMS
+    )
+
+    def validate_product_ids(self, value):
+        if len(value) != len(set(value)):
+            raise serializers.ValidationError("Product IDs must be unique.")
+        return value
+
+    def validate_items(self, value):
+        self.validate_product_ids([item["product_id"] for item in value])
+        return value
+
     def validate(self, data):
-        data = super().validate(data)
-        if data["end_date"] < data["start_date"]:
-            raise serializers.ValidationError({"end_date": "End date must not precede start date."})
-        if data["end_date"] < timezone.localdate():
-            raise serializers.ValidationError(
-                {"end_date": "An expired stock batch cannot be created."}
-            )
+        if ("items" in data) == ("product_ids" in data):
+            raise serializers.ValidationError("Submit exactly one of items or product_ids.")
         return data
-
-
-class FarmProductWriteSerializer(StockBatchWriteSerializer):
-    product_id = serializers.UUIDField()
 
 
 class FarmProductQuerySerializer(StrictSerializer):
@@ -74,8 +126,47 @@ class FarmProductQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
 
 
-class FarmProductUpdateSerializer(StrictSerializer):
-    is_active = serializers.BooleanField()
+class FarmSupplyListQuerySerializer(FarmProductQuerySerializer):
+    product_status = serializers.ChoiceField(choices=ProductStatus.choices, required=False)
+    supply_status = serializers.ChoiceField(choices=("supplying", "removed", "all"), default="all")
+
+
+class FarmProductRevisionSerializer(StrictSerializer):
+    expected_link_id = serializers.UUIDField()
+    expected_version = serializers.IntegerField(min_value=1)
+
+
+class FarmProductReaddSerializer(FarmProductRevisionSerializer):
+    expected_link_id = JSONUUIDField()
+    idempotency_key = JSONUUIDField()
+
+
+class FarmProductBulkRemoveItemSerializer(FarmProductRevisionSerializer):
+    product_id = JSONUUIDField()
+    expected_link_id = JSONUUIDField()
+    expected_version = JSONIntegerField(min_value=1)
+
+
+class FarmProductBulkRemoveSerializer(StrictSerializer):
+    idempotency_key = JSONUUIDField()
+    items = FarmProductBulkRemoveItemSerializer(
+        many=True, allow_empty=False, max_length=FARM_BULK_MAX_ITEMS
+    )
+
+    def validate_items(self, value):
+        if len({item["product_id"] for item in value}) != len(value):
+            raise serializers.ValidationError("Product IDs must be unique.")
+        if len({item["expected_link_id"] for item in value}) != len(value):
+            raise serializers.ValidationError("Source IDs must be unique.")
+        return value
+
+
+class VersionedStockBatchWriteSerializer(StockBatchWriteSerializer, FarmProductRevisionSerializer):
+    pass
+
+
+class FarmProductHistoryQuerySerializer(StrictSerializer):
+    page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
 
 
 class StockBatchUpdateSerializer(StrictSerializer):
@@ -99,6 +190,7 @@ class StockBatchQuerySerializer(StrictSerializer):
     status = serializers.ChoiceField(
         choices=("upcoming", "active", "expired", "cancelled"), required=False
     )
+    scope = serializers.ChoiceField(choices=("current", "history", "all"), default="all")
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
 
 
@@ -121,3 +213,27 @@ class GrowthTrackerUpdateSerializer(GrowthTrackerWriteSerializer):
         if "version" not in data:
             raise serializers.ValidationError({"version": "This field is required."})
         return data
+
+
+class BulkStockBatchItemSerializer(FarmProductRevisionSerializer):
+    product_id = serializers.UUIDField()
+    quantity_units = JSONIntegerField(min_value=1, max_value=2_147_483_647)
+
+
+class BulkStockBatchWriteSerializer(StrictSerializer):
+    idempotency_key = serializers.UUIDField()
+    start_date = serializers.DateField()
+    end_date = serializers.DateField()
+    items = BulkStockBatchItemSerializer(
+        many=True, allow_empty=False, max_length=FARM_BULK_MAX_ITEMS
+    )
+
+    def validate_items(self, value):
+        ids = [item["product_id"] for item in value]
+        if len(ids) != len(set(ids)):
+            raise serializers.ValidationError("Product IDs must be unique.")
+        return value
+
+
+class FarmCreationRecoverySerializer(StrictSerializer):
+    creation_key = serializers.UUIDField()

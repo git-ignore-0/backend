@@ -415,6 +415,62 @@ def test_checkout_rechecks_cutoff_after_lock_wait(
     assert not StoreStockReservation.objects.exists()
 
 
+def test_admin_confirmation_rechecks_companion_reason_even_when_fee_stays_zero(
+    admin_client, companion, payment_settings, supported_area, monkeypatch
+):
+    from django.db.models.query import QuerySet
+
+    from memberships.models import MembershipPaymentSettings
+
+    (user, product, _, round_, now), _ = companion
+    supported_area.shipping_fee_vnd = 0
+    supported_area.save(update_fields=["shipping_fee_vnd"])
+    round_.refresh_from_db()
+    body = {
+        "kind": "new",
+        "buyer_user_id": str(user.pk),
+        "delivery_date": round_.delivery_date.isoformat(),
+        "lines": [{"product_id": str(product.pk), "quantity": 1}],
+    }
+    endpoint = "/api/v1/admin/store-orders"
+    first = admin_client.post(f"{endpoint}/quote", body, format="json")
+    assert first.status_code == 200, first.data
+    quote = first.data["data"]
+    assert quote["shipping_fee_vnd"] == "0"
+    assert quote["shipping_discount_reason"] == "csa_companion_delivery"
+
+    clock = [now]
+    monkeypatch.setattr(timezone, "now", lambda: clock[0])
+    original = QuerySet._fetch_all
+
+    def fetch(rows):
+        result = original(rows)
+        if rows.model is MembershipPaymentSettings and rows.query.select_for_update:
+            clock[0] = round_.companion_delivery_cutoff
+        return result
+
+    payload = {**body, "confirmation": quote["confirmation"], "idempotency_key": str(uuid4())}
+    with monkeypatch.context() as patch:
+        patch.setattr(QuerySet, "_fetch_all", fetch)
+        response = admin_client.post(endpoint, payload, format="json")
+
+    assert response.status_code == 409, response.data
+    assert response.data["errors"] == [
+        {"code": "store_requote_required", "context": {"reason": "confirmation_changed"}}
+    ]
+    assert not StoreOrder.objects.filter(admin_creation_receipt__isnull=False).exists()
+    assert not StoreStockReservation.objects.exists()
+
+    refreshed = admin_client.post(f"{endpoint}/quote", body, format="json").data["data"]
+    assert refreshed["shipping_fee_vnd"] == quote["shipping_fee_vnd"]
+    assert refreshed["shipping_discount_reason"] is None
+    created = admin_client.post(
+        endpoint, {**payload, "confirmation": refreshed["confirmation"]}, format="json"
+    )
+    assert created.status_code == 201, created.data
+    assert created.data["data"]["shipping_discount_reason"] is None
+
+
 def test_vietnam_delivery_day_differs_from_utc(companion):
     context, _ = companion
     today = context[4].astimezone(VIETNAM).date()

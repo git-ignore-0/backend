@@ -1,22 +1,31 @@
 """Scoped Admin and OAuth member endpoints for CSA rounds."""
 
+import uuid
 from decimal import Decimal
 
-from django.db.models import Q, Sum
+from django.db import transaction
+from django.db.models import Exists, OuterRef, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from commerce.inventory import active_stock_batches, inventory_wire_quantity
 from commerce.models import Product
-from commerce.public_catalog import _translation, public_product_payload, public_product_queryset
+from commerce.public_catalog import (
+    _translation,
+    public_product_payload,
+    public_quota_group_payload,
+    with_public_product_details,
+)
 from commerce.store_orders import StoreOrderError
 from content.permissions import IsWebsiteAdmin
 from memberships import csa_rounds as domain
 from memberships.csa_admin_payloads import admin_round_payload
 from memberships.csa_payloads import event_payload, round_payload, selection_payload
 from memberships.models import CSARound, CSARoundConfiguration, CSASelection, Membership
+from memberships.models import Product as QuotaGroup
 from memberships.permissions import HasMembershipSelfScopes
 from memberships.serializers import LocalePageQuerySerializer, ReasonSerializer, StrictSerializer
 
@@ -49,6 +58,18 @@ class RoundInput(StrictSerializer):
     opens_at = serializers.DateTimeField()
     closes_at = serializers.DateTimeField()
     delivery_date = serializers.DateField()
+
+
+class RoundUpdateInput(RoundInput):
+    version = serializers.IntegerField(min_value=1, required=False)
+
+
+class RoundVersionInput(StrictSerializer):
+    version = serializers.IntegerField(min_value=1, required=False)
+
+
+class CancelRoundInput(ReasonSerializer):
+    version = serializers.IntegerField(min_value=1, required=False)
 
 
 class LineInput(StrictSerializer):
@@ -116,9 +137,12 @@ class AdminRound(PrivateView):
     def get(self, request, round_id):
         return Response({"data": admin_round_payload(round_id)})
 
+    @transaction.atomic
     def patch(self, request, round_id):
         row = domain.update_round(
-            round_id=round_id, actor=request.user, **validated(RoundInput, request, partial=True)
+            round_id=round_id,
+            actor=request.user,
+            **validated(RoundUpdateInput, request, partial=True),
         )
         return Response({"data": admin_round_payload(row.pk)})
 
@@ -130,7 +154,7 @@ class CompanionCutoffField(serializers.DateTimeField):
         return super().enforce_timezone(value)
 
 
-class CompanionDeliveryInput(StrictSerializer):
+class CompanionDeliveryInput(RoundVersionInput):
     companion_delivery_enabled = serializers.BooleanField(required=False)
     companion_delivery_cutoff = CompanionCutoffField(required=False)
 
@@ -141,6 +165,7 @@ class AdminRoundCompanionDelivery(PrivateView):
     @staticmethod
     def payload(row):
         return {
+            "version": row.version,
             "companion_delivery_enabled": row.companion_delivery_enabled,
             "companion_delivery_cutoff": row.companion_delivery_cutoff.isoformat()
             if row.companion_delivery_cutoff
@@ -163,18 +188,21 @@ class AdminRoundCompanionDelivery(PrivateView):
 class AdminRoundPublish(PrivateView):
     permission_classes = [IsWebsiteAdmin]
 
+    @transaction.atomic
     def post(self, request, round_id):
-        validated(StrictSerializer, request)
-        row = domain.publish_round(round_id=round_id, actor=request.user)
+        row = domain.publish_round(
+            round_id=round_id, actor=request.user, **validated(RoundVersionInput, request)
+        )
         return Response({"data": admin_round_payload(row.pk)})
 
 
 class AdminRoundCancel(PrivateView):
     permission_classes = [IsWebsiteAdmin]
 
+    @transaction.atomic
     def post(self, request, round_id):
         row = domain.cancel_round(
-            round_id=round_id, actor=request.user, **validated(ReasonInput, request)
+            round_id=round_id, actor=request.user, **validated(CancelRoundInput, request)
         )
         return Response({"data": admin_round_payload(row.pk)})
 
@@ -252,22 +280,47 @@ class AdminReopen(PrivateView):
         return Response({"data": selection_payload(row, admin=True)})
 
 
+def member_rounds(user):
+    has_selection = Exists(
+        CSASelection.objects.filter(round_id=OuterRef("pk"), membership__customer__user=user)
+    )
+    return CSARound.objects.filter(published_at__isnull=False).filter(
+        Q(delivery_date__gte=timezone.now().astimezone(domain.VIETNAM).date()) | has_selection
+    )
+
+
+def member_selection(user, round_id):
+    return (
+        CSASelection.objects.filter(round_id=round_id, membership__customer__user=user)
+        .prefetch_related("lines")
+        .first()
+    )
+
+
 class MemberRounds(PrivateView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request):
         query = page_query(request)
         domain.process_due_rounds(user=request.user)
-        rows = (
-            CSARound.objects.filter(published_at__isnull=False)
-            .filter(
-                Q(delivery_date__gte=timezone.now().astimezone(domain.VIETNAM).date())
-                | Q(selections__membership__customer__user=request.user)
-            )
-            .distinct()
-        )
-        rows, meta = paged_rows(rows.order_by("-sequence"), query)
+        rows, meta = paged_rows(member_rounds(request.user).order_by("-sequence"), query)
         return Response({"data": [round_payload(r) for r in rows], "meta": meta})
+
+
+class MemberRound(PrivateView):
+    permission_classes = [HasMembershipSelfScopes]
+
+    def get(self, request, round_id):
+        page_query(request, StrictSerializer)
+        round_ = get_object_or_404(member_rounds(request.user), pk=round_id)
+        domain.process_round(round_id, user=request.user)
+        selection = member_selection(request.user, round_id)
+        return Response(
+            {
+                "data": round_payload(round_),
+                "selection": selection_payload(selection) if selection else None,
+            }
+        )
 
 
 class MemberSelection(PrivateView):
@@ -276,11 +329,7 @@ class MemberSelection(PrivateView):
     def get(self, request, round_id):
         get_object_or_404(CSARound, pk=round_id, published_at__isnull=False)
         domain.process_round(round_id, user=request.user)
-        row = (
-            CSASelection.objects.filter(round_id=round_id, membership__customer__user=request.user)
-            .prefetch_related("lines")
-            .first()
-        )
+        row = member_selection(request.user, round_id)
         return Response({"data": selection_payload(row) if row else None})
 
     def put(self, request, round_id):
@@ -348,18 +397,64 @@ class MemberProducts(PrivateView):
             }
             for group_id, rows in quota_rows.items()
         ]
-        products = public_product_queryset(csa_selection=existing).filter(
-            csa_quota_group__is_active=True, csa_quota_cost__gt=0
-        )
-        if existing:
-            products = products.filter(
-                Q(available_quantity__gt=0) | Q(pk__in=existing.lines.values("product_id"))
+        stock_at = timezone.now()
+        held_lines = domain.selection_held_lines(existing, now=stock_at)
+        products = domain.selectable_csa_products().filter(
+            Q(
+                Exists(
+                    active_stock_batches(now=stock_at).filter(
+                        farm_product__product_id=OuterRef("pk")
+                    )
+                )
             )
-        else:
-            products = products.filter(available_quantity__gt=0)
+            | Q(pk__in=held_lines)
+        )
+        live_products = {product.pk: product for product in with_public_product_details(products)}
+        capacity = domain.selection_stock_capacity(live_products, existing, now=stock_at)
+        snapshot_group_ids = {
+            uuid.UUID(line.snapshot["quota_group_id"]) for line, _, _ in held_lines.values()
+        }
+        snapshot_groups = QuotaGroup.objects.prefetch_related("translations").in_bulk(
+            snapshot_group_ids
+        )
         data = []
-        for product in products:
-            data.append(public_product_payload(product, request, locale))
+        for product_id in dict.fromkeys((*live_products, *held_lines)):
+            product = live_products.get(product_id)
+            line, own, _ = held_lines.get(product_id, (None, 0, None))
+            limit = domain.selection_quantity_limit(product, capacity.get(product_id, 0), line, own)
+            if not limit:
+                continue
+            if product is not None:
+                product.available_quantity = limit
+                row = public_product_payload(product, request, locale)
+            else:
+                row = {
+                    "id": str(product_id),
+                    "primary_image": None,
+                    "available_quantity": inventory_wire_quantity(limit),
+                }
+            if line is not None:
+                snapshot = line.snapshot
+                group = snapshot_groups.get(uuid.UUID(snapshot["quota_group_id"]))
+                group_payload = (
+                    public_quota_group_payload(group, snapshot["quota_cost"], locale)
+                    if group
+                    else {
+                        "id": snapshot["quota_group_id"],
+                        "name": snapshot["quota_group_id"],
+                        "cost": snapshot["quota_cost"],
+                    }
+                )
+                row.update(
+                    name=snapshot["name"],
+                    unit_size=snapshot["unit_size"],
+                    unit_label=snapshot["unit_label"],
+                    retail_price_vnd=snapshot["unit_price_vnd"],
+                    csa_quota_group=group_payload,
+                )
+                if limit == own:
+                    row["selection_mode"] = "held_only"
+            data.append(row)
         return Response(
             {
                 "data": data,

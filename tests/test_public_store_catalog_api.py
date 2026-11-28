@@ -60,6 +60,7 @@ def make_product(
         retail_price_vnd=price,
         csa_quota_cost=2 if quota_group else 0,
         primary_image=image or make_image(slug),
+        status="active" if published else "draft" if active else "discontinued",
         is_active=active,
         is_published=published,
     )
@@ -238,7 +239,7 @@ def test_public_store_list_returns_localized_card_contract():
 
 
 @pytest.mark.django_db
-def test_public_store_sums_only_current_stock_from_active_farms_and_links():
+def test_public_store_reports_highest_farm_capacity_from_current_stock():
     category = make_category("stocked-vegetables")
     product = make_product("stocked-tomato", category)
     today = timezone.localdate()
@@ -260,7 +261,12 @@ def test_public_store_sums_only_current_stock_from_active_farms_and_links():
             location_en="Da Lat",
             is_active=farm_active,
         )
-        relation = FarmProduct.objects.create(farm=farm, product=product, is_active=link_active)
+        relation = FarmProduct.objects.create(
+            farm=farm,
+            product=product,
+            is_active=link_active,
+            removed_at=None if link_active else timezone.now(),
+        )
         FarmProductStockBatch.objects.create(
             farm_product=relation,
             start_date=today + timedelta(days=start_offset),
@@ -285,8 +291,8 @@ def test_public_store_sums_only_current_stock_from_active_farms_and_links():
     assert detail.status_code == 200
     assert listed["Cache-Control"] == "private, no-store"
     assert detail["Cache-Control"] == "private, no-store"
-    assert listed.json()["data"][0]["available_quantity"] == 25
-    assert detail.json()["data"]["available_quantity"] == 25
+    assert listed.json()["data"][0]["available_quantity"] == 15
+    assert detail.json()["data"]["available_quantity"] == 15
 
 
 @pytest.mark.django_db

@@ -12,7 +12,12 @@ from django.test.utils import CaptureQueriesContext
 from PIL import Image
 from rest_framework.test import APIClient
 
-from commerce.models import Category, Product
+from commerce.models import (
+    PUBLIC_STORE_MAX_PRICE_VND,
+    Category,
+    Product,
+    ProductStatus,
+)
 from content.models import MediaAsset
 from memberships.models import MembershipPackage
 from memberships.models import Product as MembershipProduct
@@ -106,6 +111,76 @@ def test_commerce_catalog_requires_website_admin(client, active_user, access_tok
         ordinary.post("/api/v1/admin/store-products/media", {}, format="multipart").status_code
         == 403
     )
+
+
+@pytest.mark.django_db
+def test_store_order_product_filter_uses_eligibility_before_pagination(admin_api):
+    root = Category.objects.create(slug="public-root", is_active=True)
+    blocked = Category.objects.create(slug="blocked-root", is_active=False)
+    middle = Category.objects.create(slug="public-middle", parent=blocked, is_active=True)
+    leaf = Category.objects.create(slug="public-leaf", parent=middle, is_active=True)
+
+    def make_product(sku, *, status=ProductStatus.ACTIVE, category=root, price=1000):
+        return Product(
+            category=category,
+            sku=sku,
+            slug=sku,
+            unit_size=1,
+            unit_label_vi="kg",
+            unit_label_en="kg",
+            retail_price_vnd=price,
+            status=status,
+            is_active=status != ProductStatus.DISCONTINUED,
+            is_published=status == ProductStatus.ACTIVE,
+        )
+
+    public = [make_product(f"candidate-{index}") for index in range(31)]
+    historical_only = [
+        make_product("candidate-blocked", category=leaf),
+        make_product("candidate-expensive", price=PUBLIC_STORE_MAX_PRICE_VND + 1),
+        make_product("candidate-discontinued", status=ProductStatus.DISCONTINUED),
+    ]
+    drafts = [
+        make_product(f"candidate-draft-{index}", status=ProductStatus.DRAFT) for index in range(32)
+    ]
+    Product.objects.bulk_create([*public, *historical_only, *drafts])
+    endpoint = "/api/v1/admin/store-products"
+
+    def listed(**filters):
+        response = admin_api.get(endpoint, {"search": "candidate", **filters})
+        assert response.status_code == 200, response.json()
+        data = response.json()
+        return {item["sku"] for item in data["data"]}, data["meta"]
+
+    for kind, eligible in [("new", public), ("historical", [*public, *historical_only])]:
+        first, first_meta = listed(order_kind=kind)
+        second, second_meta = listed(order_kind=kind, page=2)
+        assert first_meta == {"page": 1, "page_size": 30, "total": len(eligible)}
+        assert second_meta == {**first_meta, "page": 2}
+        assert len(first) == 30
+        assert not first & second
+        assert first | second == {product.sku for product in eligible}
+
+    checked, checked_meta = listed(
+        order_kind="new",
+        product_ids=",".join(str(product.pk) for product in [*public, *historical_only, drafts[0]]),
+    )
+    assert checked == {product.sku for product in public}
+    assert checked_meta["total"] == len(public)
+    assert listed()[1]["total"] == len(public) + len(historical_only) + len(drafts)
+    assert admin_api.get(endpoint, {"product_ids": str(public[0].pk)}).status_code == 400
+    assert admin_api.get(endpoint, {"order_kind": "current"}).status_code == 400
+    for field, first, second in (
+        ("page", "1", "2"),
+        ("search", "candidate", "other"),
+        ("status", "active", "draft"),
+    ):
+        response = admin_api.get(f"{endpoint}?order_kind=new&{field}={first}&{field}={second}")
+        assert response.status_code == 400, response.data
+        assert field in response.data
+    legacy = admin_api.get(f"{endpoint}?page=1&page=2")
+    assert legacy.status_code == 200
+    assert legacy.data["meta"]["page"] == 2
 
 
 @pytest.mark.django_db
@@ -365,25 +440,31 @@ def test_product_requires_leaf_category_and_image_for_publication(admin_api, tmp
         "/api/v1/admin/store-products", product_payload(root["id"]), format="json"
     )
     assert rejected.status_code == 400
-    published = product_payload(leaf["id"], published=True)
-    assert (
-        admin_api.post("/api/v1/admin/store-products", published, format="json").status_code == 400
-    )
+    published = product_payload(leaf["id"])
+    created = admin_api.post("/api/v1/admin/store-products", published, format="json")
+    assert created.status_code == 201, created.json()
+    product_id = created.json()["data"]["id"]
+    path = f"/api/v1/admin/store-products/{product_id}"
+    transition = {"expected_status": "draft", "target_status": "active"}
+    assert admin_api.post(f"{path}/transition", transition, format="json").status_code == 400
     with override_settings(MEDIA_ROOT=tmp_path):
         upload = admin_api.post(
             "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
         )
         assert upload.status_code == 201, upload.json()
-        published["primary_image_id"] = upload.json()["data"]["id"]
-        created = admin_api.post("/api/v1/admin/store-products", published, format="json")
-        assert created.status_code == 201, created.json()
-        assert created.json()["data"]["is_published"] is True
-        assert created.json()["data"]["primary_image"]["url"].endswith(".webp")
+        patched = admin_api.patch(
+            path, {"primary_image_id": upload.json()["data"]["id"]}, format="json"
+        )
+        assert patched.status_code == 200, patched.json()
+        active = admin_api.post(f"{path}/transition", transition, format="json")
+        assert active.status_code == 200, active.json()
+        assert active.json()["data"]["is_published"] is True
+        assert active.json()["data"]["primary_image"]["url"].endswith(".webp")
         found = admin_api.get(
             "/api/v1/admin/store-products", {"search": "Rau muống", "is_published": "true"}
         )
         assert found.status_code == 200
-        assert [row["id"] for row in found.json()["data"]] == [created.json()["data"]["id"]]
+        assert [row["id"] for row in found.json()["data"]] == [product_id]
 
 
 @pytest.mark.django_db
@@ -451,18 +532,18 @@ def test_product_patch_and_filters(admin_api):
     ).json()["data"]
     changed = admin_api.patch(
         f"/api/v1/admin/store-products/{created['id']}",
-        {"retail_price_vnd": 39000, "is_active": False},
+        {"retail_price_vnd": 39000},
         format="json",
     )
     assert changed.status_code == 200, changed.json()
     assert changed.json()["data"]["retail_price_vnd"] == "39000"
-    assert changed.json()["data"]["is_active"] is False
+    assert changed.json()["data"]["status"] == "draft"
     matching = admin_api.get(
         "/api/v1/admin/store-products",
-        {"category_id": category["id"], "is_active": "false", "csa_eligible": "false"},
+        {"category_id": category["id"], "status": "draft", "csa_eligible": "false"},
     )
     assert [row["id"] for row in matching.json()["data"]] == [created["id"]]
-    assert admin_api.get("/api/v1/admin/store-products", {"is_active": "true"}).json()["data"] == []
+    assert admin_api.get("/api/v1/admin/store-products", {"status": "active"}).json()["data"] == []
 
 
 @pytest.mark.django_db
@@ -522,9 +603,9 @@ def test_draft_product_can_be_edited_or_moved_after_category_deactivation(admin_
         format="json",
     )
     assert edited_without_category.status_code == 200, edited_without_category.json()
-    publish = admin_api.patch(
-        f"/api/v1/admin/store-products/{product['id']}",
-        {"is_published": True},
+    publish = admin_api.post(
+        f"/api/v1/admin/store-products/{product['id']}/transition",
+        {"expected_status": "draft", "target_status": "active"},
         format="json",
     )
     assert publish.status_code == 400
@@ -595,7 +676,7 @@ def test_deleting_quota_group_used_by_store_product_returns_conflict(admin_api):
 
 
 @pytest.mark.django_db
-def test_published_product_cannot_be_deactivated_without_unpublishing(admin_api, tmp_path):
+def test_legacy_product_payload_cannot_transition_or_create_active(admin_api, tmp_path):
     category = admin_api.post(
         "/api/v1/admin/store-categories", category_payload(), format="json"
     ).json()["data"]
@@ -604,22 +685,16 @@ def test_published_product_cannot_be_deactivated_without_unpublishing(admin_api,
             "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
         ).json()["data"]
         published = product_payload(category["id"], published=True, image_id=image["id"])
-        created = admin_api.post("/api/v1/admin/store-products", published, format="json").json()[
-            "data"
-        ]
-        result = admin_api.patch(
-            f"/api/v1/admin/store-products/{created['id']}",
-            {"is_active": False},
-            format="json",
-        )
-        assert result.status_code == 400
-        assert Product.objects.get(pk=created["id"]).is_active is True
-        unpublish = admin_api.patch(
-            f"/api/v1/admin/store-products/{created['id']}",
-            {"is_published": False, "is_active": False},
-            format="json",
-        )
-        assert unpublish.status_code == 200
+        rejected = admin_api.post("/api/v1/admin/store-products", published, format="json")
+        assert rejected.status_code == 409
+        assert not Product.objects.exists()
+        published["is_published"] = False
+        created = admin_api.post("/api/v1/admin/store-products", published, format="json")
+        assert created.status_code == 201
+        path = f"/api/v1/admin/store-products/{created.json()['data']['id']}"
+        result = admin_api.patch(path, {"is_active": False}, format="json")
+        assert result.status_code == 409
+        assert admin_api.get(path).json()["data"]["status"] == "draft"
 
 
 @pytest.mark.django_db
@@ -719,10 +794,17 @@ def test_published_store_product_protects_quota_group_deactivation(admin_api, tm
             "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
         ).json()["data"]
         payload = product_payload(
-            category["id"], group_id=str(group.pk), cost=1, published=True, image_id=image["id"]
+            category["id"], group_id=str(group.pk), cost=1, image_id=image["id"]
         )
         created = admin_api.post("/api/v1/admin/store-products", payload, format="json")
         assert created.status_code == 201, created.json()
+        product_id = created.json()["data"]["id"]
+        active = admin_api.post(
+            f"/api/v1/admin/store-products/{product_id}/transition",
+            {"expected_status": "draft", "target_status": "active"},
+            format="json",
+        )
+        assert active.status_code == 200, active.json()
         blocked = admin_api.patch(
             f"/api/v1/admin/membership-products/{group.pk}",
             {"is_active": False},
@@ -1002,3 +1084,276 @@ def test_package_create_rechecks_group_after_serializer_validation(admin_api, mo
     )
     assert response.status_code == 400, response.json()
     assert not MembershipPackage.objects.filter(name="Gói race").exists()
+
+
+@pytest.mark.django_db
+def test_product_lifecycle_requires_explicit_transition(admin_api, tmp_path):
+    category = admin_api.post("/api/v1/admin/store-categories", category_payload(), format="json")
+    with override_settings(MEDIA_ROOT=tmp_path):
+        image = admin_api.post(
+            "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
+        )
+    assert image.status_code == 201, image.json()
+    body = product_payload(category.json()["data"]["id"], image_id=image.json()["data"]["id"])
+    body.pop("is_active")
+    body.pop("is_published")
+    created = admin_api.post("/api/v1/admin/store-products", body, format="json")
+    assert created.status_code == 201, created.json()
+    assert created.json()["data"]["status"] == "draft"
+    url = f"/api/v1/admin/store-products/{created.json()['data']['id']}"
+    assert admin_api.patch(url, {"status": "active"}, format="json").status_code == 400
+    assert (
+        admin_api.post(
+            f"{url}/transition",
+            {"expected_status": "draft", "target_status": "discontinued"},
+            format="json",
+        ).status_code
+        == 409
+    )
+    for before, target in [
+        ("draft", "active"),
+        ("active", "discontinued"),
+        ("discontinued", "active"),
+    ]:
+        response = admin_api.post(
+            f"{url}/transition", {"expected_status": before, "target_status": target}, format="json"
+        )
+        assert response.status_code == 200, response.json()
+        assert response.json()["data"]["status"] == target
+    assert (
+        admin_api.patch(url, {"is_active": True, "is_published": False}, format="json").status_code
+        == 409
+    )
+    assert (
+        admin_api.patch(url, {"retail_price_vnd": 39000}, format="json").json()["data"]["status"]
+        == "active"
+    )
+
+
+@pytest.mark.django_db
+def test_transition_rejects_unprivileged_and_stale_requests(
+    active_user, access_token, admin_api, tmp_path
+):
+    category = admin_api.post("/api/v1/admin/store-categories", category_payload(), format="json")
+    with override_settings(MEDIA_ROOT=tmp_path):
+        image = admin_api.post(
+            "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
+        ).json()["data"]
+    body = product_payload(category.json()["data"]["id"], image_id=image["id"])
+    created = admin_api.post("/api/v1/admin/store-products", body, format="json").json()["data"]
+    url = f"/api/v1/admin/store-products/{created['id']}/transition"
+    command = {"expected_status": "draft", "target_status": "active"}
+    website_admin = active_user.groups.get(name="website_admin")
+    active_user.groups.remove(website_admin)
+    assert admin_api.post(url, command, format="json").status_code == 403
+    assert APIClient().post(url, command, format="json").status_code in (401, 403)
+    active_user.groups.add(website_admin)
+    access_token.scope = "profile email"
+    access_token.save(update_fields=["scope"])
+    assert admin_api.post(url, command, format="json").status_code == 403
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    assert admin_api.post(url, command, format="json").status_code == 200
+    stale = admin_api.post(url, command, format="json")
+    assert stale.status_code == 409
+    assert stale.json()["errors"][0]["code"] == "product_status_changed"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("expected", ["draft", "discontinued"])
+@pytest.mark.parametrize(
+    ("invalid", "field"),
+    [
+        ("category", "category_id"),
+        ("ancestor", "category_id"),
+        ("group", "csa_quota_group_id"),
+        ("price", "retail_price_vnd"),
+        ("image", "primary_image_id"),
+        ("translation", "translations"),
+    ],
+)
+def test_sell_transition_rechecks_current_validation(admin_api, tmp_path, expected, invalid, field):
+    from commerce.models import PUBLIC_STORE_MAX_PRICE_VND
+
+    root = admin_api.post(
+        "/api/v1/admin/store-categories", category_payload(), format="json"
+    ).json()["data"]
+    leaf = admin_api.post(
+        "/api/v1/admin/store-categories",
+        category_payload("leaf", parent_id=root["id"]),
+        format="json",
+    ).json()["data"]
+    with override_settings(MEDIA_ROOT=tmp_path):
+        image = admin_api.post(
+            "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
+        ).json()["data"]
+    group = MembershipProduct.objects.create(name="CSA", unit_size=1)
+    created = admin_api.post(
+        "/api/v1/admin/store-products",
+        product_payload(leaf["id"], image_id=image["id"], group_id=str(group.pk), cost=1),
+        format="json",
+    )
+    assert created.status_code == 201, created.json()
+    id_ = created.json()["data"]["id"]
+    product = Product.objects.get(pk=id_)
+    url = f"/api/v1/admin/store-products/{id_}/transition"
+    if expected == "discontinued":
+        for before, target in [("draft", "active"), ("active", "discontinued")]:
+            response = admin_api.post(
+                url, {"expected_status": before, "target_status": target}, format="json"
+            )
+            assert response.status_code == 200, response.json()
+    if invalid in {"category", "ancestor"}:
+        category_id = leaf["id"] if invalid == "category" else root["id"]
+        Category.objects.filter(pk=category_id).update(is_active=False)
+    elif invalid == "group":
+        MembershipProduct.objects.filter(pk=group.pk).update(is_active=False)
+    elif invalid == "price":
+        Product.objects.filter(pk=id_).update(retail_price_vnd=PUBLIC_STORE_MAX_PRICE_VND + 1)
+    elif invalid == "image":
+        Product.objects.filter(pk=id_).update(primary_image=None)
+    else:
+        product.translations.filter(locale="en").delete()
+    response = admin_api.post(
+        url, {"expected_status": expected, "target_status": "active"}, format="json"
+    )
+    assert response.status_code == 400, response.json()
+    assert field in response.json()
+    assert Product.objects.get(pk=id_).status == expected
+
+
+@pytest.mark.django_db
+def test_active_edit_and_transition_rollback_protect_catalog(
+    active_user, admin_api, django_capture_on_commit_callbacks, tmp_path
+):
+    from unittest.mock import patch
+
+    from django.db import transaction
+
+    from commerce.models import PUBLIC_STORE_MAX_PRICE_VND
+    from commerce.services import transition_product
+    from content.models import ContentAuditLog
+
+    category = admin_api.post("/api/v1/admin/store-categories", category_payload(), format="json")
+    with override_settings(MEDIA_ROOT=tmp_path):
+        image = admin_api.post(
+            "/api/v1/admin/store-products/media", {"image": image_upload()}, format="multipart"
+        ).json()["data"]
+    product = admin_api.post(
+        "/api/v1/admin/store-products",
+        product_payload(category.json()["data"]["id"], image_id=image["id"]),
+        format="json",
+    ).json()["data"]
+    pk = product["id"]
+    with patch("commerce.services.request_frontend_revalidation") as revalidate:
+        with django_capture_on_commit_callbacks(execute=True):
+            with pytest.raises(RuntimeError, match="rollback"):
+                with transaction.atomic():
+                    transition_product(
+                        actor=active_user,
+                        product_id=pk,
+                        expected_status="draft",
+                        target_status="active",
+                    )
+                    assert not revalidate.called
+                    assert ContentAuditLog.objects.filter(
+                        action="store_product.transition", entity_id=pk
+                    ).exists()
+                    raise RuntimeError("rollback")
+        assert not revalidate.called
+        assert not ContentAuditLog.objects.filter(
+            action="store_product.transition", entity_id=pk
+        ).exists()
+        assert Product.objects.get(pk=pk).status == "draft"
+        with django_capture_on_commit_callbacks(execute=True):
+            transition_product(
+                actor=active_user, product_id=pk, expected_status="draft", target_status="active"
+            )
+            assert not revalidate.called
+        revalidate.assert_called_once()
+    assert (
+        ContentAuditLog.objects.filter(action="store_product.transition", entity_id=pk).count() == 1
+    )
+    original = Product.objects.get(pk=pk)
+    for payload in (
+        {"retail_price_vnd": PUBLIC_STORE_MAX_PRICE_VND + 1},
+        {"primary_image_id": None},
+        {"translations": [{"locale": "vi", "name": "Rau"}]},
+    ):
+        response = admin_api.patch(f"/api/v1/admin/store-products/{pk}", payload, format="json")
+        assert response.status_code == 400, response.json()
+    product = Product.objects.get(pk=pk)
+    assert product.status == "active"
+    assert product.retail_price_vnd == original.retail_price_vnd
+    assert product.primary_image_id == original.primary_image_id
+    assert product.translations.count() == 2
+
+
+@pytest.mark.django_db
+def test_product_create_receipt_is_scoped_persistent_and_never_recreates_deleted_product(
+    admin_api, active_user
+):
+    import uuid
+
+    category = Category.objects.create(slug="creation-receipt", is_active=True)
+    endpoint = "/api/v1/admin/store-products"
+    key = str(uuid.uuid4())
+    payload = {**product_payload(str(category.pk)), "idempotency_key": key}
+    assert admin_api.get(endpoint, {"creation_key": key}).status_code == 404
+    created = admin_api.post(endpoint, payload, format="json")
+    assert created.status_code == 201, created.json()
+    product = created.json()["data"]
+    receipt = {
+        "action": "create_product",
+        "resource_id": product["id"],
+        "idempotency_key": key,
+    }
+    assert created.json()["meta"] == {"idempotent_replay": False, "action_receipt": receipt}
+    recovered = admin_api.get(endpoint, {"creation_key": key})
+    assert recovered.json() == {
+        "data": product,
+        "meta": {"idempotent_replay": True, "action_receipt": receipt},
+    }
+    assert "no-store" in recovered["Cache-Control"]
+    replay = admin_api.post(endpoint, payload, format="json")
+    assert replay.status_code == 200
+    assert replay.json() == recovered.json()
+    conflict = admin_api.post(endpoint, {**payload, "unit_label_en": "different"}, format="json")
+    assert conflict.status_code == 409
+    assert conflict.json()["errors"][0]["code"] == "idempotency_conflict"
+    active_user.groups.clear()
+    assert admin_api.get(endpoint, {"creation_key": key}).status_code == 403
+    assert admin_api.post(endpoint, payload, format="json").status_code == 403
+    active_user.groups.add(Group.objects.get(name="website_admin"))
+    assert admin_api.delete(f"{endpoint}/{product['id']}").status_code == 204
+    deleted_replay = admin_api.post(endpoint, payload, format="json")
+    assert deleted_replay.status_code == 200
+    assert deleted_replay.json() == {**recovered.json(), "data": None}
+    assert not Product.objects.filter(sku=payload["sku"].strip().upper()).exists()
+
+
+@pytest.mark.django_db
+def test_product_stale_write_and_delete_do_not_override_updated_snapshot(admin_api):
+    category = Category.objects.create(slug="product-version", is_active=True)
+    endpoint = "/api/v1/admin/store-products"
+    original = admin_api.post(endpoint, product_payload(str(category.pk)), format="json").json()[
+        "data"
+    ]
+    url = f"{endpoint}/{original['id']}"
+    assert original.get("version") == 1
+    updated = admin_api.patch(url, {"version": 1, "retail_price_vnd": 39000}, format="json")
+    assert updated.status_code == 200
+    assert updated.json()["data"]["version"] == 2
+    rejected = (
+        admin_api.patch(url, {"version": 1, "retail_price_vnd": 40000}, format="json"),
+        admin_api.post(
+            f"{url}/transition",
+            {"version": 1, "expected_status": "draft", "target_status": "active"},
+            format="json",
+        ),
+        admin_api.delete(url, {"version": 1}, format="json"),
+    )
+    for response in rejected:
+        assert response.status_code == 409
+        assert response.json()["errors"][0]["code"] == "version_conflict"
+    assert admin_api.get(url).json()["data"]["retail_price_vnd"] == "39000"

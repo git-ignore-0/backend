@@ -11,16 +11,16 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from commerce.inventory import inventory_capacity
 from commerce.models import Product, StoreOrder, StoreOrderLine
 from commerce.public_catalog import _public_product_filter
 from commerce.store_orders import (
-    _active_reserved_stock,
     _address_for_checkout,
     _lock_checkout_identity,
     _reference_code,
     _translation,
-    active_product_stock,
 )
+from farms.models import Farm, FarmProduct
 from memberships.models import (
     CSARound,
     CSARoundConfiguration,
@@ -145,8 +145,14 @@ def create_round_configuration(
     return configuration
 
 
-def _draft_configuration_for_update(configuration_id):
+def _check_schedule_version(schedule, version):
+    if version is not None and schedule.version != version:
+        _fail("version_conflict")
+
+
+def _draft_configuration_for_update(configuration_id, version):
     configuration = CSARoundConfiguration.objects.select_for_update().get(pk=configuration_id)
+    _check_schedule_version(configuration, version)
     if configuration.status != "draft":
         _fail("csa_configuration_not_draft")
     return configuration
@@ -159,20 +165,21 @@ def _validate_draft_companion_cutoff(configuration):
 
 
 @transaction.atomic
-def update_round_configuration(*, configuration_id, **values):
-    configuration = _draft_configuration_for_update(configuration_id)
+def update_round_configuration(*, configuration_id, version=None, **values):
+    configuration = _draft_configuration_for_update(configuration_id, version)
     for field in ("name", "opens_at", "closes_at", "delivery_date", "recurrence_mode"):
         if field in values:
             setattr(configuration, field, values[field])
     _validate_schedule(configuration)
     _validate_draft_companion_cutoff(configuration)
+    configuration.version += 1
     configuration.save()
     return configuration
 
 
 @transaction.atomic
-def delete_round_configuration(*, configuration_id):
-    _draft_configuration_for_update(configuration_id).delete()
+def delete_round_configuration(*, configuration_id, version=None):
+    _draft_configuration_for_update(configuration_id, version).delete()
 
 
 def can_edit_round(round_):
@@ -186,8 +193,9 @@ def can_edit_round(round_):
 
 
 @transaction.atomic
-def update_round(*, round_id, actor, **values):
+def update_round(*, round_id, actor, version=None, **values):
     row = CSARound.objects.select_for_update().get(pk=round_id)
+    _check_schedule_version(row, version)
     # Once public, dates define entitlement and reservations; create drafts freely.
     if not can_edit_round(row):
         _fail("csa_round_published_immutable")
@@ -199,6 +207,7 @@ def update_round(*, round_id, actor, **values):
         _fail("csa_companion_deadline_invalid")
     if row.published_at and row.closes_at <= timezone.now():
         _fail("csa_round_already_closed")
+    row.version += 1
     row.save()
     return row
 
@@ -216,8 +225,9 @@ def _last_recurrence_week(delivery_date):
 
 
 @transaction.atomic
-def publish_round_configuration(*, configuration_id):
+def publish_round_configuration(*, configuration_id, version=None):
     configuration = CSARoundConfiguration.objects.select_for_update().get(pk=configuration_id)
+    _check_schedule_version(configuration, version)
     if configuration.cancelled_at is not None:
         _fail("csa_configuration_cancelled")
     if configuration.published_at is not None:
@@ -244,6 +254,7 @@ def publish_round_configuration(*, configuration_id):
         published_at=now,
     )
     configuration.published_at = now
+    configuration.version += 1
     configuration.draft_companion_delivery_enabled = False
     configuration.draft_companion_delivery_cutoff = None
     if configuration.recurrence_mode:
@@ -251,6 +262,7 @@ def publish_round_configuration(*, configuration_id):
     configuration.save(
         update_fields=[
             "published_at",
+            "version",
             "next_create_at",
             "draft_companion_delivery_enabled",
             "draft_companion_delivery_cutoff",
@@ -260,8 +272,9 @@ def publish_round_configuration(*, configuration_id):
 
 
 @transaction.atomic
-def publish_round(*, round_id, actor):
+def publish_round(*, round_id, actor, version=None):
     row = CSARound.objects.select_for_update().get(pk=round_id)
+    _check_schedule_version(row, version)
     if row.cancelled_at:
         _fail("csa_round_cancelled")
     if row.published_at:
@@ -271,25 +284,29 @@ def publish_round(*, round_id, actor):
     if row.closes_at <= now:
         _fail("csa_round_already_closed")
     row.published_at = now
-    row.save(update_fields=["published_at", "updated_at"])
+    row.version += 1
+    row.save(update_fields=["published_at", "version", "updated_at"])
     return row
 
 
 @transaction.atomic
-def stop_round_recurrence(*, configuration_id):
+def stop_round_recurrence(*, configuration_id, version=None):
     configuration = CSARoundConfiguration.objects.select_for_update().get(pk=configuration_id)
+    _check_schedule_version(configuration, version)
     if configuration.recurrence_mode is None or configuration.published_at is None:
         _fail("csa_recurrence_not_active")
     if configuration.cancelled_at is None:
         configuration.cancelled_at = timezone.now()
         configuration.next_create_at = None
-        configuration.save(update_fields=["cancelled_at", "next_create_at"])
+        configuration.version += 1
+        configuration.save(update_fields=["cancelled_at", "next_create_at", "version"])
     return configuration
 
 
 @transaction.atomic
-def configure_companion_delivery(*, round_id, actor, **values):
+def configure_companion_delivery(*, round_id, actor, version=None, **values):
     row = CSARound.objects.select_for_update().get(pk=round_id)
+    _check_schedule_version(row, version)
     now = timezone.now()  # Decide after waiting for the round lock.
     if row.cancelled_at:
         _fail("csa_round_cancelled")
@@ -301,8 +318,14 @@ def configure_companion_delivery(*, round_id, actor, **values):
         _fail("csa_companion_deadline_invalid")
     row.companion_delivery_enabled = enabled
     row.companion_delivery_cutoff = cutoff
+    row.version += 1
     row.save(
-        update_fields=["companion_delivery_enabled", "companion_delivery_cutoff", "updated_at"]
+        update_fields=[
+            "companion_delivery_enabled",
+            "companion_delivery_cutoff",
+            "version",
+            "updated_at",
+        ]
     )
     return row
 
@@ -326,22 +349,93 @@ def _credits(selection):
     }
 
 
-def active_stock_holds(*, exclude_selection=None):
+def active_stock_holds(*, exclude_selection=None, now=None):
     rows = CSASelection.objects.exclude(state__in=TERMINAL).filter(round__cancelled_at__isnull=True)
     if exclude_selection:
         rows = rows.exclude(pk=exclude_selection.pk)
     # A late worker must never keep expired reselection drafts in stock availability.
-    return rows.exclude(state="reselecting", reopen_until__lte=timezone.now())
+    return rows.exclude(state="reselecting", reopen_until__lte=now or timezone.now())
 
 
-def reserved_stock(product_ids, *, exclude_selection=None):
+def selection_held_lines(selection, *, now):
+    """Return only lines backed by an effective stock hold on the same selection."""
+    if selection is None:
+        return {}
+    holds = {
+        product_id: (quantity, farm_id)
+        for product_id, quantity, farm_id in selection.stock_holds.filter(
+            selection__in=active_stock_holds(now=now)
+        ).values_list("product_id", "quantity", "farm_id")
+    }
+    held_lines = {}
+    for line in selection.lines.filter(product_id__in=holds):
+        quantity, farm_id = holds[line.product_id]
+        held_lines[line.product_id] = (line, min(line.quantity, quantity), farm_id)
+    return held_lines
+
+
+def selectable_csa_products():
+    return Product.objects.filter(
+        _public_product_filter(), csa_quota_group__is_active=True, csa_quota_cost__gt=0
+    )
+
+
+def selection_stock_capacity(product_ids, selection, *, now=None):
+    product_ids = tuple(product_ids)
+    stock = inventory_capacity(product_ids, now=now or timezone.now(), exclude_selection=selection)
+    return {product_id: stock.maximum(product_id) for product_id in product_ids}
+
+
+def selection_quantity_limit(product, capacity, held_line, own_hold):
+    if product is None or (
+        held_line is not None
+        and (
+            uuid.UUID(held_line.snapshot["quota_group_id"]) != product.csa_quota_group_id
+            or Decimal(held_line.snapshot["quota_cost"]) != product.csa_quota_cost
+        )
+    ):
+        return own_hold
+    return max(own_hold, capacity)
+
+
+def _assign_selection_farms(draft, products, previous, *, selection, now):
+    stock = inventory_capacity(
+        [product.pk for product, _, _ in draft], now=now, exclude_selection=selection
+    )
+    assignments = {}
+    for product, quantity, _ in draft:
+        product_id = product.pk
+        old_line, own, own_farm = previous.get(product_id, (None, 0, None))
+        live_product = products.get(product_id)
+        capacity = stock.maximum(product_id) if live_product is not None else 0
+        limit = selection_quantity_limit(live_product, capacity, old_line, own)
+        if quantity > limit:
+            if live_product is None or limit < capacity:
+                _fail("csa_product_unavailable")
+            _fail("csa_stock_insufficient")
+        farm_id = stock.choose_farm(product_id, quantity, preferred_farm_id=own_farm)
+        if farm_id is None:
+            if quantity > own:
+                _fail("csa_stock_insufficient")
+            # Natural batch expiry can strand a protected hold. Keep its original
+            # assignment (or legacy null) for an unchanged or reduced quantity.
+            farm_id = own_farm
+        assignments[product_id] = farm_id
+    return assignments
+
+
+def effective_stock_hold_rows(*, now, exclude_selection=None):
     from memberships.models import CSAStockHold
 
+    return CSAStockHold.objects.filter(
+        selection__in=active_stock_holds(exclude_selection=exclude_selection, now=now),
+    )
+
+
+def reserved_stock(product_ids, *, exclude_selection=None, now=None):
     return dict(
-        CSAStockHold.objects.filter(
-            selection__in=active_stock_holds(exclude_selection=exclude_selection),
-            product_id__in=product_ids,
-        )
+        effective_stock_hold_rows(now=now or timezone.now(), exclude_selection=exclude_selection)
+        .filter(product_id__in=product_ids)
         .values("product_id")
         .annotate(total=Sum("quantity"))
         .values_list("product_id", "total")
@@ -502,7 +596,7 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
     requested = [item["product_id"] for item in lines]
     if len(requested) != len(set(requested)) or len(lines) > 100:
         _fail("csa_selection_invalid")
-    _lock_resources(existing, requested)
+    locked_products = {p.pk: p for p in _lock_resources(existing, requested)}
     # Snapshot shipping once. Later edits/reselections keep this delivery contract
     # even when the member changes or deletes their current profile address.
     address = None
@@ -523,32 +617,88 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
     ensure_due_cycles(member)
     products = {
         p.pk: p
-        for p in Product.objects.filter(
-            _public_product_filter(),
-            pk__in=requested,
-            csa_quota_group__is_active=True,
-            csa_quota_cost__gt=0,
-        ).prefetch_related("translations")
+        for p in selectable_csa_products().filter(pk__in=requested).prefetch_related("translations")
     }
-    if len(products) != len(requested):
-        _fail("csa_product_unavailable")
-    stock, _batches = active_product_stock(requested, lock=True)
-    held = _active_reserved_stock(requested, exclude_selection=existing)
-    candidates = _quota_candidates(
-        member, existing, {p.csa_quota_group_id for p in products.values()}
-    )
+    previous = selection_held_lines(existing, now=now)
     draft = []
-    allocations = defaultdict(Decimal)
+    protected_points = defaultdict(Decimal)
+    new_points = defaultdict(Decimal)
     for item in lines:
-        product = products[item["product_id"]]
+        product_id = item["product_id"]
         qty = item["quantity"]
         if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
             _fail("csa_selection_invalid")
-        available = stock[product.pk] - held.get(product.pk, 0)
-        if qty > available:
-            _fail("csa_stock_insufficient")
-        needed = qty * product.csa_quota_cost
-        for row in candidates[product.csa_quota_group_id]:
+        product = products.get(product_id)
+        old_line, own, _ = previous.get(product_id, (None, 0, None))
+        if product is None and qty > own:
+            _fail("csa_product_unavailable")
+        product = product or locked_products[product_id]
+        if old_line:
+            # A retained quantity keeps the terms already committed, including
+            # when the product comes back on sale or its retail price changes.
+            snapshot = old_line.snapshot
+            group_id = uuid.UUID(snapshot["quota_group_id"])
+            cost = Decimal(snapshot["quota_cost"])
+        else:
+            group_id = product.csa_quota_group_id
+            cost = product.csa_quota_cost
+            translation = _translation(product, locale)
+            snapshot = {
+                "sku": product.sku,
+                "name": translation.name,
+                "unit_size": str(product.unit_size),
+                "unit_label": product.unit_label_vi if locale == "vi" else product.unit_label_en,
+                "quota_group_id": str(group_id),
+                "quota_cost": str(cost),
+                "unit_price_vnd": product.retail_price_vnd,
+            }
+        protected_points[group_id] += min(qty, own) * cost
+        new_points[group_id] += max(0, qty - own) * cost
+        draft.append((product, qty, snapshot))
+
+    # Prevent the new hold's Farm FK check from waiting after the final clock
+    # sample. Product mutexes already protect assignment candidates and source writes.
+    if draft:
+        farm_ids = set(
+            FarmProduct.objects.filter(
+                product_id__in=requested, removed_at__isnull=True, farm__is_active=True
+            ).values_list("farm_id", flat=True)
+        )
+        farm_ids.update(
+            farm_id
+            for product_id, (_, _, farm_id) in previous.items()
+            if product_id in requested and farm_id is not None
+        )
+        list(Farm.objects.select_for_update().filter(pk__in=farm_ids).order_by("pk"))
+    candidates = _quota_candidates(member, existing, set(new_points))
+    own_quota = (
+        dict(existing.quota_holds.values_list("cycle_quota_id", "units")) if existing else {}
+    )
+    # Read shared inventory after waiting for quota locks, using the same clock
+    # for batch dates, effective Store reservations, and effective CSA holds.
+    decision_at = supplied_now or timezone.now()
+    _validate_selection_window(round_, member, existing, decision_at)
+    assignments = _assign_selection_farms(
+        draft, products, previous, selection=existing, now=decision_at
+    )
+    allocations = defaultdict(Decimal)
+    for group_id, rows in candidates.items():
+        needed = protected_points.pop(group_id, Decimal(0))
+        # A reduction releases newer quota before it gives up a carried hold.
+        for row in sorted(rows, key=lambda item: item[0].cycle.sequence):
+            quota, remaining = row
+            take = min(needed, remaining, own_quota.get(quota.pk, 0))
+            if take > 0:
+                allocations[quota.pk] += take
+                row[1] -= take
+                needed -= take
+        if needed:
+            _fail("csa_quota_insufficient")
+    if any(protected_points.values()):
+        _fail("csa_quota_insufficient")
+
+    for group_id, needed in new_points.items():
+        for row in candidates[group_id]:
             quota, remaining = row
             take = min(needed, remaining)
             if take > 0:
@@ -557,26 +707,12 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
                 needed -= take
         if needed:
             _fail("csa_quota_insufficient")
-        translation = _translation(product, locale)
-        draft.append(
-            (
-                product,
-                qty,
-                {
-                    "sku": product.sku,
-                    "name": translation.name,
-                    "unit_size": str(product.unit_size),
-                    "unit_label": product.unit_label_vi
-                    if locale == "vi"
-                    else product.unit_label_en,
-                    "quota_group_id": str(product.csa_quota_group_id),
-                    "quota_cost": str(product.csa_quota_cost),
-                    "unit_price_vnd": product.retail_price_vnd,
-                },
-            )
+    write_at = supplied_now or timezone.now()
+    _validate_selection_window(round_, member, existing, write_at)
+    if timezone.localdate(write_at) != timezone.localdate(decision_at):
+        assignments = _assign_selection_farms(
+            draft, products, previous, selection=existing, now=write_at
         )
-    # Inventory/quota locks may have waited beyond the selection deadline.
-    _validate_selection_window(round_, member, existing, supplied_now or timezone.now())
     selection = existing or CSASelection.objects.create(
         round=round_, membership=member, locale=locale, address_snapshot=address
     )
@@ -592,7 +728,10 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
         ]
     )
     CSAStockHold.objects.bulk_create(
-        [CSAStockHold(selection=selection, product=p, quantity=q) for p, q, _ in draft]
+        [
+            CSAStockHold(selection=selection, product=p, quantity=q, farm_id=assignments[p.pk])
+            for p, q, _ in draft
+        ]
     )
     CSAQuotaHold.objects.bulk_create(
         [
@@ -865,8 +1004,9 @@ def process_round(round_id, *, now=None, user=None, selection_ids=None):
 
 
 @transaction.atomic
-def cancel_round(*, round_id, actor, reason):
+def cancel_round(*, round_id, actor, reason, version=None):
     round_ = CSARound.objects.select_for_update().get(pk=round_id)
+    _check_schedule_version(round_, version)
     if round_.cancelled_at:
         return round_
     selections = round_.selections.exclude(state__in=TERMINAL)
@@ -896,7 +1036,16 @@ def cancel_round(*, round_id, actor, reason):
     round_.cancelled_at = timezone.now()
     round_.cancellation_reason = reason
     round_.cancelled_by = actor
-    round_.save(update_fields=["cancelled_at", "cancellation_reason", "cancelled_by", "updated_at"])
+    round_.version += 1
+    round_.save(
+        update_fields=[
+            "cancelled_at",
+            "cancellation_reason",
+            "cancelled_by",
+            "version",
+            "updated_at",
+        ]
+    )
     return round_
 
 

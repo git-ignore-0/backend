@@ -1178,6 +1178,7 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
         "0008_farmbrite_memberships_and_price_options",
     )
     executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
     try:
         executor.migrate([migrate_from])
         old_apps = executor.loader.project_state([migrate_from]).apps
@@ -1329,7 +1330,7 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
         assert MigratedUsage.objects.get(pk=usage.pk).note == "Historical delivery"
         assert MigratedAllocation.objects.get(line__order_id=usage.pk).units == 1
     finally:
-        MigrationExecutor(connection).migrate([migrate_to])
+        MigrationExecutor(connection).migrate(latest)
 
 
 @pytest.mark.django_db
@@ -1621,8 +1622,18 @@ def test_revoke_does_not_alter_usage_history(active_user, admin_api):
         {**usage_payload, "idempotency_key": str(uuid.uuid4())},
         format="json",
     )
-    assert replay.status_code == fresh.status_code == 409
-    assert replay.json()["errors"] == fresh.json()["errors"] == [{"code": "invalid_quota_usage"}]
+    assert replay.status_code == 200
+    assert replay.json()["data"]["id"] == str(order.pk)
+    assert replay.json()["meta"]["idempotent_replay"] is True
+    assert fresh.status_code == 409
+    assert fresh.json()["errors"] == [{"code": "invalid_quota_usage"}]
+    mismatched = admin_api.post(
+        "/api/v1/admin/membership-usage",
+        {**usage_payload, "idempotency_key": str(idempotency_key), "note": "Different delivery"},
+        format="json",
+    )
+    assert mismatched.status_code == 409
+    assert mismatched.json()["errors"] == [{"code": "usage_idempotency_conflict"}]
 
     membership.refresh_from_db()
     order.refresh_from_db()

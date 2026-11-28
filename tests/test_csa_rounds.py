@@ -6,17 +6,18 @@ from decimal import Decimal
 from threading import Barrier
 
 import pytest
+from django.contrib.auth.models import Group
 from django.db import close_old_connections, connection
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import StoreOrder
+from commerce.models import Product, StoreOrder
 from commerce.store_orders import StoreOrderError
 from farms.models import FarmProductStockBatch
 from identity.models import AccountStatus, User
 from memberships import csa_rounds as service
 from memberships.models import CSASelection, MembershipCycleQuota
-from tests.test_store_orders import attach_active_membership
+from tests.test_store_orders import assert_admin_action_receipt, attach_active_membership
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
@@ -172,10 +173,10 @@ def test_save_holds_points_and_stock_then_close_creates_order_once(context):
     selected = save(context)
     quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
     assert quota.remaining_units == 4
-    from commerce.store_orders import _active_reserved_stock
+    from commerce.inventory import inventory_capacity
     from memberships.services import quota_availability_rows
 
-    assert _active_reserved_stock([product.pk])[product.pk] == 2
+    assert inventory_capacity([product.pk], now=timezone.now()).total_demand[product.pk] == 2
     assert quota_availability_rows(membership)[0][2] == 2
     service.process_round(round_.pk, now=round_.closes_at)
     service.process_round(round_.pk, now=round_.closes_at)
@@ -248,11 +249,13 @@ def test_api_requires_scopes_and_owns_selection(context, access_token):
 def test_shared_store_and_manual_usage_cannot_spend_csa_holds(context):
     import uuid
 
-    from commerce.public_catalog import public_product_queryset
+    from commerce.public_catalog import public_product_queryset, with_public_product_capacity
     from memberships.services import InsufficientQuota, create_usage_order
 
     selected = save(context)
-    assert public_product_queryset().get(pk=context[1].pk).available_quantity == 8
+    product = public_product_queryset().get(pk=context[1].pk)
+    with_public_product_capacity([product])
+    assert product.available_quantity == 8
     with pytest.raises(InsufficientQuota):
         create_usage_order(
             membership_id=context[2].pk,
@@ -342,29 +345,28 @@ def test_freeze_preserves_old_round_until_delivery_day_and_blocks_new_round(cont
     assert sync_membership_status(member).status == "ended"
 
 
-def test_order_can_be_allocated_and_delivered_without_double_debit(context):
+def test_order_can_be_allocated_and_delivered_without_double_debit(context, access_token):
     import uuid
 
-    from commerce.store_orders import approve_store_order, deliver_store_order, source_inventory
+    from commerce.store_orders import source_inventory
 
     selected = save(context)
     service.process_round(context[3].pk, now=context[3].closes_at)
     selected.refresh_from_db()
     order = selected.order
-    allocations = source_inventory(order)["suggestion"]
-    approve_store_order(
-        order_id=order.pk,
-        actor=context[0],
-        idempotency_key=uuid.uuid4(),
-        allocations=[
-            {
-                "line_id": uuid.UUID(a["line_id"]),
-                "batch_id": uuid.UUID(a["batch_id"]),
-                "quantity": a["quantity"],
-            }
-            for a in allocations
-        ],
-    )
+    context[0].groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    admin = APIClient()
+    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    path = f"/api/v1/admin/store-orders/{order.pk}"
+    approval = {
+        "idempotency_key": str(uuid.uuid4()),
+        "allocations": source_inventory(order)["suggestion"],
+    }
+    approved = admin.post(f"{path}/approve", approval, format="json")
+    assert_admin_action_receipt(approved, order.pk, "approve", approval["idempotency_key"])
+    assert approved.json()["data"]["csa"]["selection"]["id"] == str(selected.pk)
     assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 2
     assert not selected.stock_holds.exists()
     with pytest.raises(service.CSARoundError):
@@ -374,7 +376,13 @@ def test_order_can_be_allocated_and_delivered_without_double_debit(context):
             deadline=service.delivery_start(context[3]) - timedelta(hours=1),
             now=context[3].closes_at,
         )
-    deliver_store_order(order_id=order.pk, actor=context[0], idempotency_key=uuid.uuid4())
+    delivery_key = str(uuid.uuid4())
+    delivered = admin.post(f"{path}/deliver", {"idempotency_key": delivery_key}, format="json")
+    assert_admin_action_receipt(delivered, order.pk, "deliver", delivery_key)
+    replay = admin.post(f"{path}/approve", approval, format="json")
+    assert_admin_action_receipt(replay, order.pk, "approve", approval["idempotency_key"])
+    assert replay.json()["data"]["status"] == "delivered"
+    assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 2
     selected.refresh_from_db()
     assert selected.state == "delivered"
 
@@ -499,8 +507,9 @@ def test_delayed_save_rechecks_cutoff_after_waiting_for_locks(context, monkeypat
     original = service._lock_resources
 
     def wait_then_lock(selection, products):
-        original(selection, products)
+        locked = original(selection, products)
         monkeypatch.setattr(timezone, "now", lambda: context[3].closes_at)
+        return locked
 
     monkeypatch.setattr(service, "_lock_resources", wait_then_lock)
     with pytest.raises(service.CSARoundError, match="csa_selection_locked"):
@@ -638,3 +647,310 @@ def test_native_csa_buy_again_is_rejected_by_api_as_well_as_projection(context):
     response = client.get(f"/api/v1/store-orders/{selected.order_id}/buy-again?locale=vi")
     assert response.status_code == 404
     assert StoreOrder.objects.count() == before
+
+
+def test_discontinued_selection_retains_snapshot_then_reduces_hold(context):
+    user, product, _, round_, _ = context
+    first = save(context, quantity=3)
+    snapshot = first.lines.get().snapshot
+    from commerce.services import transition_product
+
+    transition_product(
+        actor=user, product_id=product.pk, expected_status="active", target_status="discontinued"
+    )
+    product.retail_price_vnd += 1000
+    product.save(update_fields=["retail_price_vnd"])
+    kept = save(context, quantity=3, expected_revision=first.revision)
+    assert kept.lines.get().snapshot == snapshot
+    reduced = save(context, quantity=2, expected_revision=kept.revision)
+    assert reduced.lines.get().snapshot == snapshot
+    assert reduced.stock_holds.get().quantity == 2
+    assert reduced.quota_holds.get().units == Decimal("2")
+    with pytest.raises(service.CSARoundError, match="csa_product_unavailable"):
+        save(context, quantity=3, expected_revision=reduced.revision)
+    empty = service.save_selection(
+        round_id=round_.pk, user=user, lines=[], expected_revision=reduced.revision
+    )
+    assert not empty.stock_holds.exists()
+    assert not empty.quota_holds.exists()
+    with pytest.raises(service.CSARoundError, match="csa_product_unavailable"):
+        save(context, quantity=1, expected_revision=empty.revision)
+
+
+@pytest.mark.parametrize("target", ["draft", "discontinued"])
+def test_csa_catalog_uses_actual_hold_and_legacy_snapshot(context, target):
+    from types import SimpleNamespace
+
+    user, product, _, round_, _ = context
+    selected = save(context)
+    original = selected.lines.get().snapshot
+    product.retail_price_vnd += 1000
+    Product.objects.filter(pk=product.pk).update(
+        status=target,
+        is_active=target == "draft",
+        is_published=False,
+        retail_price_vnd=product.retail_price_vnd,
+    )
+    client = APIClient()
+    client.force_authenticate(user, token=SimpleNamespace(scope="profile email"))
+    path = f"/api/v1/csa-rounds/{round_.pk}/products"
+    rows = client.get(path).json()["data"]
+    assert len(rows) == 1
+    assert rows[0]["selection_mode"] == "held_only"
+    assert rows[0]["available_quantity"] == 2
+    assert rows[0]["unit_size"] == original["unit_size"]
+    assert rows[0]["csa_quota_group"]["cost"] == original["quota_cost"]
+    assert save(context, quantity=2).lines.get().snapshot == original
+    selected.stock_holds.all().delete()
+    assert client.get(path).json()["data"] == []
+    with pytest.raises(service.CSARoundError, match="csa_product_unavailable"):
+        save(context)
+
+
+def test_held_selection_keeps_terms_after_resale_and_cannot_recreate_hold_after_reopen(context):
+    from commerce.services import CatalogConflict, transition_product, update_product
+
+    user, product, membership, round_, _ = context
+    selection = save(context)
+    original = selection.lines.get().snapshot
+    transition_product(
+        actor=user, product_id=product.pk, expected_status="active", target_status="discontinued"
+    )
+    with pytest.raises(CatalogConflict, match="product_csa_hold_in_use"):
+        update_product(actor=user, product=product, payload={"csa_quota_cost": Decimal("2")})
+    update_product(actor=user, product=product, payload={"retail_price_vnd": 50000})
+    transition_product(
+        actor=user, product_id=product.pk, expected_status="discontinued", target_status="active"
+    )
+    assert save(context).lines.get().snapshot == original
+    transition_product(
+        actor=user, product_id=product.pk, expected_status="active", target_status="discontinued"
+    )
+
+    service.process_round(round_.pk, now=round_.closes_at)
+    selection.refresh_from_db()
+    assert selection.order.lines.get().unit_price_vnd_snapshot == original["unit_price_vnd"]
+    deadline = service.delivery_start(round_) - timedelta(hours=1)
+    service.reopen_selection(
+        selection_id=selection.pk, actor=user, deadline=deadline, now=round_.closes_at
+    )
+    assert not selection.stock_holds.exists()
+    assert not selection.lines.exists()
+    with pytest.raises(service.CSARoundError, match="csa_product_unavailable"):
+        save(context, now=round_.closes_at)
+    service.process_round(round_.pk, now=deadline)
+    service.process_round(round_.pk, now=deadline)
+    assert MembershipCycleQuota.objects.get(cycle__membership=membership).remaining_units == 4
+
+
+def test_reselection_protects_held_quota_across_cycles_without_duplicating_old_credit(
+    context, monkeypatch
+):
+    from commerce.models import ProductTranslation
+    from farms.models import FarmProduct
+    from memberships.models import MembershipCycle
+
+    user, product, membership, round_, now = context
+    today = timezone.localdate(now)
+    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
+    # Two overlapping quota rows in the test let the selection span both cycles,
+    # then the first expires while the reselection is still open.
+    quota.cycle.end_date = today + timedelta(days=1)
+    quota.cycle.save(update_fields=["end_date"])
+    cycle = MembershipCycle.objects.create(
+        membership=membership, sequence=2, start_date=today, end_date=today + timedelta(days=25)
+    )
+    new_quota = MembershipCycleQuota.objects.create(
+        cycle=cycle, product_snapshot=quota.product_snapshot, granted_units=4, remaining_units=4
+    )
+    round_.delivery_date = today + timedelta(days=3)
+    round_.save(update_fields=["delivery_date"])
+    FarmProductStockBatch.objects.filter(farm_product__product=product).update(
+        end_date=today + timedelta(days=3)
+    )
+    other = Product.objects.create(
+        category=product.category,
+        sku="SECOND",
+        slug="second",
+        status="active",
+        is_published=True,
+        unit_size=1,
+        unit_label_vi="kg",
+        unit_label_en="kg",
+        retail_price_vnd=40000,
+        csa_quota_group=product.csa_quota_group,
+        csa_quota_cost=1,
+    )
+    ProductTranslation.objects.create(product=other, locale="vi", name="Second")
+    offer = FarmProduct.objects.create(farm=product.farm_offers.get().farm, product=other)
+    FarmProductStockBatch.objects.create(
+        farm_product=offer, start_date=today, end_date=today + timedelta(days=3), quantity_units=10
+    )
+
+    original = save(context, quantity=3)
+    service.process_round(round_.pk, now=round_.closes_at)
+    deadline = service.delivery_start(round_) - timedelta(hours=1)
+    service.reopen_selection(
+        selection_id=original.pk, actor=user, deadline=deadline, now=round_.closes_at
+    )
+
+    def choose(first, second, moment):
+        return service.save_selection(
+            round_id=round_.pk,
+            user=user,
+            now=moment,
+            lines=[
+                {"product_id": product.pk, "quantity": first},
+                {"product_id": other.pk, "quantity": second},
+            ],
+        )
+
+    draft = choose(3, 2, round_.closes_at)
+    assert dict(draft.quota_holds.values_list("cycle_quota_id", "units")) == {
+        quota.pk: 4,
+        new_quota.pk: 1,
+    }
+    Product.objects.filter(pk=product.pk).update(
+        status="discontinued", is_active=False, is_published=False
+    )
+    later = now + timedelta(days=1)
+    monkeypatch.setattr(timezone, "now", lambda: later)
+    updated = choose(2, 3, later)
+    assert updated.stock_holds.get(product=product).quantity == 2
+    assert sum(updated.quota_holds.values_list("units", flat=True)) == 5
+    assert updated.quota_holds.filter(cycle_quota=quota).exists()
+    updated = choose(2, 1, later)
+    assert dict(updated.quota_holds.values_list("cycle_quota_id", "units")) == {quota.pk: 3}
+    confirmed = service.confirm_selection(selection_id=updated.pk, user=user, now=later)
+    service.confirm_selection(selection_id=updated.pk, user=user, now=later)
+    quota.refresh_from_db()
+    new_quota.refresh_from_db()
+    assert confirmed.order.lines.count() == 2
+    assert quota.remaining_units + new_quota.remaining_units == 5
+    assert not confirmed.quota_holds.exists()
+
+
+def test_member_round_detail_respects_history_visibility_and_returns_only_own_selection(context):
+    from types import SimpleNamespace
+
+    user, _, _, round_, now = context
+    own = save(context)
+    client = APIClient()
+    client.force_authenticate(user, token=SimpleNamespace(scope="profile email"))
+    url = f"/api/v1/csa-rounds/{round_.pk}"
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response["Cache-Control"] == "private, no-store"
+    assert response.json()["data"]["id"] == str(round_.pk)
+    assert response.json()["selection"]["id"] == str(own.pk)
+
+    other = User.objects.create_user(
+        email="unrelated-round-user@example.com", name="Other member", status=AccountStatus.ACTIVE
+    )
+    client.force_authenticate(other, token=SimpleNamespace(scope="profile email"))
+    assert client.get(url).json()["selection"] is None
+    round_.opens_at = now - timedelta(days=4)
+    round_.closes_at = now - timedelta(days=3)
+    round_.delivery_date = now.date() - timedelta(days=2)
+    round_.save(update_fields=["opens_at", "closes_at", "delivery_date"])
+    assert client.get(url).status_code == 404
+    client.force_authenticate(user, token=SimpleNamespace(scope="profile email"))
+    assert client.get(url).json()["selection"]["id"] == str(own.pk)
+    client.force_authenticate(user, token=SimpleNamespace(scope="profile"))
+    assert client.get(url).status_code == 403
+
+
+def test_csa_configuration_create_receipt_and_version_guard_prevent_duplicate_publish(
+    context, access_token
+):
+    import uuid
+
+    from memberships.models import CSARoundConfiguration
+
+    user, _, _, _, now = context
+    admin_group, _ = Group.objects.get_or_create(name="website_admin")
+    user.groups.add(admin_group)
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    endpoint = "/api/v1/admin/csa-round-configurations"
+    key = str(uuid.uuid4())
+    payload = {
+        "name": "Hardening draft",
+        "opens_at": (now + timedelta(hours=1)).isoformat(),
+        "closes_at": (now + timedelta(hours=2)).isoformat(),
+        "delivery_date": (now.date() + timedelta(days=2)).isoformat(),
+        "recurrence_mode": "draft",
+        "idempotency_key": key,
+    }
+    created = client.post(endpoint, payload, format="json")
+    assert created.status_code == 201, created.json()
+    configuration = created.json()["data"]
+    resource = f"{endpoint}/{configuration['id']}"
+    assert configuration["version"] == 1
+    replay = client.post(endpoint, payload, format="json")
+    assert replay.status_code == 200
+    assert replay.json() == client.get(endpoint, {"creation_key": key}).json()
+    assert replay.json()["meta"]["action_receipt"] == {
+        "action": "create_csa_configuration",
+        "resource_id": configuration["id"],
+        "idempotency_key": key,
+    }
+    conflict = client.post(endpoint, {**payload, "name": "Different intent"}, format="json")
+    assert conflict.status_code == 409
+    assert conflict.json()["errors"][0]["code"] == "idempotency_conflict"
+    edited = client.patch(resource, {"version": 1, "name": "Updated"}, format="json")
+    assert edited.json()["data"]["version"] == 2
+    for stale in (
+        client.patch(resource, {"version": 1, "name": "Stale"}, format="json"),
+        client.delete(resource, {"version": 1}, format="json"),
+        client.post(f"{resource}/publish", {"version": 1}, format="json"),
+    ):
+        assert stale.status_code == 409
+        assert stale.json()["errors"][0]["code"] == "version_conflict"
+    published = client.post(f"{resource}/publish", {"version": 2}, format="json")
+    assert published.json()["data"]["version"] == 3
+    replay = client.post(endpoint, payload, format="json")
+    assert replay.status_code == 200
+    assert replay.json()["data"]["id"] == configuration["id"]
+    assert CSARoundConfiguration.objects.get(pk=configuration["id"]).rounds.count() == 1
+
+
+def test_occurrence_edit_and_companion_settings_cannot_overwrite_a_newer_version(
+    context, access_token
+):
+    user, _, _, round_, now = context
+    user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    url = f"/api/v1/admin/csa-rounds/{round_.pk}"
+    original = client.get(url).json()["data"]
+    assert original.get("version") == 1
+    companion = client.patch(
+        f"{url}/companion-delivery",
+        {
+            "version": 1,
+            "companion_delivery_enabled": True,
+            "companion_delivery_cutoff": (now + timedelta(hours=1)).isoformat(),
+        },
+        format="json",
+    )
+    assert companion.status_code == 200, companion.json()
+    assert companion.json()["data"]["version"] == 2
+    for stale in (
+        client.patch(url, {"version": 1, "name": "Stale edit"}, format="json"),
+        client.post(f"{url}/publish", {"version": 1}, format="json"),
+        client.post(f"{url}/cancel", {"version": 1, "reason": "Stale action"}, format="json"),
+        client.patch(
+            f"{url}/companion-delivery",
+            {"version": 1, "companion_delivery_enabled": False},
+            format="json",
+        ),
+    ):
+        assert stale.status_code == 409
+        assert stale.json()["errors"][0]["code"] == "version_conflict"
+    updated = client.patch(url, {"version": 2, "name": "Fresh edit"}, format="json").json()["data"]
+    assert (updated["version"], updated["name"]) == (3, "Fresh edit")

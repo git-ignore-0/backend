@@ -1,5 +1,6 @@
 from datetime import timedelta
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import Group
@@ -42,6 +43,7 @@ def make_product(sku="TOMATO-500G", *, active=True, published=True):
         unit_label_vi="kg",
         unit_label_en="kg",
         retail_price_vnd=25000,
+        status="active" if published else "draft" if active else "discontinued",
         is_active=active,
         is_published=published,
     )
@@ -97,6 +99,7 @@ def test_farm_payload_counts_only_active_links_by_current_stock(farm_admin_api):
         farm=farm,
         product=make_product("STOPPED"),
         is_active=False,
+        removed_at=timezone.now(),
     )
     FarmProductStockBatch.objects.create(
         farm_product=stopped,
@@ -154,15 +157,26 @@ def test_stock_batches_allow_overlaps_and_enforce_valid_quantity_and_dates():
 
 
 @pytest.mark.django_db
-def test_linking_product_creates_first_batch_atomically_and_returns_stock_summary(farm_admin_api):
+def test_first_supply_batch_updates_stock_summary_after_linking(farm_admin_api):
     farm = make_farm()
     product = make_product()
     today = timezone.localdate()
 
+    products_url = f"/api/v1/admin/farms/{farm.pk}/products"
+    linked = farm_admin_api.post(
+        f"{products_url}/bulk",
+        {"product_ids": [str(product.pk)], "idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert linked.status_code == 201, linked.json()
+    relation = FarmProduct.objects.get(farm=farm, product=product)
+    assert not relation.stock_batches.exists()
+    detail = f"{products_url}/{product.pk}"
     response = farm_admin_api.post(
-        f"/api/v1/admin/farms/{farm.pk}/products",
+        f"{detail}/batches",
         {
-            "product_id": str(product.pk),
+            "expected_link_id": str(relation.pk),
+            "expected_version": relation.version,
             **batch_payload(
                 start_date=today - timedelta(days=4),
                 end_date=today + timedelta(days=2),
@@ -173,12 +187,11 @@ def test_linking_product_creates_first_batch_atomically_and_returns_stock_summar
     )
 
     assert response.status_code == 201, response.json()
-    data = response.json()["data"]
+    data = farm_admin_api.get(detail).json()["data"]
     assert data["available_quantity"] == 10
     assert data["batch_count"] == 1
     assert data["active_batch_count"] == 1
     assert data["next_expiry_date"] == (today + timedelta(days=2)).isoformat()
-    relation = FarmProduct.objects.get(farm=farm, product=product)
     batch = relation.stock_batches.get()
     assert (batch.start_date, batch.end_date, batch.quantity_units) == (
         today - timedelta(days=4),
@@ -188,30 +201,29 @@ def test_linking_product_creates_first_batch_atomically_and_returns_stock_summar
 
 
 @pytest.mark.django_db
-def test_linking_product_rejects_expired_or_nonpositive_first_batch_without_partial_link(
-    farm_admin_api,
-):
+def test_first_supply_batch_rejects_expired_or_nonpositive_values(farm_admin_api):
     farm = make_farm()
+    product = make_product()
+    relation = FarmProduct.objects.create(farm=farm, product=product)
     today = timezone.localdate()
 
-    for index, payload in enumerate(
-        [
-            batch_payload(
-                start_date=today - timedelta(days=10),
-                end_date=today - timedelta(days=1),
-            ),
-            batch_payload(start_date=today, end_date=today, quantity_units=0),
-            batch_payload(start_date=today + timedelta(days=1), end_date=today),
-        ]
+    for payload in (
+        batch_payload(
+            start_date=today - timedelta(days=10),
+            end_date=today - timedelta(days=1),
+        ),
+        batch_payload(start_date=today, end_date=today, quantity_units=0),
+        batch_payload(start_date=today + timedelta(days=1), end_date=today),
     ):
-        product = make_product(f"INVALID-BATCH-{index}")
         response = farm_admin_api.post(
-            f"/api/v1/admin/farms/{farm.pk}/products",
-            {"product_id": str(product.pk), **payload},
+            f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}/batches",
+            {"expected_link_id": str(relation.pk), "expected_version": 1, **payload},
             format="json",
         )
         assert response.status_code == 400, response.json()
-        assert not FarmProduct.objects.filter(farm=farm, product=product).exists()
+        assert not relation.stock_batches.exists()
+        relation.refresh_from_db()
+        assert relation.version == 1
 
 
 @pytest.mark.django_db
@@ -225,15 +237,20 @@ def test_admin_can_add_overlapping_batches_and_filter_computed_statuses(farm_adm
     for quantity in (10, 10):
         created = farm_admin_api.post(
             base,
-            batch_payload(
-                start_date=today - timedelta(days=1),
-                end_date=today + timedelta(days=6),
-                quantity_units=quantity,
-            ),
+            {
+                "expected_link_id": str(relation.pk),
+                "expected_version": relation.version,
+                **batch_payload(
+                    start_date=today - timedelta(days=1),
+                    end_date=today + timedelta(days=6),
+                    quantity_units=quantity,
+                ),
+            },
             format="json",
         )
         assert created.status_code == 201, created.json()
         assert created.json()["data"]["status"] == "active"
+        relation.refresh_from_db()
     FarmProductStockBatch.objects.create(
         farm_product=relation,
         start_date=today + timedelta(days=7),
@@ -391,7 +408,7 @@ def test_admin_product_search_does_not_multiply_stock_by_translation_count(farm_
 def test_creating_an_additional_batch_locks_product_unit_definition(farm_admin_api):
     farm = make_farm()
     product = make_product()
-    FarmProduct.objects.create(farm=farm, product=product)
+    relation = FarmProduct.objects.create(farm=farm, product=product)
     today = timezone.localdate()
 
     with patch.object(
@@ -401,9 +418,66 @@ def test_creating_an_additional_batch_locks_product_unit_definition(farm_admin_a
     ) as lock_product:
         response = farm_admin_api.post(
             f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}/batches",
-            batch_payload(start_date=today, end_date=today),
+            {
+                "expected_link_id": str(relation.pk),
+                "expected_version": relation.version,
+                **batch_payload(start_date=today, end_date=today),
+            },
             format="json",
         )
 
     assert response.status_code == 201, response.json()
     lock_product.assert_called_once_with()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", ["draft", "discontinued"])
+def test_non_selling_product_cannot_extend_inventory(farm_admin_api, status):
+    farm = make_farm()
+    product = make_product()
+    Product.objects.filter(pk=product.pk).update(
+        status=status, is_active=status == "draft", is_published=False
+    )
+    today = timezone.localdate()
+    products_url = f"/api/v1/admin/farms/{farm.pk}/products"
+    values = batch_payload(start_date=today, end_date=today + timedelta(days=2))
+    linking = farm_admin_api.post(
+        f"{products_url}/bulk",
+        {"product_ids": [str(product.pk)], "idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert linking.status_code == 409
+    assert linking.json()["errors"][0]["code"] == "product_inactive"
+    relation = FarmProduct.objects.create(farm=farm, product=product)
+    batch = FarmProductStockBatch.objects.create(
+        farm_product=relation,
+        start_date=today + timedelta(days=2),
+        end_date=today + timedelta(days=4),
+        quantity_units=10,
+    )
+    batches_url = f"{products_url}/{product.pk}/batches"
+    assert (
+        farm_admin_api.post(
+            batches_url,
+            {"expected_link_id": str(relation.pk), "expected_version": relation.version, **values},
+            format="json",
+        ).status_code
+        == 409
+    )
+    for change in (
+        {"quantity_units": 11},
+        {"start_date": (today + timedelta(days=1)).isoformat()},
+        {"end_date": (today + timedelta(days=5)).isoformat(), "quantity_units": 9},
+    ):
+        rejected = farm_admin_api.patch(
+            f"{batches_url}/{batch.pk}",
+            {"version": batch.version, **change},
+            format="json",
+        )
+        assert rejected.status_code == 409, rejected.json()
+    reduced = farm_admin_api.patch(
+        f"{batches_url}/{batch.pk}",
+        {"version": batch.version, "quantity_units": 9},
+        format="json",
+    )
+    assert reduced.status_code == 200, reduced.json()

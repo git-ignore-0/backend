@@ -4,7 +4,12 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+STORE_CHECKOUT_MAX_QUANTITY = 999
+STORE_CHECKOUT_MAX_LINES = 50
+STORE_LEGACY_ALLOCATION_MAX_QUANTITY = 999_999
 PUBLIC_STORE_MAX_PRICE_VND = 1_000_000_000
+# Order clients use safe integer arithmetic even for VND serialized as strings.
+MAX_STORE_ORDER_AMOUNT_VND = 9_007_199_254_740_991
 
 
 class CatalogTreeLock(models.Model):
@@ -114,6 +119,15 @@ class CategoryTranslation(models.Model):
         return f"{self.category.slug} ({self.locale})"
 
 
+class ProductStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    ACTIVE = "active", "Active"
+    DISCONTINUED = "discontinued", "Discontinued"
+
+
+HISTORICAL_ORDER_PRODUCT_STATUSES = (ProductStatus.ACTIVE, ProductStatus.DISCONTINUED)
+
+
 class Product(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     category = models.ForeignKey(Category, related_name="products", on_delete=models.PROTECT)
@@ -140,6 +154,9 @@ class Product(models.Model):
     )
     is_active = models.BooleanField(default=True)
     is_published = models.BooleanField(default=False)
+    # Legacy columns mirror status during rollout and rollback.
+    status = models.CharField(max_length=12, choices=ProductStatus, default=ProductStatus.DRAFT)
+    version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -162,6 +179,18 @@ class Product(models.Model):
             models.CheckConstraint(
                 condition=Q(is_published=False) | Q(is_active=True),
                 name="commerce_product_published_active",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=ProductStatus.values),
+                name="commerce_product_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status=ProductStatus.DRAFT, is_active=True, is_published=False)
+                    | Q(status=ProductStatus.ACTIVE, is_active=True, is_published=True)
+                    | Q(status=ProductStatus.DISCONTINUED, is_active=False, is_published=False)
+                ),
+                name="commerce_product_status_legacy_flags_match",
             ),
         ]
 
@@ -230,6 +259,10 @@ class StoreOrder(models.Model):
     )
     create_idempotency_key = models.UUIDField(unique=True, editable=False)
     request_fingerprint = models.CharField(max_length=64, editable=False)
+    admin_creation_receipt = models.OneToOneField(
+        "content.AdminCreationReceipt", null=True, editable=False, on_delete=models.PROTECT
+    )
+    is_historical = models.BooleanField(default=False, editable=False)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
     phone_e164_snapshot = models.CharField(max_length=16)
@@ -346,6 +379,16 @@ class StoreOrder(models.Model):
         ]
         constraints = [
             models.CheckConstraint(
+                condition=Q(is_historical=False)
+                | Q(
+                    admin_creation_receipt__isnull=False,
+                    status=StoreOrderStatus.DELIVERED,
+                    delivery_date__isnull=False,
+                    expires_at__isnull=True,
+                ),
+                name="store_historical_order_terminal",
+            ),
+            models.CheckConstraint(
                 condition=Q(status__in=StoreOrderStatus.values),
                 name="commerce_store_order_status_valid",
             ),
@@ -446,6 +489,9 @@ class StoreStockReservation(models.Model):
     )
     product = models.ForeignKey(
         Product, related_name="store_stock_reservations", on_delete=models.PROTECT
+    )
+    farm = models.ForeignKey(
+        "farms.Farm", null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
     )
     quantity = models.PositiveIntegerField()
     released_at = models.DateTimeField(null=True, blank=True)

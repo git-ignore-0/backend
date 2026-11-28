@@ -3,24 +3,39 @@ from django.db.models import CharField, Count, Exists, OuterRef, Prefetch, Q, Su
 from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from rest_framework import status, viewsets
-from rest_framework.exceptions import NotFound
+from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from commerce.models import Category, Product, ProductTranslation, ShippingAddress
+from commerce.models import (
+    HISTORICAL_ORDER_PRODUCT_STATUSES,
+    STORE_CHECKOUT_MAX_LINES,
+    Category,
+    Product,
+    ProductStatus,
+    ProductTranslation,
+    ShippingAddress,
+)
 from commerce.public_catalog import (
+    _public_product_filter,
     public_category_payloads,
     public_product_payload,
     public_product_queryset,
+    with_public_product_capacity,
 )
 from commerce.serializers import (
     AccountShippingAddressSerializer,
+    AdminCreationQuerySerializer,
     AdminShippingAddressSerializer,
     CategoryQuerySerializer,
     CategoryWriteSerializer,
+    ProductCreateSerializer,
     ProductQuerySerializer,
-    ProductWriteSerializer,
+    ProductTransitionSerializer,
+    ProductUpdateSerializer,
+    ProductVersionSerializer,
     PublicStoreLocaleSerializer,
     PublicStoreProductQuerySerializer,
     ShippingLocaleSerializer,
@@ -33,6 +48,9 @@ from commerce.services import (
     create_product,
     delete_category,
     delete_product,
+    legacy_product_flags,
+    product_capabilities,
+    transition_product,
     update_category,
     update_product,
 )
@@ -48,7 +66,13 @@ from commerce.shipping import (
     shipping_address_payload,
     shipping_settings_payload,
 )
-from content.models import MediaAsset
+from content.creation_receipts import (
+    CreationIdempotencyConflict,
+    create_with_receipt,
+    creation_receipt_meta,
+    find_creation_receipt,
+)
+from content.models import AdminCreationReceipt, MediaAsset
 from content.permissions import IsWebsiteAdmin
 from content.serializers import media_payload
 from content.services import delete_orphan_media_asset
@@ -95,12 +119,12 @@ class PublicStoreProductListView(APIView):
                 | Q(translations__name__icontains=search)
                 | Q(category__translations__name__icontains=search)
                 | Q(
-                    farm_offers__is_active=True,
+                    farm_offers__removed_at__isnull=True,
                     farm_offers__farm__is_active=True,
                     farm_offers__farm__name_vi__icontains=search,
                 )
                 | Q(
-                    farm_offers__is_active=True,
+                    farm_offers__removed_at__isnull=True,
                     farm_offers__farm__is_active=True,
                     farm_offers__farm__name_en__icontains=search,
                 )
@@ -147,7 +171,7 @@ class PublicStoreProductListView(APIView):
         total = rows.count()
         page = data["page"]
         page_size = data["page_size"]
-        items = rows[(page - 1) * page_size : page * page_size]
+        items = with_public_product_capacity(rows[(page - 1) * page_size : page * page_size])
         return no_store(
             Response(
                 {
@@ -167,6 +191,7 @@ class PublicStoreProductDetailView(APIView):
         query = PublicStoreLocaleSerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         item = get_object_or_404(public_product_queryset(detail=True), slug=slug)
+        with_public_product_capacity([item])
         return no_store(
             Response(
                 {
@@ -408,8 +433,10 @@ def product_payload(item, request, *, include_document=True):
         "csa_quota_cost": item.csa_quota_cost,
         "primary_image_id": str(item.primary_image_id) if item.primary_image_id else None,
         "primary_image": media_payload(item.primary_image, request) if item.primary_image else None,
-        "is_active": item.is_active,
-        "is_published": item.is_published,
+        "status": item.status,
+        "version": item.version,
+        **legacy_product_flags(item.status),
+        **({"capabilities": product_capabilities(item)} if include_document else {}),
         "translations": _translations(item, include_document=include_document),
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
@@ -476,10 +503,36 @@ class AdminProductViewSet(viewsets.ViewSet):
     lookup_value_converter = "uuid"
 
     def list(self, request):
+        if "creation_key" in request.query_params:
+            query = AdminCreationQuerySerializer(data=request.query_params)
+            query.is_valid(raise_exception=True)
+            if len(request.query_params.getlist("creation_key")) != 1:
+                raise ValidationError({"creation_key": "Provide this parameter once."})
+            receipt = find_creation_receipt(
+                actor=request.user,
+                action=AdminCreationReceipt.Action.PRODUCT,
+                key=query.validated_data["creation_key"],
+            )
+            if receipt is None:
+                return no_store(
+                    Response({"errors": [{"code": "create_receipt_not_found"}]}, status=404)
+                )
+            return self.creation_response(request, receipt, created=False)
+        if {"order_kind", "product_ids"} & request.query_params.keys():
+            for key, values in request.query_params.lists():
+                if len(values) > 1:
+                    raise ValidationError({key: "Provide this parameter once."})
         query = ProductQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         data = query.validated_data
         rows = product_queryset(include_document=False)
+        order_kind = data.get("order_kind")
+        if order_kind == "new":
+            rows = rows.filter(_public_product_filter())
+        elif order_kind == "historical":
+            rows = rows.filter(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES)
+        if "product_ids" in data:
+            rows = rows.filter(pk__in=data["product_ids"])
         if search := data["search"]:
             rows = rows.filter(
                 Q(sku__icontains=search)
@@ -494,15 +547,24 @@ class AdminProductViewSet(viewsets.ViewSet):
                 | Q(category__parent_id=category_id)
                 | Q(category__parent__parent_id=category_id)
             )
-        if "is_active" in data:
-            rows = rows.filter(is_active=data["is_active"])
-        if "is_published" in data:
-            rows = rows.filter(is_published=data["is_published"])
+        if "status" in data:
+            rows = rows.filter(status=data["status"])
+        if {"is_active", "is_published"} & data.keys():
+            rows = rows.filter(
+                status__in=[
+                    value
+                    for value in ProductStatus.values
+                    if all(
+                        data.get(key, flag) == flag
+                        for key, flag in legacy_product_flags(value).items()
+                    )
+                ]
+            )
         if "csa_eligible" in data:
             rows = rows.filter(csa_quota_group__isnull=not data["csa_eligible"])
         total = rows.count()
         page = data["page"]
-        page_size = 30
+        page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
         items = rows[(page - 1) * page_size : page * page_size]
         return no_store(
             Response(
@@ -516,12 +578,40 @@ class AdminProductViewSet(viewsets.ViewSet):
         )
 
     def create(self, request):
-        serializer = ProductWriteSerializer(data=request.data)
+        serializer = ProductCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        product = create_product(actor=request.user, payload=serializer.validated_data)
-        item = product_queryset().get(pk=product.pk)
+        data = dict(serializer.validated_data)
+        key = data.pop("idempotency_key", None)
+        try:
+            if key is not None:
+                receipt, created = create_with_receipt(
+                    actor=request.user,
+                    action=AdminCreationReceipt.Action.PRODUCT,
+                    key=key,
+                    payload=data,
+                    create=lambda: create_product(actor=request.user, payload=data),
+                )
+                return self.creation_response(request, receipt, created=created)
+            product = create_product(actor=request.user, payload=data)
+        except CatalogConflict as error:
+            return conflict_response(error)
+        except CreationIdempotencyConflict:
+            return conflict_response(CatalogConflict("idempotency_conflict"))
+        item = get_object_or_404(product_queryset(), pk=product.pk)
         return no_store(
             Response({"data": product_payload(item, request)}, status=status.HTTP_201_CREATED)
+        )
+
+    def creation_response(self, request, receipt, *, created):
+        item = product_queryset().filter(pk=receipt.resource_id).first()
+        return no_store(
+            Response(
+                {
+                    "data": product_payload(item, request) if item else None,
+                    "meta": creation_receipt_meta(receipt, replayed=not created),
+                },
+                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+            )
         )
 
     def retrieve(self, request, pk=None):
@@ -530,19 +620,48 @@ class AdminProductViewSet(viewsets.ViewSet):
 
     @transaction.atomic
     def partial_update(self, request, pk=None):
-        product = get_object_or_404(Product.objects.select_for_update(), pk=pk)
-        serializer = ProductWriteSerializer(data=request.data, partial=True)
+        product = get_object_or_404(Product, pk=pk)
+        serializer = ProductUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         try:
-            update_product(actor=request.user, product=product, payload=serializer.validated_data)
+            data = dict(serializer.validated_data)
+            version = data.pop("version", None)
+            update_product(actor=request.user, product=product, payload=data, version=version)
+        except Product.DoesNotExist as error:
+            raise NotFound() from error
         except CatalogConflict as error:
             return conflict_response(error)
-        return no_store(Response({"data": product_payload(product_queryset().get(pk=pk), request)}))
+        return no_store(
+            Response(
+                {"data": product_payload(get_object_or_404(product_queryset(), pk=pk), request)}
+            )
+        )
+
+    @action(detail=True, methods=["post"], url_path="transition")
+    @transaction.atomic
+    def transition(self, request, pk=None):
+        serializer = ProductTransitionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            transition_product(actor=request.user, product_id=pk, **serializer.validated_data)
+        except Product.DoesNotExist as error:
+            raise NotFound() from error
+        except CatalogConflict as error:
+            return conflict_response(error)
+        return no_store(
+            Response(
+                {"data": product_payload(get_object_or_404(product_queryset(), pk=pk), request)}
+            )
+        )
 
     def destroy(self, request, pk=None):
         product = get_object_or_404(Product, pk=pk)
+        serializer = ProductVersionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
-            delete_product(actor=request.user, product=product)
+            delete_product(actor=request.user, product=product, **serializer.validated_data)
+        except Product.DoesNotExist as error:
+            raise NotFound() from error
         except CatalogConflict as error:
             return conflict_response(error)
         return no_store(Response(status=status.HTTP_204_NO_CONTENT))

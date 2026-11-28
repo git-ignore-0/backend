@@ -7,13 +7,21 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import F, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
+from commerce.inventory import (
+    WAITING_STATES,
+    active_stock_batches,
+    effective_store_stock_reservations,
+    inventory_capacity,
+    inventory_wire_quantity,
+)
 from commerce.models import (
-    PUBLIC_STORE_MAX_PRICE_VND,
+    STORE_CHECKOUT_MAX_QUANTITY,
+    STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     CatalogTreeLock,
     Product,
     ShippingAddress,
@@ -28,6 +36,7 @@ from commerce.models import (
     StoreStockMovementKind,
     StoreStockReservation,
 )
+from commerce.public_catalog import _public_product_filter
 from commerce.shipping import (
     active_shipping_area,
     shipping_address_version,
@@ -40,6 +49,13 @@ from commerce.store_delivery import (
 )
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
+from farms.stock import (
+    batch_net_sold,
+    batch_remaining_units,
+    is_current_stock_batch,
+    product_stock_totals_query,
+    stock_movement_totals,
+)
 from identity.locks import lock_user_for_shared_read
 from members.administrative_units import province_exists, ward_choices
 from memberships.coupons import (
@@ -79,11 +95,6 @@ from referrals.store_rewards import (
 REVIEW_WINDOW = timedelta(hours=8)
 NEW_PAYMENT_WINDOW = timedelta(hours=12)
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
-WAITING_STATES = {
-    StoreOrderStatus.PENDING_REVIEW,
-    StoreOrderStatus.PAYMENT_PENDING,
-    StoreOrderStatus.PAYMENT_REVIEW,
-}
 
 
 def delivery_end(order):
@@ -192,140 +203,86 @@ def _translation(product, locale):
 
 
 def _net_sold_by_batch(batch_ids):
-    result = defaultdict(int)
-    rows = (
-        StoreStockMovement.objects.filter(batch_id__in=batch_ids)
-        .values("batch_id", "kind")
-        .annotate(total=Sum("quantity"))
-    )
-    for row in rows:
-        sign = 1 if row["kind"] == StoreStockMovementKind.SALE else -1
-        result[row["batch_id"]] += sign * row["total"]
-    return result
+    rows = stock_movement_totals(StoreStockMovement.objects.filter(batch_id__in=batch_ids))
+    return defaultdict(int, rows.values_list("batch_id", "net_sold"))
 
 
-def active_product_stock(product_ids, *, lock=False):
-    today = timezone.localdate()
-    batches = (
-        FarmProductStockBatch.objects.filter(
-            farm_product__product_id__in=product_ids,
-            farm_product__farm__is_active=True,
-            farm_product__is_active=True,
-            cancelled_at__isnull=True,
-            start_date__lte=today,
-            end_date__gte=today,
-        )
-        .select_related("farm_product__farm")
-        .order_by("farm_product__product_id", "end_date", "start_date", "id")
-    )
-    if lock:
-        batches = batches.select_for_update()
-    batches = list(batches)
-    net_sold = _net_sold_by_batch([item.pk for item in batches])
-    totals = defaultdict(int)
-    for batch in batches:
-        totals[batch.farm_product.product_id] += max(0, batch.quantity_units - net_sold[batch.pk])
-    return totals, batches
-
-
-def _active_reserved_stock(product_ids, *, exclude_order=None, exclude_selection=None):
-    rows = StoreStockReservation.objects.filter(
-        product_id__in=product_ids,
-        released_at__isnull=True,
-        line__order__status__in=[
-            StoreOrderStatus.PAYMENT_PENDING,
-            StoreOrderStatus.PENDING_REVIEW,
-            StoreOrderStatus.PAYMENT_REVIEW,
-        ],
-        line__order__expires_at__gt=timezone.now(),
-    )
-    if exclude_order is not None:
-        rows = rows.exclude(line__order=exclude_order)
-    totals = {
-        row["product_id"]: row["total"]
-        for row in rows.values("product_id").annotate(total=Sum("quantity"))
-    }
-    from memberships.csa_rounds import reserved_stock
-    from memberships.models import CSASelection
-
-    selection = exclude_selection
-    if selection is None and exclude_order is not None:
-        selection = CSASelection.objects.filter(order=exclude_order).first()
-    for product_id, quantity in reserved_stock(product_ids, exclude_selection=selection).items():
-        totals[product_id] = totals.get(product_id, 0) + quantity
-    return totals
+def active_product_stock_totals(
+    product_ids, *, now=None, exclude_source_id=None, exclude_farm_id=None
+):
+    """Read inventory totals without loading batch or supplier models."""
+    batches = active_stock_batches(now=now).filter(farm_product__product_id__in=product_ids)
+    if exclude_source_id is not None:
+        batches = batches.exclude(farm_product_id=exclude_source_id)
+    if exclude_farm_id is not None:
+        batches = batches.exclude(farm_product__farm_id=exclude_farm_id)
+    stock = product_stock_totals_query(batches)
+    return dict(stock.values_list("farm_product__product_id", "total"))
 
 
 def ensure_batch_change_preserves_reservations(
-    batch, *, quantity_units=None, start_date=None, end_date=None, cancelling=False
+    batch, *, quantity_units=None, start_date=None, end_date=None, cancelling=False, now=None
 ):
-    product_id = batch.farm_product.product_id
-    totals, _batches = active_product_stock([product_id], lock=True)
-    reserved = _active_reserved_stock([product_id]).get(product_id, 0)
+    from copy import copy
+
+    # All source writers and demand writers serialize on the Product row.
+    now = now or timezone.now()
+    today = timezone.localdate(now)
+    source = batch.farm_product
     net_sold = _net_sold_by_batch([batch.pk]).get(batch.pk, 0)
-    new_quantity = batch.quantity_units if quantity_units is None else quantity_units
-    if new_quantity < net_sold:
+    proposed = copy(batch)
+    proposed.quantity_units = batch.quantity_units if quantity_units is None else quantity_units
+    if proposed.quantity_units < net_sold:
         raise StoreOrderError("stock_sold")
-    today = timezone.localdate()
-    currently_eligible = (
-        batch.cancelled_at is None
-        and batch.farm_product.is_active
-        and batch.farm_product.farm.is_active
-        and batch.start_date <= today <= batch.end_date
-    )
-    next_eligible = (
-        not cancelling
-        and batch.farm_product.is_active
-        and batch.farm_product.farm.is_active
-        and (start_date or batch.start_date) <= today <= (end_date or batch.end_date)
-    )
-    current_remaining = max(0, batch.quantity_units - net_sold) if currently_eligible else 0
-    next_remaining = max(0, new_quantity - net_sold) if next_eligible else 0
-    if totals.get(product_id, 0) - current_remaining + next_remaining < reserved:
-        raise StoreOrderError("stock_reserved")
+    proposed.start_date = start_date if start_date is not None else batch.start_date
+    proposed.end_date = end_date if end_date is not None else batch.end_date
+    if cancelling:
+        proposed.cancelled_at = now
 
-
-def ensure_offer_change_preserves_reservations(offer, *, active):
-    if active or not offer.is_active:
+    current_remaining = (
+        max(0, batch.quantity_units - net_sold) if is_current_stock_batch(batch, today=today) else 0
+    )
+    next_remaining = (
+        max(0, proposed.quantity_units - net_sold)
+        if is_current_stock_batch(proposed, today=today)
+        else 0
+    )
+    delta = next_remaining - current_remaining
+    if delta >= 0:
         return
-    product_id = offer.product_id
-    totals, batches = active_product_stock([product_id], lock=True)
-    reserved = _active_reserved_stock([product_id]).get(product_id, 0)
-    net_sold = _net_sold_by_batch([item.pk for item in batches])
-    removed = sum(
-        _batch_available(batch, net_sold) for batch in batches if batch.farm_product_id == offer.pk
-    )
-    if totals.get(product_id, 0) - removed < reserved:
-        raise StoreOrderError("stock_reserved")
 
-
-def ensure_farm_deactivation_preserves_reservations(farm):
-    offers = list(farm.products.filter(is_active=True).order_by("product_id"))
-    product_ids = [item.product_id for item in offers]
-    if not product_ids:
-        return
-    totals, batches = active_product_stock(product_ids, lock=True)
-    reserved = _active_reserved_stock(product_ids)
-    net_sold = _net_sold_by_batch([item.pk for item in batches])
-    removed = defaultdict(int)
-    for batch in batches:
-        if batch.farm_product.farm_id == farm.pk:
-            removed[batch.farm_product.product_id] += _batch_available(batch, net_sold)
-    if any(
-        totals.get(product_id, 0) - removed[product_id] < reserved.get(product_id, 0)
-        for product_id in product_ids
+    product_id = source.product_id
+    key = (product_id, source.farm_id)
+    capacity = inventory_capacity([product_id], now=now, stock_adjustments={key: delta})
+    if (
+        capacity.physical.get(key, 0) < capacity.assigned.get(key, 0)
+        or product_id in capacity.recovery_shortfalls
     ):
         raise StoreOrderError("stock_reserved")
 
 
-def _validate_address(payload):
+def ensure_farm_deactivation_preserves_reservations(farm):
+    sources = dict(farm.products.order_by().values_list("product_id", "removed_at"))
+    if not sources:
+        return
+    now = timezone.now()
+    capacity = inventory_capacity(sources, now=now, exclude_farm_id=farm.pk)
+    if any(sources[product_id] is None for product_id in capacity.recovery_shortfalls) or any(
+        capacity.assigned.get((product_id, farm.pk), 0) for product_id in sources
+    ):
+        raise StoreOrderError("stock_reserved")
+
+
+def _validate_address(payload, *, require_shipping=True, lock_shipping=False):
     province = payload["province_code"].strip()
     ward = payload["ward_code"].strip()
     if not province_exists(province) or ward not in dict(ward_choices(province, "vi")):
         raise StoreOrderError("store_shipping_address_invalid")
-    area = active_shipping_area(province_code=province, ward_code=ward)
-    if area is None:
-        raise StoreOrderError("store_shipping_area_unsupported")
+    area = None
+    if require_shipping:
+        area = active_shipping_area(province_code=province, ward_code=ward, lock=lock_shipping)
+        if area is None:
+            raise StoreOrderError("store_shipping_area_unsupported")
     try:
         phone = normalize_vietnam_phone(payload["phone_number"])
     except InvalidPhoneNumber as error:
@@ -339,7 +296,8 @@ def _validate_address(payload):
     }, area
 
 
-def _address_for_checkout(user, guest, *, lock=True):
+def _address_for_checkout(user, guest, *, lock=True, admin=False, historical=False):
+    validation = {"require_shipping": not historical, "lock_shipping": lock and admin}
     if user and user.is_authenticated:
         addresses = ShippingAddress.objects
         # The locking callers already hold a shared User lock. Fetch the
@@ -349,8 +307,11 @@ def _address_for_checkout(user, guest, *, lock=True):
             address = addresses.get(user=user)
         except ShippingAddress.DoesNotExist as error:
             raise StoreOrderError("store_shipping_address_required") from error
-        contact = shipping_recipient_details(address)
-        if not all(contact.values()):
+        account = address.user
+        if admin and not account.can_access_core():
+            raise StoreOrderError("store_buyer_ineligible")
+        contact = shipping_recipient_details(address, user=account)
+        if not all(contact.values()) or (admin and not address.address.strip()):
             raise StoreOrderError("store_shipping_address_required")
         address_values, area = _validate_address(
             {
@@ -358,13 +319,23 @@ def _address_for_checkout(user, guest, *, lock=True):
                 "province_code": address.province_code,
                 "ward_code": address.ward_code,
                 "address": address.address,
-            }
+            },
+            **validation,
         )
         return address_values, area, address
     if not guest:
         raise StoreOrderError("store_guest_address_required")
-    address_values, area = _validate_address(guest)
+    address_values, area = _validate_address(guest, **validation)
     return address_values, area, None
+
+
+def _store_address_version(address, snapshot):
+    if address is not None:
+        return shipping_address_version(
+            address,
+            recipient_name=snapshot["recipient_name_snapshot"],
+            phone_number=snapshot["phone_e164_snapshot"],
+        )
 
 
 def _available_quota_rows(membership, group_ids, *, lock=True):
@@ -406,16 +377,83 @@ def _reference_code():
     return f"SO{timezone.localdate():%y%m%d}{secrets.token_hex(4).upper()}"
 
 
-def _lock_checkout_identity(user):
+def _lock_checkout_identity(user, *, actor=None):
     """Serialize with identity updates without blocking actor FK shared locks.
 
     Quota mutations may already hold Membership when writing an actor FK. An
     exclusive User lock here would invert those locks. Store does not update User.
     """
-    lock_user_for_shared_read(user.pk)
+    # Admin creation writes FKs to both accounts. CMS account mutations lock
+    # both identities in UUID order, so take shared locks in that same order.
+    for account_id in sorted({account.pk for account in (user, actor) if account}):
+        lock_user_for_shared_read(account_id)
 
 
-def calculate_store_quote(*, user, payload, lock=False, check_expected=False, draft_coupon=None):
+def _check_checkout_stock(requested, products, inventory, check_expected):
+    assignments = {}
+    for item in requested:
+        quantity = item["quantity"]
+        if type(quantity) is not int or not 1 <= quantity <= STORE_CHECKOUT_MAX_QUANTITY:
+            raise StoreOrderError("store_order_invalid")
+        product_id = item["product_id"]
+        available = inventory_wire_quantity(inventory.maximum(product_id))
+        product = products[product_id]
+        if check_expected and item["expected_unit_price_vnd"] != product.retail_price_vnd:
+            raise StoreOrderError(
+                "store_requote_required",
+                context={
+                    "reason": "price_changed",
+                    "product_id": str(product_id),
+                    "unit_price_vnd": product.retail_price_vnd,
+                },
+            )
+        if check_expected and item["expected_available_quantity"] != available:
+            raise StoreOrderError(
+                "store_requote_required",
+                context={
+                    "reason": "stock_changed",
+                    "product_id": str(product_id),
+                    "available_quantity": available,
+                },
+            )
+        farm_id = inventory.choose_farm(product_id, quantity)
+        if farm_id is None:
+            raise StoreOrderError(
+                "store_stock_changed",
+                context={"product_id": str(product_id), "available_quantity": available},
+            )
+        assignments[product_id] = farm_id
+    return assignments
+
+
+def _store_products(requested, *, eligible, lock, include_unavailable_ids=False):
+    product_ids = [item["product_id"] for item in requested]
+    if len(product_ids) != len(set(product_ids)):
+        raise StoreOrderError("store_duplicate_product")
+    products = {
+        item.pk: item
+        for item in (Product.objects.select_for_update() if lock else Product.objects)
+        .filter(eligible, pk__in=product_ids)
+        .prefetch_related("translations")
+        .order_by("pk")
+    }
+    if len(products) != len(product_ids):
+        context = (
+            {
+                "product_ids": [
+                    str(product_id) for product_id in product_ids if product_id not in products
+                ]
+            }
+            if include_unavailable_ids
+            else None
+        )
+        raise StoreOrderError("store_product_changed", context=context)
+    return products
+
+
+def calculate_store_quote(
+    *, user, payload, lock=False, check_expected=False, draft_coupon=None, admin_actor=None
+):
     """Single authoritative cash/quota/shipping calculator; read-only when lock=False."""
     if payload.get("coupon_code") is not None and (user is None or not user.is_authenticated):
         raise CouponError("coupon_authentication_required")
@@ -424,43 +462,23 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False, dr
     if lock:
         lock_companion_sources(user=user, delivery_date=delivery_date)
     requested = payload["lines"]
-    product_ids = [item["product_id"] for item in requested]
-    if len(product_ids) != len(set(product_ids)):
-        raise StoreOrderError("store_duplicate_product")
-    products = list(
-        (Product.objects.select_for_update() if lock else Product.objects)
-        .filter(
-            pk__in=product_ids,
-            is_active=True,
-            is_published=True,
-            retail_price_vnd__lte=PUBLIC_STORE_MAX_PRICE_VND,
-            category__is_active=True,
-        )
-        .filter(
-            Q(category__parent__isnull=True) | Q(category__parent__is_active=True),
-            Q(category__parent__parent__isnull=True) | Q(category__parent__parent__is_active=True),
-        )
-        .prefetch_related("translations")
-        .order_by("pk")
+    products = _store_products(
+        requested,
+        eligible=_public_product_filter(),
+        lock=lock,
+        include_unavailable_ids=admin_actor is not None,
     )
-    by_id = {item.pk: item for item in products}
-    if len(products) != len(product_ids):
-        raise StoreOrderError("store_product_changed")
-    if lock and user and user.is_authenticated:
-        # Match Product -> identity -> address/quota, but keep actor FK writes
-        # compatible while cancellation/approval already holds Membership.
+    # Match Product -> identity -> address/quota. Shared identity locks allow
+    # actor FK writes while cancellation/approval already holds Membership.
+    if lock and admin_actor is not None:
+        _lock_checkout_identity(user, actor=admin_actor)
+    elif lock and user and user.is_authenticated:
         _lock_checkout_identity(user)
-    address, area, saved_address = _address_for_checkout(user, payload.get("guest"), lock=lock)
-    address_updated_at = saved_address.updated_at if saved_address else None
-    address_version = (
-        shipping_address_version(
-            saved_address,
-            recipient_name=address["recipient_name_snapshot"],
-            phone_number=address["phone_e164_snapshot"],
-        )
-        if saved_address
-        else None
+    address, area, saved_address = _address_for_checkout(
+        user, payload.get("guest"), lock=lock, admin=admin_actor is not None
     )
+    address_updated_at = saved_address.updated_at if saved_address else None
+    address_version = _store_address_version(saved_address, address)
     if check_expected:
         expected_version = payload.get("shipping_address_version")
         if saved_address is None and expected_version is not None:
@@ -484,51 +502,22 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False, dr
 
     if lock:
         offers = list(
-            FarmProduct.objects.select_for_update()
-            .filter(product_id__in=product_ids)
-            .order_by("pk")
+            FarmProduct.objects.select_for_update().filter(product_id__in=products).order_by("pk")
         )
         list(
             Farm.objects.select_for_update()
             .filter(pk__in=[offer.farm_id for offer in offers])
             .order_by("pk")
         )
-    stock_totals, _batches = active_product_stock(product_ids, lock=lock)
-    active_reserved = _active_reserved_stock(product_ids)
-    for item in requested:
-        available = stock_totals[item["product_id"]] - active_reserved.get(item["product_id"], 0)
-        product = by_id[item["product_id"]]
-        if check_expected and item["expected_unit_price_vnd"] != product.retail_price_vnd:
-            raise StoreOrderError(
-                "store_requote_required",
-                context={
-                    "reason": "price_changed",
-                    "product_id": str(product.pk),
-                    "unit_price_vnd": product.retail_price_vnd,
-                },
-            )
-        if check_expected and item["expected_available_quantity"] != max(0, available):
-            raise StoreOrderError(
-                "store_requote_required",
-                context={
-                    "reason": "stock_changed",
-                    "product_id": str(product.pk),
-                    "available_quantity": max(0, available),
-                },
-            )
-        if item["quantity"] > available:
-            raise StoreOrderError(
-                "store_stock_changed",
-                context={
-                    "product_id": str(item["product_id"]),
-                    "available_quantity": max(0, available),
-                },
-            )
+    # Product mutexes also serialize Farm status, lot writes and stock demand.
+    stock_at = timezone.now()
+    inventory = inventory_capacity(products, now=stock_at)
+    _check_checkout_stock(requested, products, inventory, check_expected)
 
     group_ids = {
-        by_id[item["product_id"]].csa_quota_group_id
+        products[item["product_id"]].csa_quota_group_id
         for item in requested
-        if item["use_quota"] and by_id[item["product_id"]].csa_quota_group_id
+        if item["use_quota"] and products[item["product_id"]].csa_quota_group_id
     }
     if lock and membership and group_ids:
         ensure_due_cycles(membership)
@@ -540,7 +529,7 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False, dr
     line_values = []
     subtotal = 0
     for position, item in enumerate(requested):
-        product = by_id[item["product_id"]]
+        product = products[item["product_id"]]
         quota_quantity = 0
         reservations = []
         if item["use_quota"]:
@@ -658,8 +647,7 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False, dr
         "snapshot": snapshot,
         "discount": discount,
         "voucher_quote": voucher_quote,
-        "stock_totals": stock_totals,
-        "active_reserved": active_reserved,
+        "inventory": inventory,
     }
 
 
@@ -685,9 +673,8 @@ def preview_store_voucher(*, user, payload, draft_coupon=None):
                 "quantity": item["quantity"],
                 "use_quota": item["use_quota"],
                 "expected_unit_price_vnd": product.retail_price_vnd,
-                "expected_available_quantity": max(
-                    0,
-                    quote["stock_totals"][product.pk] - quote["active_reserved"].get(product.pk, 0),
+                "expected_available_quantity": inventory_wire_quantity(
+                    quote["inventory"].maximum(product.pk)
                 ),
                 "expected_quota_quantity": quota_quantity,
             }
@@ -708,7 +695,7 @@ def create_store_checkout(*, user, payload):
         existing = StoreOrder.objects.select_for_update().filter(create_idempotency_key=key).first()
     if existing:
         requester_user_id = user.pk if user and user.is_authenticated else None
-        if existing.buyer_user_id != requester_user_id:
+        if existing.admin_creation_receipt_id or existing.buyer_user_id != requester_user_id:
             raise StoreOrderError("store_idempotency_conflict")
         if existing.request_fingerprint != fingerprint:
             raise StoreOrderError("store_idempotency_conflict")
@@ -720,7 +707,31 @@ def create_store_checkout(*, user, payload):
         )
         return StoreOrder.objects.get(pk=existing.pk), guest_token, False
 
-    quote = calculate_store_quote(user=user, payload=payload, lock=True, check_expected=True)
+    return _create_store_checkout(user=user, payload=payload, key=key, fingerprint=fingerprint)
+
+
+def _store_line_snapshots(product, locale):
+    translation = _translation(product, locale)
+    return {
+        "sku_snapshot": product.sku,
+        "name_snapshot": translation.name if translation else product.sku,
+        "unit_size_snapshot": product.unit_size,
+        "unit_label_snapshot": product.unit_label_vi if locale == "vi" else product.unit_label_en,
+    }
+
+
+def _create_store_checkout(
+    *, user, payload, key, fingerprint, admin_actor=None, confirm_admin_quote=None
+):
+    # Both creation entry points hold the catalog mutex inside their transaction.
+    check_expected = admin_actor is None
+    quote = calculate_store_quote(
+        user=user,
+        payload=payload,
+        lock=True,
+        check_expected=check_expected,
+        admin_actor=admin_actor,
+    )
     address = quote["address"]
     subtotal, shipping_fee, total = quote["subtotal"], quote["shipping_fee"], quote["total"]
     line_values = quote["line_values"]
@@ -733,10 +744,16 @@ def create_store_checkout(*, user, payload):
             raise StoreOrderError("store_payment_unavailable")
     order_id = uuid.uuid4()
     guest_token = (
-        _guest_access_token(order_id, key) if not user or not user.is_authenticated else None
+        _guest_access_token(order_id, key)
+        if admin_actor is None and (not user or not user.is_authenticated)
+        else None
     )
     now = timezone.now()
     validate_delivery_date(quote["delivery_date"], now=now)
+    # A batch date or effective hold deadline can change while waiting for payment config.
+    products = {item[2].pk: item[2] for item in line_values}
+    inventory = inventory_capacity(products, now=now)
+    assignments = _check_checkout_stock(payload["lines"], products, inventory, check_expected)
     # Payment configuration may have blocked after the quote was calculated.
     benefit = companion_benefits(
         user=user, first=quote["delivery_date"], last=quote["delivery_date"], now=now
@@ -753,6 +770,13 @@ def create_store_checkout(*, user, payload):
         )
     if benefit:
         benefit["decided_at"] = now.isoformat()
+    receipt = None
+    if confirm_admin_quote:
+        receipt, created = confirm_admin_quote(
+            {**quote, "free_shipping": benefit is not None, "inventory": inventory}
+        )
+        if not created:
+            return StoreOrder.objects.get(pk=receipt.resource_id), None, False
     order = StoreOrder.objects.create(
         id=order_id,
         reference_code=_reference_code(),
@@ -760,6 +784,7 @@ def create_store_checkout(*, user, payload):
         referral_rewards_eligible=store_referral_rewards_active(),
         create_idempotency_key=key,
         request_fingerprint=fingerprint,
+        admin_creation_receipt=receipt,
         locale=payload["locale"],
         **address,
         workflow_version=2,
@@ -792,27 +817,23 @@ def create_store_checkout(*, user, payload):
         cash_subtotal,
         reservations,
     ) in line_values:
-        translation = _translation(product, payload["locale"])
         line = StoreOrderLine.objects.create(
             order=order,
             product=product,
             position=position,
-            sku_snapshot=product.sku,
-            name_snapshot=translation.name if translation else product.sku,
-            unit_size_snapshot=product.unit_size,
-            unit_label_snapshot=product.unit_label_vi
-            if payload["locale"] == "vi"
-            else product.unit_label_en,
+            **_store_line_snapshots(product, payload["locale"]),
             unit_price_vnd_snapshot=product.retail_price_vnd,
             quantity=item["quantity"],
-            quota_group=product.csa_quota_group,
+            quota_group_id=product.csa_quota_group_id,
             quota_cost_snapshot=product.csa_quota_cost,
             quota_quantity=quota_quantity,
             quota_units=quota_quantity * product.csa_quota_cost,
             cash_quantity=cash_quantity,
             cash_subtotal_vnd=cash_subtotal,
         )
-        StoreStockReservation.objects.create(line=line, product=product, quantity=item["quantity"])
+        StoreStockReservation.objects.create(
+            line=line, product=product, farm_id=assignments[product.pk], quantity=item["quantity"]
+        )
         StoreQuotaReservation.objects.bulk_create(
             [
                 StoreQuotaReservation(line=line, cycle_quota=quota, units=units)
@@ -825,7 +846,6 @@ def create_store_checkout(*, user, payload):
 
 
 def _release_reservations(order, reason):
-    _lock_order_memberships(order)
     now = timezone.now()
     StoreStockReservation.objects.filter(line__order=order, released_at__isnull=True).update(
         released_at=now, release_reason=reason
@@ -939,16 +959,23 @@ def _lock_order_products(order):
 
 
 def _lock_order_memberships(order):
-    # CSA services lock Membership before quota rows. Take that same lock before
-    # inventory sources too, matching checkout and avoiding cross-product cycles.
-    membership_ids = StoreQuotaReservation.objects.filter(line__order=order).values_list(
-        "cycle_quota__cycle__membership_id", flat=True
+    from memberships.models import CSASelection
+
+    # Native CSA orders need not have Store quota reservations. Resolve both
+    # ownership paths under the Order lock before taking any source lock.
+    store_memberships = (
+        StoreQuotaReservation.objects.filter(line__order=order)
+        .order_by()
+        .values_list("cycle_quota__cycle__membership_id", flat=True)
     )
+    csa_memberships = (
+        CSASelection.objects.filter(order=order).order_by().values_list("membership_id", flat=True)
+    )
+    membership_ids = list(store_memberships.union(csa_memberships))
     list(Membership.objects.select_for_update().filter(pk__in=membership_ids).order_by("pk"))
 
 
 def _lock_order_quotas(order):
-    _lock_order_memberships(order)
     quota_ids = list(
         # Committed quota also needs its lock before cancellation's final clock
         # check, because reversing a consumed usage writes these same rows.
@@ -1195,85 +1222,185 @@ def _batch_available(batch, net_sold):
     return max(0, batch.quantity_units - net_sold.get(batch.pk, 0))
 
 
+def _batch_allocation_plan(line, batch_quantities):
+    needed = line.quantity
+    allocations = []
+    for batch_id, available in batch_quantities:
+        quantity = min(needed, available)
+        if quantity:
+            allocations.append({"line_id": line.pk, "batch_id": batch_id, "quantity": quantity})
+            needed -= quantity
+        if not needed:
+            return allocations
+    return []
+
+
 def allocation_suggestion(order):
     return source_inventory(order)["suggestion"]
 
 
-def source_inventory(order):
-    product_ids = list(order.lines.values_list("product_id", flat=True))
-    _totals, batches = active_product_stock(product_ids)
-    net_sold = _net_sold_by_batch([item.pk for item in batches])
-    by_product = defaultdict(list)
-    for batch in batches:
-        by_product[batch.farm_product.product_id].append(batch)
-    suggestion = []
-    candidates = []
-    lines = list(order.lines.order_by("position", "id"))
-    for line in lines:
-        needed = line.quantity
-        for batch in by_product[line.product_id]:
-            available = _batch_available(batch, net_sold)
-            candidates.append(
+def source_inventory(order, *, lines=None):
+    from memberships.csa_rounds import effective_stock_hold_rows
+
+    now = timezone.now()
+    if lines is None:
+        lines = list(order.lines.order_by("position", "id"))
+    if order.is_historical:
+        return {
+            "refresh_required_before_approve": False,
+            "lines": [
                 {
                     "line_id": str(line.pk),
                     "product_id": str(line.product_id),
-                    "farm_id": str(batch.farm_product.farm_id),
-                    "farm_name": (
-                        batch.farm_product.farm.name_vi
-                        if order.locale == "vi"
-                        else batch.farm_product.farm.name_en
-                    ),
+                    "required_quantity": line.quantity,
+                    "assigned_farm_id": None,
+                    "suggested_farm_id": None,
+                    "farms": [],
+                }
+                for line in lines
+            ],
+            "product_reservations": [],
+            "candidates": [],
+            "suggestion": [],
+        }
+    product_ids = {line.product_id for line in lines}
+    capacity = inventory_capacity(product_ids, now=now, exclude_order=order, recover_stranded=True)
+    batches = (
+        active_stock_batches(now=now)
+        .filter(farm_product__product_id__in=product_ids)
+        .select_related("farm_product")
+        .annotate(remaining_units=batch_remaining_units(batch_net_sold()))
+        .order_by("farm_product__product_id", "end_date", "start_date", "id")
+    )
+    farm_name = "farm__name_vi" if order.locale == "vi" else "farm__name_en"
+    own_stock = effective_store_stock_reservations(now=now).filter(line__order=order)
+    own_csa = effective_stock_hold_rows(now=now).filter(selection__order=order)
+    own_rows = list(own_stock.values_list("product_id", "quantity", "farm_id", farm_name))
+    own_rows.extend(own_csa.values_list("product_id", "quantity", "farm_id", farm_name))
+    current_order_reserved = defaultdict(int)
+    assigned_farms = {}
+    farm_names = defaultdict(dict)
+    for product_id, quantity, farm_id, name in own_rows:
+        current_order_reserved[product_id] += quantity
+        if farm_id is not None:
+            assigned_farms[product_id] = farm_id
+            farm_names[product_id][farm_id] = name
+    active_offers = FarmProduct.objects.filter(
+        product_id__in=product_ids, removed_at__isnull=True, farm__is_active=True
+    )
+    active_farms = set()
+    for product_id, farm_id, name in active_offers.values_list("product_id", "farm_id", farm_name):
+        active_farms.add((product_id, farm_id))
+        farm_names[product_id][farm_id] = name
+    other_demand = capacity.total_demand
+    by_product = defaultdict(list)
+    batch_totals = defaultdict(int)
+    for batch in batches:
+        offer = batch.farm_product
+        key = (offer.product_id, offer.farm_id)
+        if key in active_farms:
+            by_product[offer.product_id].append(batch)
+            batch_totals[key] += batch.remaining_units
+    csa = getattr(order, "csa_selection", None)
+    can_approve = (
+        order.status == StoreOrderStatus.PENDING_REVIEW
+        and (order.expires_at is None or now < order.expires_at)
+        and (csa is None or csa.state in ("locked", "confirmed"))
+    )
+    suggestion = []
+    complete_suggestion = can_approve
+    candidates = []
+    source_lines = []
+    for line in lines:
+        product_id = line.product_id
+        assigned_farm_id = assigned_farms.get(product_id)
+        farm_quantities = {
+            # Advisory reads can observe different commits. Publish only capacity
+            # still backed by the offers and batches used for this projection.
+            farm_id: min(capacity.remaining(product_id, farm_id), batch_totals[product_id, farm_id])
+            for farm_id in sorted(farm_names[product_id], key=str)
+        }
+        eligible_farms = {
+            farm_id
+            for farm_id, quantity in farm_quantities.items()
+            if can_approve and quantity >= line.quantity
+        }
+        suggested_farm_id = (
+            capacity.choose_farm(
+                product_id,
+                line.quantity,
+                preferred_farm_id=assigned_farm_id,
+                eligible_farms=eligible_farms,
+            )
+            if eligible_farms
+            else None
+        )
+        source_lines.append(
+            {
+                "line_id": str(line.pk),
+                "product_id": str(product_id),
+                "required_quantity": line.quantity,
+                "assigned_farm_id": str(assigned_farm_id) if assigned_farm_id else None,
+                "suggested_farm_id": str(suggested_farm_id) if suggested_farm_id else None,
+                "farms": [
+                    {
+                        "farm_id": str(farm_id),
+                        "farm_name": farm_names[product_id][farm_id],
+                        "available_quantity": inventory_wire_quantity(quantity),
+                        "eligible": farm_id in eligible_farms,
+                    }
+                    for farm_id, quantity in farm_quantities.items()
+                ],
+            }
+        )
+        suggested_batches = []
+        for batch in by_product[line.product_id]:
+            farm_id = batch.farm_product.farm_id
+            available = farm_quantities.get(farm_id, 0)
+            if farm_id == suggested_farm_id:
+                suggested_batches.append(
+                    (batch.pk, min(batch.remaining_units, STORE_LEGACY_ALLOCATION_MAX_QUANTITY))
+                )
+            candidates.append(
+                {
+                    "line_id": str(line.pk),
+                    "product_id": str(product_id),
+                    "farm_id": str(farm_id),
+                    "farm_name": farm_names[product_id][farm_id],
                     "batch_id": str(batch.pk),
                     "start_date": batch.start_date.isoformat(),
                     "end_date": batch.end_date.isoformat(),
-                    "available_quantity": available,
+                    "available_quantity": inventory_wire_quantity(
+                        min(available, batch.remaining_units)
+                    )
+                    if available >= line.quantity
+                    else 0,
                 }
             )
-            take = min(needed, available)
-            if take:
-                suggestion.append(
-                    {"line_id": str(line.pk), "batch_id": str(batch.pk), "quantity": take}
-                )
-                needed -= take
-            if not needed:
-                # Keep iterating so the read contract still exposes alternative sources.
-                continue
-    reserved = _active_reserved_stock(product_ids)
-    current_order_reserved = {
-        row["product_id"]: row["total"]
-        for row in StoreStockReservation.objects.filter(
-            line__order=order,
-            released_at__isnull=True,
-            line__order__status__in=[
-                StoreOrderStatus.PAYMENT_PENDING,
-                StoreOrderStatus.PENDING_REVIEW,
-            ],
-            line__order__expires_at__gt=timezone.now(),
-        )
-        .values("product_id")
-        .annotate(total=Sum("quantity"))
-    }
-    from memberships.models import CSASelection
-
-    csa = CSASelection.objects.filter(order=order).first()
-    if csa:
-        for hold in csa.stock_holds.all():
-            current_order_reserved[hold.product_id] = hold.quantity
+        if complete_suggestion:
+            plan = _batch_allocation_plan(line, suggested_batches)
+            if plan:
+                suggestion.extend(plan)
+            else:
+                complete_suggestion = False
     return {
         "refresh_required_before_approve": True,
+        "lines": source_lines,
         "product_reservations": [
             {
                 "product_id": str(product_id),
-                "reserved_quantity": reserved.get(product_id, 0),
-                "this_order_quantity": current_order_reserved.get(product_id, 0),
-                "other_orders_quantity": max(
-                    0, reserved.get(product_id, 0) - current_order_reserved.get(product_id, 0)
+                "reserved_quantity": inventory_wire_quantity(
+                    current_order_reserved.get(product_id, 0) + other_demand.get(product_id, 0)
                 ),
+                "this_order_quantity": inventory_wire_quantity(
+                    current_order_reserved.get(product_id, 0)
+                ),
+                "other_orders_quantity": inventory_wire_quantity(other_demand.get(product_id, 0)),
             }
-            for product_id in sorted(set(product_ids), key=str)
+            for product_id in sorted(product_ids, key=str)
         ],
         "candidates": candidates,
-        "suggestion": suggestion,
+        "suggestion": _jsonable(suggestion) if complete_suggestion else [],
     }
 
 
@@ -1331,15 +1458,143 @@ def _consume_reserved_quota(order, actor):
     )
 
 
+def _approval_batch_rows(batches):
+    return batches.order_by().values(
+        "pk", "farm_product_id", "farm_product__farm_id", "farm_product__product_id"
+    )
+
+
+def _legacy_approval_sources(lines, allocations):
+    pairs = [(item["line_id"], item["batch_id"]) for item in allocations]
+    if len(pairs) != len(set(pairs)):
+        raise StoreOrderError("store_allocation_duplicate")
+    batch_rows = {
+        row["pk"]: row
+        for row in _approval_batch_rows(
+            FarmProductStockBatch.objects.filter(
+                pk__in={batch_id for _, batch_id in pairs},
+                farm_product__product_id__in={line.product_id for line in lines.values()},
+            )
+        )
+    }
+    farms_by_line = {}
+    for line_id, batch_id in pairs:
+        line = lines.get(line_id)
+        row = batch_rows.get(batch_id)
+        if line is None or row is None or row["farm_product__product_id"] != line.product_id:
+            raise StoreOrderError("store_allocation_stale")
+        farm_id = row["farm_product__farm_id"]
+        if farms_by_line.setdefault(line_id, farm_id) != farm_id:
+            raise StoreOrderError(
+                "store_allocation_mixed_farm",
+                context={"line_id": str(line_id), "product_id": str(line.product_id)},
+            )
+    if not farms_by_line or farms_by_line.keys() != lines.keys():
+        raise StoreOrderError("store_allocation_incomplete")
+    return farms_by_line, batch_rows.values()
+
+
+def _selected_approval_sources(lines, sources):
+    farms_by_line = {item["line_id"]: item["farm_id"] for item in sources}
+    if len(farms_by_line) != len(sources):
+        raise StoreOrderError("store_allocation_duplicate")
+    if farms_by_line.keys() - lines.keys():
+        raise StoreOrderError("store_allocation_stale")
+    if not farms_by_line or farms_by_line.keys() != lines.keys():
+        raise StoreOrderError("store_allocation_incomplete")
+    selected_pairs = {
+        (lines[line_id].product_id, farm_id) for line_id, farm_id in farms_by_line.items()
+    }
+    potential_offers = FarmProduct.objects.filter(
+        product_id__in={product_id for product_id, _ in selected_pairs},
+        farm_id__in=set(farms_by_line.values()),
+        removed_at__isnull=True,
+    ).values_list("pk", "product_id", "farm_id")
+    offer_ids = [
+        pk
+        for pk, product_id, farm_id in potential_offers
+        if (product_id, farm_id) in selected_pairs
+    ]
+    # Include upcoming rows that may become current while waiting. Eligibility is
+    # decided from the locked rows and the final clock reading.
+    batches = FarmProductStockBatch.objects.filter(
+        farm_product_id__in=offer_ids,
+        cancelled_at__isnull=True,
+        supply_generation=F("farm_product__supply_generation"),
+        end_date__gte=timezone.localdate(),
+    )
+    return farms_by_line, list(_approval_batch_rows(batches))
+
+
+def _approval_farm_error(line, farm_id, available_quantity, *, legacy=False):
+    context = {
+        "product_id": str(line.product_id),
+        "available_quantity": inventory_wire_quantity(available_quantity),
+    }
+    if not legacy:
+        context.update(line_id=str(line.pk), farm_id=str(farm_id))
+    return StoreOrderError("store_allocation_stale", context=context)
+
+
+def _plan_selected_approval(lines, farms_by_line, batches, available_by_batch, capacity):
+    by_farm = defaultdict(list)
+    for batch in sorted(batches.values(), key=lambda row: (row.end_date, row.start_date, row.pk)):
+        if batch.pk in available_by_batch:
+            offer = batch.farm_product
+            by_farm[offer.product_id, offer.farm_id].append(
+                (batch.pk, available_by_batch[batch.pk])
+            )
+    allocations = []
+    for line_id, line in lines.items():
+        farm_id = farms_by_line[line_id]
+        plan = _batch_allocation_plan(line, by_farm[line.product_id, farm_id])
+        if not plan:
+            raise _approval_farm_error(line, farm_id, capacity.remaining(line.product_id, farm_id))
+        allocations.extend(plan)
+    return allocations
+
+
+def _validate_approval_plan(
+    lines, farms_by_line, allocations, available_by_batch, capacity, *, legacy
+):
+    allocated_by_line = defaultdict(int)
+    allocated_by_batch = defaultdict(int)
+    for item in allocations:
+        quantity = item["quantity"]
+        if type(quantity) is not int or quantity <= 0:
+            raise StoreOrderError("store_allocation_incomplete")
+        if item["batch_id"] not in available_by_batch:
+            raise StoreOrderError("store_allocation_stale")
+        allocated_by_line[item["line_id"]] += quantity
+        allocated_by_batch[item["batch_id"]] += quantity
+    if any(allocated_by_line[line.pk] != line.quantity for line in lines.values()):
+        raise StoreOrderError("store_allocation_incomplete")
+    for batch_id, quantity in allocated_by_batch.items():
+        available = available_by_batch[batch_id]
+        if quantity > available:
+            raise StoreOrderError(
+                "store_allocation_stale",
+                context={"batch_id": str(batch_id), "available_quantity": available},
+            )
+    for line_id, line in lines.items():
+        farm_id = farms_by_line[line_id]
+        available = capacity.remaining(line.product_id, farm_id)
+        if line.quantity > available:
+            raise _approval_farm_error(line, farm_id, available, legacy=legacy)
+
+
 @transaction.atomic
-def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations):
+def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations, sources):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
-    fingerprint = request_fingerprint({"allocations": allocations})
+    if sources is None:
+        # Old receipts hash the ordered allocation array, including mixed-Farm sales.
+        fingerprint = request_fingerprint({"allocations": allocations})
+    else:
+        fingerprint = request_fingerprint(
+            {"sources": sorted(sources, key=lambda item: str(item["line_id"]))}
+        )
     if _action_replay(order, "approve", idempotency_key, fingerprint):
         return order, False
-    allocation_pairs = [(item["line_id"], item["batch_id"]) for item in allocations]
-    if len(allocation_pairs) != len(set(allocation_pairs)):
-        raise StoreOrderError("store_allocation_duplicate")
     _lock_order_products(order)
     _lock_checkout_identity(actor)
     _lock_order_memberships(order)
@@ -1347,31 +1602,17 @@ def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations
         return order, True
     if order.status != StoreOrderStatus.PENDING_REVIEW:
         raise StoreOrderError("store_order_state_conflict")
+    csa = getattr(order, "csa_selection", None)
+    if csa and csa.state not in ("locked", "confirmed"):
+        raise StoreOrderError("store_order_state_conflict")
     lines = {line.pk: line for line in order.lines.select_for_update().all()}
+    product_ids = {line.product_id for line in lines.values()}
     # Lock Product -> Membership -> FarmProduct -> Farm -> stock batch -> quota rows.
-    batch_ids = [item["batch_id"] for item in allocations]
-    batch_sources = list(
-        FarmProductStockBatch.objects.filter(pk__in=batch_ids)
-        .order_by("pk")
-        .values("farm_product_id", "farm_product__farm_id")
-    )
-    list(
-        FarmProduct.objects.select_for_update()
-        .filter(pk__in=[item["farm_product_id"] for item in batch_sources])
-        .order_by("pk")
-    )
-    list(
-        Farm.objects.select_for_update()
-        .filter(pk__in=[item["farm_product__farm_id"] for item in batch_sources])
-        .order_by("pk")
-    )
-    batches = {
-        item.pk: item
-        for item in FarmProductStockBatch.objects.select_for_update()
-        .select_related("farm_product__farm")
-        .filter(pk__in=batch_ids)
-        .order_by("pk")
-    }
+    if sources is None:
+        farms_by_line, batch_sources = _legacy_approval_sources(lines, allocations)
+    else:
+        farms_by_line, batch_sources = _selected_approval_sources(lines, sources)
+    batches = _lock_stock_sources(batch_sources)
     _lock_order_quotas(order)
     _lock_cancellation_coupon(order)
     # Waiting for a source, quota or coupon lock may have crossed the deadline. This is
@@ -1379,37 +1620,25 @@ def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations
     decision_at = timezone.now()
     if _expire_locked_order(order, now=decision_at):
         return order, True
-    if len(batches) != len(set(batch_ids)):
+    if len(batches) != len(batch_sources):
         raise StoreOrderError("store_allocation_stale")
-    net_sold = _net_sold_by_batch(batch_ids)
-    allocated_by_line = defaultdict(int)
-    allocated_by_batch = defaultdict(int)
-    for item in allocations:
-        line = lines.get(item["line_id"])
-        batch = batches.get(item["batch_id"])
-        if line is None or batch is None or batch.farm_product.product_id != line.product_id:
-            raise StoreOrderError("store_allocation_stale")
-        today = timezone.localdate(decision_at)
-        if (
-            batch.cancelled_at
-            or not batch.farm_product.is_active
-            or not batch.farm_product.farm.is_active
-            or not batch.start_date <= today <= batch.end_date
-        ):
-            raise StoreOrderError("store_allocation_stale")
-        allocated_by_line[line.pk] += item["quantity"]
-        allocated_by_batch[batch.pk] += item["quantity"]
-    if any(allocated_by_line[line.pk] != line.quantity for line in lines.values()):
-        raise StoreOrderError("store_allocation_incomplete")
-    for batch_id, quantity in allocated_by_batch.items():
-        if quantity > _batch_available(batches[batch_id], net_sold):
-            raise StoreOrderError(
-                "store_allocation_stale",
-                context={
-                    "batch_id": str(batch_id),
-                    "available_quantity": _batch_available(batches[batch_id], net_sold),
-                },
-            )
+    today = timezone.localdate(decision_at)
+    net_sold = _net_sold_by_batch(batches)
+    available_by_batch = {
+        batch.pk: _batch_available(batch, net_sold)
+        for batch in batches.values()
+        if is_current_stock_batch(batch, today=today)
+    }
+    capacity = inventory_capacity(
+        product_ids, now=decision_at, exclude_order=order, recover_stranded=True
+    )
+    if sources is not None:
+        allocations = _plan_selected_approval(
+            lines, farms_by_line, batches, available_by_batch, capacity
+        )
+    _validate_approval_plan(
+        lines, farms_by_line, allocations, available_by_batch, capacity, legacy=sources is None
+    )
     for item in allocations:
         allocation = StoreStockAllocation.objects.create(
             line=lines[item["line_id"]], batch=batches[item["batch_id"]], quantity=item["quantity"]
@@ -1423,12 +1652,7 @@ def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations
             idempotency_key=idempotency_key,
             actor=actor,
         )
-    from memberships.models import CSASelection
-
-    csa = CSASelection.objects.filter(order=order).first()
     if csa:
-        if csa.state not in ("locked", "confirmed"):
-            raise StoreOrderError("store_order_state_conflict")
         csa.stock_holds.all().delete()
     _consume_reserved_quota(order, actor)
     _release_reservations(order, "approved")
@@ -1461,23 +1685,22 @@ def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations
             "updated_at",
         ]
     )
-    StoreOrderAction.objects.create(
-        order=order,
-        action="approve",
-        idempotency_key=idempotency_key,
-        request_fingerprint=fingerprint,
-        actor=actor,
-        context={"allocations": _jsonable(allocations)},
-    )
+    context = {"allocations": _jsonable(allocations)}
+    if sources is not None:
+        context["sources"] = _jsonable(sources)
+    _record_action(order, "approve", idempotency_key, fingerprint, actor, context=context)
     return order, False
 
 
-def approve_store_order(*, order_id, actor, idempotency_key, allocations):
+def approve_store_order(*, order_id, actor, idempotency_key, allocations=None, sources=None):
+    if (sources is None) == (allocations is None):
+        raise StoreOrderError("store_order_invalid")
     order, expired = _approve_store_order_atomic(
         order_id=order_id,
         actor=actor,
         idempotency_key=idempotency_key,
         allocations=allocations,
+        sources=sources,
     )
     if expired:
         raise StoreOrderError("store_order_expired")
@@ -1513,7 +1736,6 @@ def _record_action(order, action, key, fingerprint, actor, *, context=None):
 
 
 def _reverse_store_quota(order, actor, reason):
-    _lock_order_memberships(order)
     usage = MembershipUsageOrder.objects.select_for_update().filter(store_order=order).first()
     if usage is None or usage.status == UsageOrderStatus.REVERSED:
         return
@@ -1544,29 +1766,53 @@ def _reverse_store_quota(order, actor, reason):
     usage.save(update_fields=["status", "reversed_at"])
 
 
-def _lock_order_stock_sources(order):
-    allocations = list(
+def _lock_stock_sources(batch_sources):
+    """Lock only validated sources under their Product mutexes, in PK order."""
+    offers = {
+        offer.pk: offer
+        for offer in FarmProduct.objects.select_for_update()
+        .filter(pk__in={source["farm_product_id"] for source in batch_sources})
+        .order_by("pk")
+    }
+    farms = {
+        farm.pk: farm
+        for farm in Farm.objects.select_for_update()
+        .filter(pk__in={source["farm_product__farm_id"] for source in batch_sources})
+        .order_by("pk")
+    }
+    batches = {
+        batch.pk: batch
+        for batch in FarmProductStockBatch.objects.select_for_update()
+        .filter(pk__in={source["pk"] for source in batch_sources})
+        .order_by("pk")
+    }
+    # Attach the locked versions for eligibility reads without a joined FOR UPDATE.
+    for offer in offers.values():
+        offer.farm = farms[offer.farm_id]
+    for batch in batches.values():
+        batch.farm_product = offers[batch.farm_product_id]
+    return batches
+
+
+def _order_stock_allocations(order):
+    return (
         StoreStockAllocation.objects.filter(line__order=order)
         .select_related("batch__farm_product")
         .order_by("pk")
     )
-    if allocations:
-        list(
-            FarmProduct.objects.select_for_update()
-            .filter(pk__in=[item.batch.farm_product_id for item in allocations])
-            .order_by("pk")
-        )
-        list(
-            Farm.objects.select_for_update()
-            .filter(pk__in=[item.batch.farm_product.farm_id for item in allocations])
-            .order_by("pk")
-        )
-        list(
-            FarmProductStockBatch.objects.select_for_update()
-            .filter(pk__in=[item.batch_id for item in allocations])
-            .order_by("pk")
-        )
-    return allocations
+
+
+def _lock_order_stock_sources(allocations):
+    return _lock_stock_sources(
+        [
+            {
+                "pk": item.batch_id,
+                "farm_product_id": item.batch.farm_product_id,
+                "farm_product__farm_id": item.batch.farm_product.farm_id,
+            }
+            for item in allocations
+        ]
+    )
 
 
 def _lock_cancellation_coupon(order):
@@ -1583,23 +1829,28 @@ def _lock_cancellation_resources(order, *, actor=None, lock_coupon=True):
     if actor is not None and actor.is_authenticated:
         _lock_checkout_identity(actor)
     _lock_order_memberships(order)
-    _lock_order_stock_sources(order)
+    _lock_order_stock_sources(list(_order_stock_allocations(order)))
     _lock_order_quotas(order)
     if lock_coupon:
         _lock_cancellation_coupon(order)
 
 
-def _restore_committed_stock(order, actor):
-    """Append reversal movements, including expired/disabled sources, exactly once."""
-    allocations = _lock_order_stock_sources(order)
-    restored = {
+def _restocked_by_allocation(allocation_ids):
+    return {
         item["allocation_id"]: item["total"]
         for item in StoreStockMovement.objects.filter(
-            allocation_id__in=[item.pk for item in allocations], kind=StoreStockMovementKind.RESTOCK
+            allocation_id__in=allocation_ids, kind=StoreStockMovementKind.RESTOCK
         )
         .values("allocation_id")
         .annotate(total=Sum("quantity"))
     }
+
+
+def _restore_committed_stock(order, actor):
+    """Append reversal movements, including expired/disabled sources, exactly once."""
+    allocations = list(_order_stock_allocations(order))
+    _lock_order_stock_sources(allocations)
+    restored = _restocked_by_allocation([item.pk for item in allocations])
     for allocation in allocations:
         remaining = allocation.quantity - restored.get(allocation.pk, 0)
         if remaining:
@@ -1615,8 +1866,6 @@ def _restore_committed_stock(order, actor):
 
 
 def _cancel_resources(order, actor, reason):
-    _lock_order_products(order)
-    _lock_order_memberships(order)
     from memberships.models import CSASelection
 
     # Future retail cancellations release committed batches in either workflow.
@@ -1665,7 +1914,6 @@ def _cancel_store_order_atomic(
 
     csa = CSASelection.objects.filter(order=order).first()
     if csa:
-        Membership.objects.select_for_update().get(pk=csa.membership_id)
         _cancel_locked(csa, actor, reason.strip())
     _cancel_resources(order, actor, reason.strip())
     _open_cancellation_reconciliation(order, actor)
@@ -1846,8 +2094,10 @@ def restock_unavailable_reason(order, batch, remaining, *, as_of=None):
         return "fully_restocked"
     if batch.cancelled_at:
         return "batch_cancelled"
-    if not batch.farm_product.is_active:
+    if batch.farm_product.removed_at is not None:
         return "offer_inactive"
+    if batch.supply_generation != batch.farm_product.supply_generation:
+        return "batch_historical"
     if not batch.farm_product.farm.is_active:
         return "farm_inactive"
     today = as_of or timezone.localdate()
@@ -1871,27 +2121,27 @@ def restock_store_order(*, order_id, actor, idempotency_key, allocations):
         raise StoreOrderError("store_restock_state_conflict")
     rows = {
         item.pk: item
-        for item in StoreStockAllocation.objects.select_for_update()
-        .select_related("batch__farm_product__farm")
-        .filter(pk__in=allocation_ids, line__order=order)
-        .order_by("pk")
+        for item in _order_stock_allocations(order).filter(
+            pk__in=allocation_ids, line__product_id=F("batch__farm_product__product_id")
+        )
     }
-    if len(rows) != len(set(allocation_ids)):
+    if len(rows) != len(allocation_ids):
         raise StoreOrderError("store_restock_invalid")
+    list(
+        Product.objects.select_for_update()
+        .filter(pk__in={item.batch.farm_product.product_id for item in rows.values()})
+        .order_by("pk")
+    )
+    batches = _lock_order_stock_sources(rows.values())
+    restored = _restocked_by_allocation(allocation_ids)
+    today = timezone.localdate()
     for item in allocations:
         allocation = rows[item["allocation_id"]]
-        batch = allocation.batch
-        today = timezone.localdate()
-        already = (
-            allocation.movements.filter(kind=StoreStockMovementKind.RESTOCK).aggregate(
-                total=Sum("quantity")
-            )["total"]
-            or 0
-        )
+        remaining = allocation.quantity - restored.get(allocation.pk, 0)
         unavailable_reason = restock_unavailable_reason(
-            order, batch, allocation.quantity - already, as_of=today
+            order, batches[allocation.batch_id], remaining, as_of=today
         )
-        if item["quantity"] > allocation.quantity - already or unavailable_reason:
+        if item["quantity"] > remaining or unavailable_reason:
             raise StoreOrderError(
                 "store_restock_invalid",
                 context={"allocation_id": str(allocation.pk), "reason": unavailable_reason},
@@ -1900,8 +2150,8 @@ def restock_store_order(*, order_id, actor, idempotency_key, allocations):
         allocation = rows[item["allocation_id"]]
         StoreStockMovement.objects.create(
             allocation=allocation,
-            batch=allocation.batch,
-            line=allocation.line,
+            batch_id=allocation.batch_id,
+            line_id=allocation.line_id,
             kind=StoreStockMovementKind.RESTOCK,
             quantity=item["quantity"],
             idempotency_key=idempotency_key,
