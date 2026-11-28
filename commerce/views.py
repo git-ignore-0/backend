@@ -518,9 +518,10 @@ class AdminProductViewSet(viewsets.ViewSet):
                     Response({"errors": [{"code": "create_receipt_not_found"}]}, status=404)
                 )
             return self.creation_response(request, receipt, created=False)
-        for key in ("order_kind", "product_ids"):
-            if len(request.query_params.getlist(key)) > 1:
-                raise ValidationError({key: "Provide this parameter once."})
+        if {"order_kind", "product_ids"} & request.query_params.keys():
+            for key, values in request.query_params.lists():
+                if len(values) > 1:
+                    raise ValidationError({key: "Provide this parameter once."})
         query = ProductQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         data = query.validated_data

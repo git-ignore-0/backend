@@ -277,12 +277,15 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         result["csa"] = {"round": round_payload(csa.round), "selection": selection_payload(csa)}
     if guest_token:
         result["guest_access_token"] = guest_token
-    if (admin or admin_list) and order.admin_creation_receipt_id:
-        actor_id = order.admin_creation_receipt.actor_id
-        result["creation"] = {
-            "origin": "admin_historical" if order.is_historical else "admin",
-            "actor_id": str(actor_id) if actor_id is not None else None,
-        }
+    if admin or admin_list:
+        if order.admin_creation_receipt_id:
+            actor_id = order.admin_creation_receipt.actor_id
+            result["creation"] = {
+                "origin": "admin_historical" if order.is_historical else "admin",
+                "actor_id": str(actor_id) if actor_id is not None else None,
+            }
+    elif order.is_historical:
+        result["is_historical"] = True
     if admin:
         inventory = source_inventory(order, lines=lines)
         result["allocation_suggestion"] = inventory.pop("suggestion")

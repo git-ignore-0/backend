@@ -426,7 +426,7 @@ def _check_checkout_stock(requested, products, inventory, check_expected):
     return assignments
 
 
-def _store_products(requested, *, eligible, lock):
+def _store_products(requested, *, eligible, lock, include_unavailable_ids=False):
     product_ids = [item["product_id"] for item in requested]
     if len(product_ids) != len(set(product_ids)):
         raise StoreOrderError("store_duplicate_product")
@@ -438,7 +438,16 @@ def _store_products(requested, *, eligible, lock):
         .order_by("pk")
     }
     if len(products) != len(product_ids):
-        raise StoreOrderError("store_product_changed")
+        context = (
+            {
+                "product_ids": [
+                    str(product_id) for product_id in product_ids if product_id not in products
+                ]
+            }
+            if include_unavailable_ids
+            else None
+        )
+        raise StoreOrderError("store_product_changed", context=context)
     return products
 
 
@@ -453,7 +462,12 @@ def calculate_store_quote(
     if lock:
         lock_companion_sources(user=user, delivery_date=delivery_date)
     requested = payload["lines"]
-    products = _store_products(requested, eligible=_public_product_filter(), lock=lock)
+    products = _store_products(
+        requested,
+        eligible=_public_product_filter(),
+        lock=lock,
+        include_unavailable_ids=admin_actor is not None,
+    )
     # Match Product -> identity -> address/quota. Shared identity locks allow
     # actor FK writes while cancellation/approval already holds Membership.
     if lock and admin_actor is not None:
@@ -758,7 +772,9 @@ def _create_store_checkout(
         benefit["decided_at"] = now.isoformat()
     receipt = None
     if confirm_admin_quote:
-        receipt, created = confirm_admin_quote({**quote, "inventory": inventory})
+        receipt, created = confirm_admin_quote(
+            {**quote, "free_shipping": benefit is not None, "inventory": inventory}
+        )
         if not created:
             return StoreOrder.objects.get(pk=receipt.resource_id), None, False
     order = StoreOrder.objects.create(

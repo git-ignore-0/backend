@@ -201,6 +201,7 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
         viewer.force_authenticate(buyer, token=SimpleNamespace(scope="profile email"))
         history = viewer.get("/api/v1/store-orders").data["data"]
         assert history[0]["id"] == data["id"]
+        assert history[0].get("is_historical") is (True if kind == "historical" else None)
         public = viewer.get(f"/api/v1/store-orders/{saved.pk}")
     else:
         assert viewer.get(f"/api/v1/public/store-orders/{saved.pk}").status_code == 404
@@ -209,11 +210,24 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
             {"reference_code": data["reference_code"], "phone_number": "0901234567"},
             format="json",
         )
-        assert viewer.get("/api/v1/public/store-order-lookups/current").status_code == 200
+        current = viewer.get("/api/v1/public/store-order-lookups/current")
+        assert current.status_code == 200
+        assert current.data["data"].get("is_historical") is (True if kind == "historical" else None)
     assert public.status_code == 200
-    assert public.data["data"]["id"] == data["id"]
-    assert "creation" not in public.data["data"]
-    assert "guest_access_token" not in public.data["data"]
+    projected = public.data["data"]
+    assert projected["id"] == data["id"]
+    assert "creation" not in projected
+    assert "admin_creation_receipt" not in projected
+    assert "guest_access_token" not in projected
+    if kind == "historical":
+        assert projected["is_historical"] is True
+        assert projected["status"] == "delivered"
+        assert projected["payment_status"] == "received"
+        assert projected["delivery_date"] == body["delivery_date"]
+        assert projected["created_at"] == saved.created_at.isoformat()
+        assert projected["delivered_at"] is projected["payment_received_at"] is None
+    else:
+        assert "is_historical" not in projected
 
 
 def test_replay_recovery_and_identity_scope(admin, buyer, store_product, payment_settings):
@@ -490,7 +504,34 @@ def test_catalog_eligibility(admin, store_product, change, error):
         type(store_product.category).objects.filter(pk=store_product.category_id).update(
             is_active=False
         )
-    assert quote_body(admin, body, code=400)["errors"][0]["code"] == error
+    expected = {"code": error}
+    if change != "duplicate":
+        missing_id = str(uuid4())
+        body["lines"].append({**body["lines"][0], "product_id": missing_id})
+        expected["context"] = {"product_ids": [body["lines"][0]["product_id"], missing_id]}
+    assert quote_body(admin, body, code=400)["errors"] == [expected]
+
+
+@pytest.mark.parametrize("kind", ["new", "historical"])
+def test_create_identifies_the_product_that_became_ineligible(
+    admin, store_product, payment_settings, kind
+):
+    payload = confirm(admin, order_body(store_product, kind=kind))
+    type(store_product).objects.filter(pk=store_product.pk).update(
+        status="draft", is_published=False
+    )
+
+    response = admin.post(ORDERS, payload, format="json")
+
+    assert response.status_code == 400
+    assert response.data["errors"] == [
+        {
+            "code": "store_product_changed",
+            "context": {"product_ids": [str(store_product.pk)]},
+        }
+    ]
+    assert not StoreOrder.objects.exists()
+    assert not AdminCreationReceipt.objects.exists()
 
 
 @pytest.mark.parametrize("change", ["price", "availability", "shipping", "address", "eligibility"])

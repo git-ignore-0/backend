@@ -170,6 +170,17 @@ def test_store_order_product_filter_uses_eligibility_before_pagination(admin_api
     assert listed()[1]["total"] == len(public) + len(historical_only) + len(drafts)
     assert admin_api.get(endpoint, {"product_ids": str(public[0].pk)}).status_code == 400
     assert admin_api.get(endpoint, {"order_kind": "current"}).status_code == 400
+    for field, first, second in (
+        ("page", "1", "2"),
+        ("search", "candidate", "other"),
+        ("status", "active", "draft"),
+    ):
+        response = admin_api.get(f"{endpoint}?order_kind=new&{field}={first}&{field}={second}")
+        assert response.status_code == 400, response.data
+        assert field in response.data
+    legacy = admin_api.get(f"{endpoint}?page=1&page=2")
+    assert legacy.status_code == 200
+    assert legacy.data["meta"]["page"] == 2
 
 
 @pytest.mark.django_db

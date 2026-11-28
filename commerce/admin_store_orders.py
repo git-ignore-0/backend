@@ -65,6 +65,7 @@ def _historical_products(payload, *, lock=False):
         payload["lines"],
         eligible=Q(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES),
         lock=lock,
+        include_unavailable_ids=True,
     )
 
 
