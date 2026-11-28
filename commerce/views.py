@@ -9,8 +9,17 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from commerce.models import Category, Product, ProductStatus, ProductTranslation, ShippingAddress
+from commerce.models import (
+    HISTORICAL_ORDER_PRODUCT_STATUSES,
+    STORE_CHECKOUT_MAX_LINES,
+    Category,
+    Product,
+    ProductStatus,
+    ProductTranslation,
+    ShippingAddress,
+)
 from commerce.public_catalog import (
+    _public_product_filter,
     public_category_payloads,
     public_product_payload,
     public_product_queryset,
@@ -509,10 +518,20 @@ class AdminProductViewSet(viewsets.ViewSet):
                     Response({"errors": [{"code": "create_receipt_not_found"}]}, status=404)
                 )
             return self.creation_response(request, receipt, created=False)
+        for key in ("order_kind", "product_ids"):
+            if len(request.query_params.getlist(key)) > 1:
+                raise ValidationError({key: "Provide this parameter once."})
         query = ProductQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         data = query.validated_data
         rows = product_queryset(include_document=False)
+        order_kind = data.get("order_kind")
+        if order_kind == "new":
+            rows = rows.filter(_public_product_filter())
+        elif order_kind == "historical":
+            rows = rows.filter(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES)
+        if "product_ids" in data:
+            rows = rows.filter(pk__in=data["product_ids"])
         if search := data["search"]:
             rows = rows.filter(
                 Q(sku__icontains=search)
@@ -544,7 +563,7 @@ class AdminProductViewSet(viewsets.ViewSet):
             rows = rows.filter(csa_quota_group__isnull=not data["csa_eligible"])
         total = rows.count()
         page = data["page"]
-        page_size = 30
+        page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
         items = rows[(page - 1) * page_size : page * page_size]
         return no_store(
             Response(

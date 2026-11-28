@@ -12,7 +12,12 @@ from django.test.utils import CaptureQueriesContext
 from PIL import Image
 from rest_framework.test import APIClient
 
-from commerce.models import Category, Product
+from commerce.models import (
+    PUBLIC_STORE_MAX_PRICE_VND,
+    Category,
+    Product,
+    ProductStatus,
+)
 from content.models import MediaAsset
 from memberships.models import MembershipPackage
 from memberships.models import Product as MembershipProduct
@@ -106,6 +111,65 @@ def test_commerce_catalog_requires_website_admin(client, active_user, access_tok
         ordinary.post("/api/v1/admin/store-products/media", {}, format="multipart").status_code
         == 403
     )
+
+
+@pytest.mark.django_db
+def test_store_order_product_filter_uses_eligibility_before_pagination(admin_api):
+    root = Category.objects.create(slug="public-root", is_active=True)
+    blocked = Category.objects.create(slug="blocked-root", is_active=False)
+    middle = Category.objects.create(slug="public-middle", parent=blocked, is_active=True)
+    leaf = Category.objects.create(slug="public-leaf", parent=middle, is_active=True)
+
+    def make_product(sku, *, status=ProductStatus.ACTIVE, category=root, price=1000):
+        return Product(
+            category=category,
+            sku=sku,
+            slug=sku,
+            unit_size=1,
+            unit_label_vi="kg",
+            unit_label_en="kg",
+            retail_price_vnd=price,
+            status=status,
+            is_active=status != ProductStatus.DISCONTINUED,
+            is_published=status == ProductStatus.ACTIVE,
+        )
+
+    public = [make_product(f"candidate-{index}") for index in range(31)]
+    historical_only = [
+        make_product("candidate-blocked", category=leaf),
+        make_product("candidate-expensive", price=PUBLIC_STORE_MAX_PRICE_VND + 1),
+        make_product("candidate-discontinued", status=ProductStatus.DISCONTINUED),
+    ]
+    drafts = [
+        make_product(f"candidate-draft-{index}", status=ProductStatus.DRAFT) for index in range(32)
+    ]
+    Product.objects.bulk_create([*public, *historical_only, *drafts])
+    endpoint = "/api/v1/admin/store-products"
+
+    def listed(**filters):
+        response = admin_api.get(endpoint, {"search": "candidate", **filters})
+        assert response.status_code == 200, response.json()
+        data = response.json()
+        return {item["sku"] for item in data["data"]}, data["meta"]
+
+    for kind, eligible in [("new", public), ("historical", [*public, *historical_only])]:
+        first, first_meta = listed(order_kind=kind)
+        second, second_meta = listed(order_kind=kind, page=2)
+        assert first_meta == {"page": 1, "page_size": 30, "total": len(eligible)}
+        assert second_meta == {**first_meta, "page": 2}
+        assert len(first) == 30
+        assert not first & second
+        assert first | second == {product.sku for product in eligible}
+
+    checked, checked_meta = listed(
+        order_kind="new",
+        product_ids=",".join(str(product.pk) for product in [*public, *historical_only, drafts[0]]),
+    )
+    assert checked == {product.sku for product in public}
+    assert checked_meta["total"] == len(public)
+    assert listed()[1]["total"] == len(public) + len(historical_only) + len(drafts)
+    assert admin_api.get(endpoint, {"product_ids": str(public[0].pk)}).status_code == 400
+    assert admin_api.get(endpoint, {"order_kind": "current"}).status_code == 400
 
 
 @pytest.mark.django_db

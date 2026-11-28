@@ -1,12 +1,18 @@
 """Verify checkout and receipt races against real MySQL row locks."""
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from threading import Event
 from uuid import uuid4
 
 import pytest
-from django.db import connection
+from django.db import connection, transaction
 
-from commerce.admin_store_orders import create_admin_store_order, quote_admin_store_order
+from commerce.admin_store_orders import (
+    close_admin_store_order_creation,
+    create_admin_store_order,
+    quote_admin_store_order,
+)
 from commerce.models import (
     CatalogTreeLock,
     Product,
@@ -137,4 +143,60 @@ def test_cross_kind_key_conflict_with_a_shared_address(
         loser.result()
     assert caught.value.code == "store_idempotency_conflict"
     assert StoreOrder.objects.get().is_historical is not new_first
+    assert AdminCreationReceipt.objects.count() == 1
+
+
+@pytest.mark.parametrize("close_first", [True, False])
+def test_close_creation_and_create_arbitrate_the_same_receipt(
+    active_user,
+    store_product,
+    payment_settings,
+    close_first,
+):
+    payload = admin_create_payload(active_user, store_product, 2)
+    create = partial(create_admin_store_order, actor=active_user, payload=payload)
+    close = partial(
+        close_admin_store_order_creation,
+        actor=active_user,
+        idempotency_key=payload["idempotency_key"],
+    )
+    receipt_written = Event()
+    competing_insert = Event()
+    leader, follower = (close, create) if close_first else (create, close)
+
+    def hold_receipt_until_competitor_writes():
+        try:
+            with transaction.atomic():
+                result = leader()
+                receipt_written.set()
+                assert competing_insert.wait(timeout=10)
+            return result
+        finally:
+            connection.close()
+
+    def watch_insert(execute, sql, params, many, context):
+        if sql.startswith("INSERT INTO `content_admincreationreceipt`"):
+            competing_insert.set()
+        return execute(sql, params, many, context)
+
+    def compete():
+        assert receipt_written.wait(timeout=10)
+        try:
+            with connection.execute_wrapper(watch_insert):
+                return follower()
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(hold_receipt_until_competitor_writes)
+        second = executor.submit(compete)
+        result = first.result(timeout=20)
+        if close_first:
+            assert result.resource_id is None
+            with pytest.raises(StoreOrderError, match="store_creation_closed"):
+                second.result(timeout=20)
+            assert StoreOrder.objects.count() == 0
+        else:
+            assert second.result(timeout=20).resource_id == result[0].resource_id
+            assert StoreOrder.objects.count() == 1
     assert AdminCreationReceipt.objects.count() == 1

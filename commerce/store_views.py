@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 
 from commerce.admin_store_orders import (
     CREATION_ACTION,
+    close_admin_store_order_creation,
     create_admin_store_order,
     quote_admin_store_order,
 )
@@ -97,6 +98,7 @@ def store_error(error):
         http_status = status.HTTP_404_NOT_FOUND
     elif error.code in {
         "store_idempotency_conflict",
+        "store_creation_closed",
         "store_stock_changed",
         "store_quota_changed",
         "store_order_expired",
@@ -696,7 +698,7 @@ class AdminStoreOrderListView(APIView):
             )
         except StoreOrderError as error:
             return store_error(error)
-        return self.creation_response(request, receipt, created=created)
+        return store_creation_response(request, receipt, created=created)
 
     def recover_creation(self, request):
         query = AdminCreationQuerySerializer(data=request.query_params)
@@ -708,23 +710,35 @@ class AdminStoreOrderListView(APIView):
         )
         if receipt is None:
             return store_error(StoreOrderError("create_receipt_not_found"))
-        return self.creation_response(request, receipt, created=False)
+        return store_creation_response(request, receipt, created=False)
 
-    def creation_response(self, request, receipt, *, created):
-        order = get_object_or_404(
-            StoreOrder.objects.select_related("admin_creation_receipt"),
-            pk=receipt.resource_id,
-            admin_creation_receipt=receipt,
+
+def store_creation_response(request, receipt, *, created):
+    meta = creation_receipt_meta(receipt, replayed=not created)
+    if receipt.resource_id is None:
+        meta["action_receipt"]["resource_id"] = None
+        return no_store(Response({"data": {"closed": True}, "meta": meta}))
+    order = get_object_or_404(
+        StoreOrder.objects.select_related("admin_creation_receipt"),
+        pk=receipt.resource_id,
+        admin_creation_receipt=receipt,
+    )
+    return no_store(
+        Response(
+            {"data": order_payload(order, admin=True, request=request), "meta": meta},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
-        return no_store(
-            Response(
-                {
-                    "data": order_payload(order, admin=True, request=request),
-                    "meta": creation_receipt_meta(receipt, replayed=not created),
-                },
-                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
-            )
-        )
+    )
+
+
+class AdminStoreOrderCloseCreationView(APIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request):
+        serializer = StoreActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        receipt = close_admin_store_order_creation(actor=request.user, **serializer.validated_data)
+        return store_creation_response(request, receipt, created=False)
 
 
 class AdminStoreOrderQuoteView(APIView):

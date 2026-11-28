@@ -10,9 +10,9 @@ from django.utils.crypto import constant_time_compare, salted_hmac
 
 from commerce.inventory import inventory_wire_quantity
 from commerce.models import (
+    HISTORICAL_ORDER_PRODUCT_STATUSES,
     MAX_STORE_ORDER_AMOUNT_VND,
     CatalogTreeLock,
-    ProductStatus,
     StoreOrder,
     StoreOrderLine,
     StoreOrderStatus,
@@ -63,7 +63,7 @@ def _retail_payload(payload):
 def _historical_products(payload, *, lock=False):
     return _store_products(
         payload["lines"],
-        eligible=Q(status__in=[ProductStatus.ACTIVE, ProductStatus.DISCONTINUED]),
+        eligible=Q(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES),
         lock=lock,
     )
 
@@ -116,22 +116,33 @@ def _preview(quote, lines):
     }
 
 
-def _preview_line(item, unit_price, subtotal, available=None):
-    return {
+def _preview_line(item, product, locale, unit_price, subtotal, available=None):
+    line = {
         "product_id": str(item["product_id"]),
         "quantity": item["quantity"],
         "unit_price_vnd": str(unit_price),
         "subtotal_vnd": str(subtotal),
         "available_quantity": available,
     }
+    if locale is not None:
+        snapshot = _store_line_snapshots(product, locale)
+        line.update(
+            name=snapshot["name_snapshot"],
+            sku=snapshot["sku_snapshot"],
+            unit_size=str(snapshot["unit_size_snapshot"]),
+            unit_label=snapshot["unit_label_snapshot"],
+        )
+    return line
 
 
-def _retail_preview(quote):
+def _retail_preview(quote, locale):
     return _preview(
         quote,
         [
             _preview_line(
                 item,
+                product,
+                locale,
                 product.retail_price_vnd,
                 subtotal,
                 inventory_wire_quantity(quote["inventory"].maximum(product.pk)),
@@ -141,12 +152,12 @@ def _retail_preview(quote):
     )
 
 
-def _historical_preview(quote):
+def _historical_preview(quote, locale):
     return _preview(
         quote,
         [
-            _preview_line(item, item["unit_price_vnd"], subtotal)
-            for item, _, subtotal in quote["line_values"]
+            _preview_line(item, product, locale, item["unit_price_vnd"], subtotal)
+            for item, product, subtotal in quote["line_values"]
         ],
     )
 
@@ -160,16 +171,17 @@ def _confirmation(actor, intent, preview):
 
 def quote_admin_store_order(*, actor, payload):
     user = _buyer(payload)
+    snapshot_locale = payload["locale"] if payload.get("include_line_snapshot") else None
     if payload["kind"] == "historical":
         quote = _historical_quote(
             user=user, payload=payload, products=_historical_products(payload)
         )
-        preview = _historical_preview(quote)
+        preview = _historical_preview(quote, snapshot_locale)
     else:
         quote = calculate_store_quote(
             user=user, payload=_retail_payload(payload), admin_actor=actor
         )
-        preview = _retail_preview(quote)
+        preview = _retail_preview(quote, snapshot_locale)
     return {**preview, "confirmation": _confirmation(actor, payload, preview)}
 
 
@@ -218,8 +230,23 @@ def _record_historical_order(*, user, payload, receipt, quote):
 
 def _existing_receipt(*, actor, key, fingerprint):
     receipt = find_creation_receipt(actor=actor, action=CREATION_ACTION, key=key)
-    if receipt is not None and receipt.request_fingerprint != fingerprint:
-        raise StoreOrderError("store_idempotency_conflict")
+    if receipt is not None:
+        if receipt.resource_id is None:
+            raise StoreOrderError("store_creation_closed")
+        if receipt.request_fingerprint != fingerprint:
+            raise StoreOrderError("store_idempotency_conflict")
+    return receipt
+
+
+def close_admin_store_order_creation(*, actor, idempotency_key):
+    # The unique actor/action/key arbitrates against an in-flight create. A
+    # committed receipt without a resource reserves the key against late writes.
+    receipt, _ = AdminCreationReceipt.objects.get_or_create(
+        actor=actor,
+        action=CREATION_ACTION,
+        key=idempotency_key,
+        defaults={"request_fingerprint": request_fingerprint({"closed": True})},
+    )
     return receipt
 
 
@@ -239,6 +266,7 @@ def create_admin_store_order(*, actor, payload):
     confirm = partial(
         _confirm_quote, actor=actor, intent=intent, confirmation=payload["confirmation"]
     )
+    snapshot_locale = intent["locale"] if intent.get("include_line_snapshot") else None
 
     def claim_receipt():
         return claim_creation_receipt(
@@ -246,7 +274,7 @@ def create_admin_store_order(*, actor, payload):
         )
 
     def accept_new_quote(quote):
-        confirm(_retail_preview(quote))
+        confirm(_retail_preview(quote, snapshot_locale))
         return claim_receipt()
 
     try:
@@ -257,7 +285,7 @@ def create_admin_store_order(*, actor, payload):
             user = _buyer(intent)
             _lock_checkout_identity(user, actor=actor)
             quote = _historical_quote(user=user, payload=intent, products=products, lock=True)
-            confirm(_historical_preview(quote))
+            confirm(_historical_preview(quote, snapshot_locale))
             # Both kinds finish taking address and other domain locks before
             # claiming the same actor/key slot.
             receipt, created = claim_receipt()
@@ -282,6 +310,7 @@ def create_admin_store_order(*, actor, payload):
             if not created:
                 return receipt, False
     except CreationIdempotencyConflict as error:
+        find_receipt()  # A concurrent close has the same unique slot.
         raise StoreOrderError("store_idempotency_conflict") from error
     except User.DoesNotExist as error:
         raise StoreOrderError("store_buyer_not_found") from error

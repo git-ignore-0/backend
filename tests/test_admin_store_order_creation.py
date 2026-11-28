@@ -572,7 +572,7 @@ def test_order_lines_reservations_and_receipt_rollback_together(
 
 
 def test_recovery_after_response_failure(admin, store_product, payment_settings, monkeypatch):
-    from commerce.store_views import AdminStoreOrderListView
+    from commerce import store_views
 
     payload = confirm(admin, order_body(store_product))
 
@@ -580,7 +580,7 @@ def test_recovery_after_response_failure(admin, store_product, payment_settings,
         raise RuntimeError("response lost after write")
 
     with monkeypatch.context() as patch:
-        patch.setattr(AdminStoreOrderListView, "creation_response", fail_response)
+        patch.setattr(store_views, "store_creation_response", fail_response)
         with pytest.raises(RuntimeError, match="response lost after write"):
             admin.post(ORDERS, payload, format="json")
     recovery = admin.get(ORDERS, {"creation_key": payload["idempotency_key"]})
@@ -662,3 +662,77 @@ def test_registered_buyer_cannot_mutate_historical_order(admin, buyer, store_pro
         )
         assert response.status_code == 409
     assert not StoreOrderAction.objects.exists()
+
+
+@pytest.mark.parametrize("kind", ["new", "historical"])
+def test_quote_binds_the_current_order_line_snapshot(admin, store_product, payment_settings, kind):
+    body = {**order_body(store_product, kind=kind), "include_line_snapshot": True}
+    quoted = quote_body(admin, body)["data"]
+    line = quoted["lines"][0]
+    assert line["name"] == store_product.translations.get(locale="vi").name
+    assert line["sku"] == store_product.sku
+    assert line["unit_size"] == "1.000"
+    assert line["unit_label"] == store_product.unit_label_vi
+
+    store_product.translations.filter(locale="vi").update(name="Tên mới")
+    response = admin.post(
+        ORDERS,
+        {**body, "confirmation": quoted["confirmation"], "idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert response.status_code == 409
+    assert response.data["errors"][0]["code"] == "store_requote_required"
+
+
+def test_quote_preserves_the_original_line_contract_without_opt_in(
+    admin, store_product, payment_settings
+):
+    body = order_body(store_product)
+    quoted = quote_body(admin, body)["data"]
+    assert set(quoted["lines"][0]) == {
+        "product_id",
+        "quantity",
+        "unit_price_vnd",
+        "subtotal_vnd",
+        "available_quantity",
+    }
+    response = admin.post(
+        ORDERS,
+        {**body, "confirmation": quoted["confirmation"], "idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert response.status_code == 201, response.content
+
+
+@pytest.mark.parametrize("create_first", [True, False])
+def test_close_creation_returns_the_durable_result_and_fences_a_late_write(
+    admin,
+    store_product,
+    payment_settings,
+    create_first,
+):
+    payload = confirm(admin, order_body(store_product))
+    key = payload["idempotency_key"]
+    original = admin.post(ORDERS, payload, format="json") if create_first else None
+    response = admin.post(f"{ORDERS}/close-creation", {"idempotency_key": key}, format="json")
+    assert response.status_code == 200, response.content
+    expected = str(StoreOrder.objects.get().pk) if create_first else None
+    assert response.data["meta"]["action_receipt"] == {
+        "action": "create_store_order",
+        "idempotency_key": key,
+        "resource_id": expected,
+    }
+    recovery = admin.get(ORDERS, {"creation_key": key})
+    assert recovery.status_code == 200
+    assert recovery.data["meta"]["action_receipt"] == response.data["meta"]["action_receipt"]
+    replay = admin.post(ORDERS, payload, format="json")
+    if original is None:
+        assert response.data["data"] == {"closed": True}
+        assert replay.status_code == 409
+        assert replay.data["errors"][0]["code"] == "store_creation_closed"
+        assert StoreOrder.objects.count() == 0
+    else:
+        assert replay.status_code == 200
+        assert replay.data["data"]["id"] == original.data["data"]["id"]
+        assert StoreOrder.objects.count() == 1
+    assert AdminCreationReceipt.objects.count() == 1

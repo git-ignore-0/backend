@@ -17,6 +17,7 @@ from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
 MAX_POSITIVE_INTEGER = 2_147_483_647
 MAX_POSITIVE_BIG_INTEGER = 9_223_372_036_854_775_807
+ADMIN_ORDER_KINDS = ("new", "historical")
 
 
 class StrictBooleanField(serializers.BooleanField):
@@ -236,10 +237,25 @@ class ProductQuerySerializer(StrictSerializer):
     status = serializers.ChoiceField(choices=ProductStatus.choices, required=False)
     csa_eligible = serializers.BooleanField(required=False)
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
+    order_kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS, required=False)
+    product_ids = serializers.CharField(
+        max_length=37 * STORE_CHECKOUT_MAX_LINES - 1, required=False
+    )
+
+    def validate_product_ids(self, value):
+        ids = serializers.ListField(
+            child=serializers.UUIDField(),
+            max_length=STORE_CHECKOUT_MAX_LINES,
+        ).run_validation(value.split(","))
+        if len(ids) != len(set(ids)):
+            raise serializers.ValidationError("Product IDs must be unique.")
+        return ids
 
     def validate(self, attrs):
         if "status" in attrs and {"is_active", "is_published"} & attrs.keys():
             raise serializers.ValidationError({"status": "Use one status filter format."})
+        if "product_ids" in attrs and "order_kind" not in attrs:
+            raise serializers.ValidationError({"product_ids": "Requires an order kind."})
         return attrs
 
 
@@ -364,11 +380,12 @@ class AdminStoreOrderLineSerializer(StrictSerializer):
 
 
 class AdminStoreOrderQuoteSerializer(StrictSerializer):
-    kind = serializers.ChoiceField(choices=["new", "historical"])
+    kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS)
     buyer_user_id = serializers.UUIDField(required=False)
     guest = StoreGuestAddressSerializer(required=False)
     delivery_date = serializers.DateField()
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
+    include_line_snapshot = serializers.BooleanField(required=False)
     lines = AdminStoreOrderLineSerializer(
         many=True, allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
     )

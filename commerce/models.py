@@ -125,6 +125,9 @@ class ProductStatus(models.TextChoices):
     DISCONTINUED = "discontinued", "Discontinued"
 
 
+HISTORICAL_ORDER_PRODUCT_STATUSES = (ProductStatus.ACTIVE, ProductStatus.DISCONTINUED)
+
+
 class Product(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     category = models.ForeignKey(Category, related_name="products", on_delete=models.PROTECT)
