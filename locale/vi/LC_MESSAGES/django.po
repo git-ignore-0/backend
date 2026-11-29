@@ -465,6 +465,15 @@ msgstr "Dùng một tài khoản cho website và diễn đàn Natural Farming Vi
 msgid "Forgot password?"
 msgstr "Quên mật khẩu?"
 
+msgid "Add and verify your email address so you can recover your password when needed."
+msgstr "Hãy bổ sung và xác minh email để có thể khôi phục mật khẩu khi cần."
+
+msgid "Verify your email address so you can recover your password when needed."
+msgstr "Hãy xác minh email để có thể khôi phục mật khẩu khi cần."
+
+msgid "If you have forgotten your password, please contact an administrator for help."
+msgstr "Nếu bạn đã quên mật khẩu, vui lòng liên hệ quản trị viên để được hỗ trợ."
+
 msgid "Create account"
 msgstr "Tạo tài khoản"
 

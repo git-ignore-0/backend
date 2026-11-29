@@ -20,9 +20,11 @@ from allauth.account.views import (
     PasswordResetView,
 )
 from django import forms
+from django.contrib.auth import HASH_SESSION_KEY
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.shortcuts import redirect
-from django.utils.crypto import salted_hmac
+from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.debug import sensitive_post_parameters
@@ -69,9 +71,12 @@ def _remember_reset_flow(session, session_key, flow, value):
 
 
 class CoreResetPasswordForm(ResetPasswordForm):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["email"].widget.attrs["placeholder"] = "you@example.com"
+        if user is not None:
+            self.fields["email"].disabled = True
+            self.initial["email"] = user.email
 
     def clean_email(self):
         return User.objects.normalize_email(self.cleaned_data["email"])
@@ -79,7 +84,16 @@ class CoreResetPasswordForm(ResetPasswordForm):
     def save(self, request, **kwargs):
         email = self.cleaned_data["email"]
         with transaction.atomic():
-            user = User.objects.select_for_update().filter(email=email).first()
+            authenticated = request.user.is_authenticated
+            lookup = {"pk": request.user.pk} if authenticated else {"email": email}
+            user = User.objects.select_for_update().filter(**lookup).first()
+            if authenticated and (
+                user is None
+                or not constant_time_compare(
+                    request.session.get(HASH_SESSION_KEY, ""), user.get_session_auth_hash()
+                )
+            ):
+                raise PermissionDenied
             if user is None or user.email != email or not can_reset_password(user):
                 return email
             # allauth's token generator synchronizes email records and binds the token
@@ -115,6 +129,17 @@ class CoreResetPasswordForm(ResetPasswordForm):
 
 
 class CorePasswordResetView(PasswordResetView):
+    def dispatch(self, request, *args, **kwargs):
+        if request.user.is_authenticated and not can_reset_password(request.user):
+            return redirect("account_change_password")
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        if self.request.user.is_authenticated:
+            kwargs["user"] = self.request.user
+        return kwargs
+
     def get_success_url(self):
         return str(self.success_url)
 

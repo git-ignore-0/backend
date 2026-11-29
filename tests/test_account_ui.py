@@ -51,6 +51,63 @@ class Controls(HTMLParser):
         return attrs
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("language", ["vi", "en"])
+@pytest.mark.parametrize("email_state", ["missing", "unverified", "verified"])
+def test_password_change_recovery_guidance_matches_email_eligibility(
+    client, active_user, settings, language, email_state
+):
+    active_user.login_phone_number = "+84901234567"
+    if email_state == "missing":
+        active_user.emailaddress_set.all().delete()
+        active_user.email = None
+    elif email_state == "unverified":
+        active_user.emailaddress_set.update(verified=False)
+    active_user.save(update_fields=["email", "login_phone_number"])
+    client.cookies[settings.LANGUAGE_COOKIE_NAME] = language
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+
+    response = client.get(reverse("account_change_password"))
+
+    assert response.status_code == 200
+    html = response.content.decode()
+    controls = Controls(response)
+    controls.get("link", rel="stylesheet", href="/static/css/account-ui.css")
+    controls.get("form", method="post", action=reverse("account_change_password"))
+    controls.get("input", name="csrfmiddlewaretoken", type="hidden")
+    for name in ("oldpassword", "password1", "password2"):
+        controls.field(name, "password")
+    assert any(
+        tag == "button" and "auth-button-primary" in attrs.get("class", "").split()
+        for tag, attrs in controls.elements
+    )
+    guidance = {
+        "missing": {
+            "vi": "Hãy bổ sung và xác minh email để có thể khôi phục mật khẩu khi cần.",
+            "en": "Add and verify your email address so you can recover your password when needed.",
+        },
+        "unverified": {
+            "vi": "Hãy xác minh email để có thể khôi phục mật khẩu khi cần.",
+            "en": "Verify your email address so you can recover your password when needed.",
+        },
+    }
+    support = {
+        "vi": "Nếu bạn đã quên mật khẩu, vui lòng liên hệ quản trị viên để được hỗ trợ.",
+        "en": "If you have forgotten your password, please contact an administrator for help.",
+    }
+    if email_state == "verified":
+        controls.get("a", href=reverse("account_reset_password"))
+        assert support[language] not in html
+        assert all(copy[language] not in html for copy in guidance.values())
+    else:
+        assert not any(
+            tag == "a" and attrs.get("href") == reverse("account_reset_password")
+            for tag, attrs in controls.elements
+        )
+        assert guidance[email_state][language] in html
+        assert support[language] in html
+
+
 def assert_close_in_topbar(html):
     before_main, _separator, main = html.partition('<main class="auth-stage">')
     topbar = re.search(r'<div class="auth-topbar">(.*?)</div>', before_main, re.S)
