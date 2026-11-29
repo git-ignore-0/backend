@@ -542,9 +542,10 @@ def test_domain_checks_persisted_actor_and_target(cms, active_user):
     from identity.services import transition_account
 
     user = target("active")
-    transition_account(user, "suspended")
+    transition_account(user, "deletion_requested")
+    assert user.status == "active"  # The caller still holds a stale target instance.
     with pytest.raises(AccountConflict, match="account_state_conflict"):
-        change_account_state(actor=active_user, user_id=user.pk, action="activate")
+        change_account_state(actor=active_user, user_id=user.pk, action="suspend")
     active_user.groups.clear()
     with pytest.raises(PermissionDenied):
         change_account_state(actor=active_user, user_id=user.pk, action="suspend")
