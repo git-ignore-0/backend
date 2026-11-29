@@ -130,8 +130,8 @@ def test_signup_rolls_back_nonduplicate_integrity_failure_without_success_notice
 @pytest.mark.django_db
 def test_confirmed_email_keeps_creation_activation_event():
     user = User.objects.create_user(
-        email="pending@example.com",
-        name="Pending User",
+        email="member@example.com",
+        name="Member",
         password="StrongPassword12",
     )
     email = EmailAddress.objects.create(

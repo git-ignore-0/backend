@@ -224,7 +224,7 @@ def test_reset_keeps_password_policy_and_confirm(client, active_user, changes):
 
 @pytest.mark.django_db
 def test_verified_reset_does_not_emit_another_activation(client):
-    user = User.objects.create_user("pending@example.com", OLD_PASSWORD, name="Pending")
+    user = User.objects.create_user("member@example.com", OLD_PASSWORD, name="Member")
     EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
     accepted = client.get(key_path(user))
     assert client.post(accepted.url, reset_payload()).status_code == 302

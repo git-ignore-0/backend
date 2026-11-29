@@ -1,6 +1,7 @@
 from django.db import transaction
 
 from identity.models import AccountStatus, AuditLog, IdentityEvent, User
+from identity.passwords import revoke_core_credentials
 
 EVENT_BY_STATUS = {
     AccountStatus.ACTIVE: "user.activated",
@@ -76,6 +77,7 @@ def transition_account(
             or not (admin.is_superuser or admin.groups.filter(name="website_admin").exists())
         ):
             raise InvalidAccountTransition("An authorized admin must reactivate suspended accounts")
+        revoke_core_credentials(user=locked_user)
         return _write_transition(
             locked_user,
             status,
@@ -87,8 +89,6 @@ def transition_account(
     ):
         raise InvalidAccountTransition("A deletion-requested identity can only be anonymized")
     if status == AccountStatus.SUSPENDED:
-        from identity.passwords import revoke_core_credentials
-
         revoke_core_credentials(user=locked_user)
         locked_user.session_auth_version += 1
         locked_user.save(update_fields=["session_auth_version"])

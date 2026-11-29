@@ -639,13 +639,6 @@ msgid "Enter a valid Vietnamese phone number."
 msgstr "Hãy nhập số điện thoại Việt Nam hợp lệ."
 
 msgid ""
-"Account created. Sign in to verify your email or wait for an administrator "
-"to activate your account."
-msgstr ""
-"Đã tạo tài khoản. Hãy đăng nhập để xác minh email hoặc chờ quản trị viên "
-"kích hoạt tài khoản."
-
-msgid ""
 "Account details changed or are already in use. Check your details and try "
 "again."
 msgstr ""
@@ -742,6 +735,3 @@ msgstr "Gửi link xác minh"
 
 msgid "Check your inbox and open the verification link."
 msgstr "Kiểm tra hộp thư và mở link xác minh."
-
-msgid "Sign in again to continue."
-msgstr "Hãy đăng nhập lại để tiếp tục."

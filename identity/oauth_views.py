@@ -25,8 +25,7 @@ from referrals.services import is_referral_code_format, normalize_referral_code
 
 
 class _AuthorizationIdentityChanged(Exception):
-    def __init__(self, *, session_invalid: bool):
-        self.session_invalid = session_invalid
+    pass
 
 
 class _ForumEmailRequired(Exception):
@@ -86,11 +85,9 @@ class CoreAuthorizationView(AuthorizationView):
             return super().dispatch(request, *args, **kwargs)
         except _ForumEmailRequired:
             return redirect("account_complete")
-        except _AuthorizationIdentityChanged as error:
-            if error.session_invalid:
-                django_logout(request)
-                return self.handle_no_permission()
-            return render(request, "account/account_inactive.html", status=403)
+        except _AuthorizationIdentityChanged:
+            django_logout(request)
+            return self.handle_no_permission()
 
     def validate_authorization_request(self, request):
         scopes, credentials = super().validate_authorization_request(request)
@@ -136,9 +133,9 @@ class CoreAuthorizationView(AuthorizationView):
             user = User.objects.select_for_update().filter(pk=request.user.pk).first()
             auth_hash = request.session.get(HASH_SESSION_KEY, "")
             if user is None or not constant_time_compare(auth_hash, user.get_session_auth_hash()):
-                raise _AuthorizationIdentityChanged(session_invalid=True)
+                raise _AuthorizationIdentityChanged()
             if not user.can_access_core():
-                raise _AuthorizationIdentityChanged(session_invalid=not user.can_authenticate())
+                raise _AuthorizationIdentityChanged()
             request.user = user
             self._require_forum_email(request, scopes, credentials)
             return super().create_authorization_response(request, scopes, credentials, allow)

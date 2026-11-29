@@ -115,7 +115,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     def can_authenticate(self) -> bool:
         return self.can_access_core()
 
-    def can_access_core(self, *, email_verified: bool | None = None) -> bool:
+    def can_access_core(self) -> bool:
         return self.is_active and self.status == AccountStatus.ACTIVE
 
 

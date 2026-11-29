@@ -27,18 +27,14 @@ def isolated_auth_rate_limits():
 
 
 @pytest.fixture
-def pending(db):
+def member(db):
     return User.objects.create_user(
-        name="Pending", login_phone_number="0901234567", password=PASSWORD
+        name="Member", login_phone_number="0901234567", password=PASSWORD
     )
 
 
 def login(client, user):
     client.force_login(user, backend="identity.backends.CoreAuthenticationBackend")
-
-
-
-
 
 
 @pytest.mark.django_db
@@ -61,28 +57,28 @@ def test_active_completion_opened_directly_keeps_email_form_even_with_old_oauth_
 @pytest.mark.parametrize(
     "path", ["/account/email/add", "/account/phone/add", "/account/email/resend"]
 )
-def test_identifier_mutations_require_login_post_and_csrf(client, pending, path):
+def test_identifier_mutations_require_login_post_and_csrf(client, member, path):
     assert client.post(path, {}).status_code == 302
-    login(client, pending)
+    login(client, member)
     assert client.get(path).status_code == 405
     browser = Client(enforce_csrf_checks=True)
-    login(browser, pending)
+    login(browser, member)
     assert browser.post(path, {}).status_code == 403
 
 
 @pytest.mark.django_db
-def test_add_email_requires_current_password_and_starts_unverified(client, pending, mailoutbox):
-    login(client, pending)
+def test_add_email_requires_current_password_and_starts_unverified(client, member, mailoutbox):
+    login(client, member)
     assert (
         client.post(
             "/account/email/add", {"email": "new@example.com", "current_password": "bad"}
         ).status_code
         == 200
     )
-    pending.refresh_from_db()
+    member.refresh_from_db()
     assert (
-        pending.email is None
-        and not EmailAddress.objects.filter(user=pending).exists()
+        member.email is None
+        and not EmailAddress.objects.filter(user=member).exists()
         and not mailoutbox
     )
     response = client.post(
@@ -90,28 +86,26 @@ def test_add_email_requires_current_password_and_starts_unverified(client, pendi
         {"email": " New@EXAMPLE.COM ", "current_password": PASSWORD, "user_id": "ignored"},
     )
     assert response.status_code == 302 and response.url == "/account/complete"
-    pending.refresh_from_db()
-    assert pending.email == "new@example.com" and pending.status == "active"
-    address = EmailAddress.objects.get(user=pending)
+    member.refresh_from_db()
+    assert member.email == "new@example.com" and member.status == "active"
+    address = EmailAddress.objects.get(user=member)
     assert address.primary and not address.verified and len(mailoutbox) == 1
     confirm = f"/accounts/confirm-email/{EmailConfirmationHMAC(address).key}/"
     assert client.get(confirm).status_code == 200
-    assert not User.objects.get(pk=pending.pk).email_verified
+    assert not User.objects.get(pk=member.pk).email_verified
     confirmed = client.post(confirm)
     assert confirmed.status_code == 302 and confirmed.url == "/account"
-    pending.refresh_from_db()
-    assert pending.status == "active" and pending.email_verified
-    assert IdentityEvent.objects.filter(user=pending, type="user.activated").count() == 1
+    member.refresh_from_db()
+    assert member.status == "active" and member.email_verified
+    assert IdentityEvent.objects.filter(user=member, type="user.activated").count() == 1
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("expired", [False, True])
 def test_add_email_from_password_session_prompts_only_if_expired(
-    client, pending, mailoutbox, settings, expired
+    client, member, mailoutbox, settings, expired
 ):
-    assert client.post("/login", {"login": "0901234567", "password": PASSWORD}).url == (
-        "/account/complete"
-    )
+    assert client.post("/login", {"login": "0901234567", "password": PASSWORD}).url == "/account"
     page = client.get("/account/complete")
     assert b'name="email"' in page.content
     assert b'name="current_password"' not in page.content
@@ -120,7 +114,7 @@ def test_add_email_from_password_session_prompts_only_if_expired(
         settings.ACCOUNT_REAUTHENTICATION_TIMEOUT = 0
     response = client.post("/account/email/add", {"email": "new@example.com"})
 
-    address = EmailAddress.objects.filter(user=pending).first()
+    address = EmailAddress.objects.filter(user=member).first()
     if expired:
         assert response.status_code == 200 and address is None and not mailoutbox
         assert b'name="current_password"' in response.content
@@ -130,7 +124,7 @@ def test_add_email_from_password_session_prompts_only_if_expired(
         )
 
     assert response.status_code == 302 and response.url == "/account/complete"
-    address = EmailAddress.objects.get(user=pending)
+    address = EmailAddress.objects.get(user=member)
     assert address.email == "new@example.com" and not address.verified
     assert len(mailoutbox) == 1
     completed = client.get(response.url).content.decode()
@@ -139,48 +133,48 @@ def test_add_email_from_password_session_prompts_only_if_expired(
 
 
 @pytest.mark.django_db
-def test_active_email_confirmation_does_not_duplicate_activation(client, pending):
-    login(client, pending)
+def test_active_email_confirmation_does_not_duplicate_activation(client, member):
+    login(client, member)
     response = client.post(
         "/account/email/add", {"email": "new@example.com", "current_password": PASSWORD}
     )
     assert response.status_code == 302
-    address = EmailAddress.objects.get(user=pending)
+    address = EmailAddress.objects.get(user=member)
     assert (
         client.post(f"/accounts/confirm-email/{EmailConfirmationHMAC(address).key}/").status_code
         == 302
     )
-    assert IdentityEvent.objects.filter(user=pending, type="user.activated").count() == 1
+    assert IdentityEvent.objects.filter(user=member, type="user.activated").count() == 1
 
 
 @pytest.mark.django_db
-def test_confirmation_does_not_open_user_locked_after_link_issued(client, pending):
-    pending.email = "member@example.com"
-    pending.save()
+def test_confirmation_does_not_open_user_locked_after_link_issued(client, member):
+    member.email = "member@example.com"
+    member.save()
     address = EmailAddress.objects.create(
-        user=pending, email=pending.email, verified=False, primary=True
+        user=member, email=member.email, verified=False, primary=True
     )
     key = EmailConfirmationHMAC(address).key
-    transition_account(pending, "suspended")
+    transition_account(member, "suspended")
     assert client.post(f"/accounts/confirm-email/{key}/").status_code == 302
-    pending.refresh_from_db()
-    assert pending.status == "suspended" and not pending.is_active
-    assert IdentityEvent.objects.filter(user=pending, type="user.activated").count() == 1
+    member.refresh_from_db()
+    assert member.status == "suspended" and not member.is_active
+    assert IdentityEvent.objects.filter(user=member, type="user.activated").count() == 1
 
 
 @pytest.mark.django_db
-def test_existing_or_inconsistent_email_cannot_be_replaced(client, pending, mailoutbox):
+def test_existing_or_inconsistent_email_cannot_be_replaced(client, member, mailoutbox):
     EmailAddress.objects.create(
-        user=pending, email="history@example.com", verified=True, primary=True
+        user=member, email="history@example.com", verified=True, primary=True
     )
-    login(client, pending)
+    login(client, member)
     response = client.post(
         "/account/email/add", {"email": "new@example.com", "current_password": PASSWORD}
     )
     assert response.status_code == 200
-    pending.refresh_from_db()
-    assert pending.email is None and not mailoutbox
-    address = EmailAddress.objects.get(user=pending)
+    member.refresh_from_db()
+    assert member.email is None and not mailoutbox
+    address = EmailAddress.objects.get(user=member)
     assert address.email == "history@example.com" and address.verified
 
 
@@ -254,8 +248,6 @@ def test_active_phone_add_consumes_validated_website_return(
     assert active_user.login_phone_number == "+84901234567"
 
 
-
-
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     ("number", "password", "error_field"),
@@ -302,22 +294,20 @@ def test_active_phone_errors_render_inside_open_dashboard_form(
     assert active_user.login_phone_number is None
 
 
-
-
 @pytest.mark.django_db
 @pytest.mark.parametrize("kind", ["email", "phone"])
 def test_identifier_integrity_conflict_is_safe_form_error_and_rolls_back(
-    client, pending, monkeypatch, kind
+    client, member, monkeypatch, kind
 ):
     if kind == "phone":
-        pending.login_phone_number = None
-        pending.email = "member@example.com"
-        pending.save()
-    login(client, pending)
+        member.login_phone_number = None
+        member.email = "member@example.com"
+        member.save()
+    login(client, member)
     original = User.save
 
     def conflicting_save(self, *args, **kwargs):
-        if self.pk == pending.pk:
+        if self.pk == member.pk:
             raise IntegrityError("simulated concurrent unique conflict")
         return original(self, *args, **kwargs)
 
@@ -328,38 +318,38 @@ def test_identifier_integrity_conflict_is_safe_form_error_and_rolls_back(
         "current_password": PASSWORD,
     }
     assert client.post(f"/account/{kind}/add", data).status_code == 200
-    pending.refresh_from_db()
-    assert not EmailAddress.objects.filter(user=pending).exists()
-    assert (pending.email is None) if kind == "email" else (pending.login_phone_number is None)
+    member.refresh_from_db()
+    assert not EmailAddress.objects.filter(user=member).exists()
+    assert (member.email is None) if kind == "email" else (member.login_phone_number is None)
 
 
 @pytest.mark.django_db
-def test_resend_uses_only_current_email_and_framework_cooldown(client, pending, mailoutbox):
-    pending.email = "member@example.com"
-    pending.save()
-    EmailAddress.objects.create(user=pending, email=pending.email, verified=False, primary=True)
-    login(client, pending)
+def test_resend_uses_only_current_email_and_framework_cooldown(client, member, mailoutbox):
+    member.email = "member@example.com"
+    member.save()
+    EmailAddress.objects.create(user=member, email=member.email, verified=False, primary=True)
+    login(client, member)
     for _ in range(2):
         response = client.post("/account/email/resend", {"email": "attacker@example.com"})
         assert response.status_code == 302
-    assert len(mailoutbox) == 1 and mailoutbox[0].to == [pending.email]
+    assert len(mailoutbox) == 1 and mailoutbox[0].to == [member.email]
     assert client.get("/accounts/email/").url == "/account/complete"
     assert (
         client.post("/accounts/email/", {"action_add": True, "email": "other@example.com"}).url
         == "/account/complete"
     )
-    assert EmailAddress.objects.filter(user=pending).count() == 1
+    assert EmailAddress.objects.filter(user=member).count() == 1
 
 
 @pytest.mark.django_db
 def test_first_verification_email_starts_server_side_resend_countdown(
-    client, pending, mailoutbox, monkeypatch
+    client, member, mailoutbox, monkeypatch
 ):
     from django.core.cache import cache
 
     now = timezone.now()
     monkeypatch.setattr("identity.verification.timezone.now", lambda: now)
-    login(client, pending)
+    login(client, member)
     response = client.post(
         "/account/email/add",
         {"email": "member@example.com", "current_password": PASSWORD},
@@ -383,13 +373,13 @@ def test_first_verification_email_starts_server_side_resend_countdown(
 
 
 @pytest.mark.django_db
-def test_disabled_phone_management_cannot_send_sms_or_change_number(client, pending):
-    login(client, pending)
+def test_disabled_phone_management_cannot_send_sms_or_change_number(client, member):
+    login(client, member)
     for path in ["/accounts/phone/change/", "/accounts/phone/verify/"]:
         response = client.post(path, {"phone": "0912345678", "action": "verify"})
         assert response.status_code in {302, 403, 404}
-    pending.refresh_from_db()
-    assert pending.login_phone_number == "+84901234567"
+    member.refresh_from_db()
+    assert member.login_phone_number == "+84901234567"
 
 
 @pytest.mark.django_db
@@ -416,23 +406,23 @@ def test_phone_add_keeps_framework_rate_limit(client, active_user):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("kind", ["email", "phone"])
-def test_duplicate_identifier_is_rejected_and_stale_session_cannot_overwrite(client, pending, kind):
+def test_duplicate_identifier_is_rejected_and_stale_session_cannot_overwrite(client, member, kind):
     existing = User.objects.create_user(
         "taken@example.com", name="Existing", login_phone_number="0912345678"
     )
     if kind == "phone":
-        pending.login_phone_number = None
-        pending.email = "pending@example.com"
-        pending.save()
-    login(client, pending)
+        member.login_phone_number = None
+        member.email = "member@example.com"
+        member.save()
+    login(client, member)
     data = {
         "current_password": PASSWORD,
         "email": "taken@example.com",
         "login_phone_number": "0912345678",
     }
     assert client.post(f"/account/{kind}/add", data).status_code == 200
-    pending.refresh_from_db()
-    assert (pending.email is None) if kind == "email" else (pending.login_phone_number is None)
+    member.refresh_from_db()
+    assert (member.email is None) if kind == "email" else (member.login_phone_number is None)
     existing.refresh_from_db()
     assert existing.email == "taken@example.com" and existing.login_phone_number == "+84912345678"
 
@@ -548,8 +538,8 @@ def test_two_concurrent_identifier_requests_cannot_claim_same_value(kind):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("primary", [False, True])
-def test_stale_confirmation_cannot_replace_current_email_or_activate(client, primary):
-    user = User.objects.create_user("current@example.com", PASSWORD, name="Pending")
+def test_stale_confirmation_cannot_replace_or_verify_current_email(client, primary):
+    user = User.objects.create_user("current@example.com", PASSWORD, name="Member")
     address = EmailAddress.objects.create(
         user=user, email="historical@example.com", primary=primary, verified=False
     )
@@ -571,19 +561,19 @@ def test_stale_confirmation_cannot_replace_current_email_or_activate(client, pri
     ],
 )
 def test_add_email_validates_canonical_model_length_before_write(
-    client, pending, mailoutbox, email
+    client, member, mailoutbox, email
 ):
-    login(client, pending)
+    login(client, member)
     assert (
         client.post(
             "/account/email/add", {"email": email, "current_password": PASSWORD}
         ).status_code
         == 200
     )
-    pending.refresh_from_db()
+    member.refresh_from_db()
     assert (
-        pending.email is None
-        and not EmailAddress.objects.filter(user=pending).exists()
+        member.email is None
+        and not EmailAddress.objects.filter(user=member).exists()
         and not mailoutbox
     )
 
@@ -608,21 +598,19 @@ def test_current_password_is_redacted_by_exception_reporter(client, active_user,
     assert safe["current_password"] == "********************"
 
 
-
-
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    "mutation_path", ["/account/email/add", "/account/phone/add", "/account/email/resend"]
+    "mutation_path", ["/account/email/add", "/account/email/resend"]
 )
 def test_language_switch_from_post_only_form_returns_to_get_completion(
-    client, pending, mutation_path
+    client, member, mutation_path
 ):
-    login(client, pending)
+    login(client, member)
     response = client.post("/language/", {"language": "en", "next": mutation_path})
     assert response.status_code == 302 and response.url == "/account/complete"
     assert client.get(response.url).status_code == 200
-    pending.refresh_from_db()
-    assert pending.locale == "en"
+    member.refresh_from_db()
+    assert member.locale == "en"
 
 
 @pytest.mark.django_db
@@ -656,9 +644,9 @@ def test_signup_smtp_failure_keeps_active_account_and_generic_response(
 ):
     client.cookies[settings.LANGUAGE_COOKIE_NAME] = "en"
     data = {
-        "name": "Pending",
+        "name": "Member",
         "phone": "0901234567",
-        "email": "pending@example.com",
+        "email": "member@example.com",
         "password1": PASSWORD,
         "password2": PASSWORD,
     }
@@ -671,7 +659,7 @@ def test_signup_smtp_failure_keeps_active_account_and_generic_response(
         "You can sign in to continue. If you provided an email address, "
         "check your inbox for a verification link."
     ]
-    assert failing_mail_backend == ["pending@example.com"]
+    assert failing_mail_backend == ["member@example.com"]
     assert "_auth_user_id" not in client.session
     user = User.objects.get()
     assert user.status == "active" and not user.email_verified
@@ -682,15 +670,15 @@ def test_signup_smtp_failure_keeps_active_account_and_generic_response(
 @pytest.mark.django_db
 @pytest.mark.parametrize("stage", ["add", "resend"])
 def test_completion_smtp_failure_keeps_unverified_email_and_shows_retry(
-    client, pending, settings, failing_mail_backend, stage
+    client, member, settings, failing_mail_backend, stage
 ):
     client.cookies[settings.LANGUAGE_COOKIE_NAME] = "en"
-    login(client, pending)
-    data = {"email": "pending@example.com", "current_password": PASSWORD}
+    login(client, member)
+    data = {"email": "member@example.com", "current_password": PASSWORD}
     if stage == "resend":
-        pending.email = data["email"]
-        pending.save(update_fields=["email"])
-        EmailAddress.objects.create(user=pending, email=pending.email, primary=True)
+        member.email = data["email"]
+        member.save(update_fields=["email"])
+        EmailAddress.objects.create(user=member, email=member.email, primary=True)
         data["email"] = "ignored@example.com"
 
     response = client.post(f"/account/email/{stage}", data, follow=True)
@@ -698,30 +686,30 @@ def test_completion_smtp_failure_keeps_unverified_email_and_shows_retry(
     assert (
         b"We could not send the verification email. Try sending it again later." in response.content
     )
-    assert failing_mail_backend == ["pending@example.com"]
-    pending.refresh_from_db()
-    assert pending.email == "pending@example.com" and pending.status == "active"
-    assert not EmailAddress.objects.get(user=pending).verified
-    assert IdentityEvent.objects.filter(user=pending).count() == 1
+    assert failing_mail_backend == ["member@example.com"]
+    member.refresh_from_db()
+    assert member.email == "member@example.com" and member.status == "active"
+    assert not EmailAddress.objects.get(user=member).verified
+    assert IdentityEvent.objects.filter(user=member).count() == 1
 
 
 @pytest.mark.django_db(transaction=True)
 def test_resend_claims_cooldown_before_sending_outside_transaction(
-    client, pending, mailoutbox, monkeypatch
+    client, member, mailoutbox, monkeypatch
 ):
     from django.core.mail.backends.locmem import EmailBackend
     from django.db import connection
 
-    pending.email = "pending@example.com"
-    pending.save(update_fields=["email"])
-    EmailAddress.objects.create(user=pending, email=pending.email, primary=True)
-    login(client, pending)
+    member.email = "member@example.com"
+    member.save(update_fields=["email"])
+    EmailAddress.objects.create(user=member, email=member.email, primary=True)
+    login(client, member)
     original_send = EmailBackend.send_messages
     observed = []
 
     def send(backend, messages):
-        pending.refresh_from_db()
-        observed.append((connection.in_atomic_block, pending.email_verification_attempted_at))
+        member.refresh_from_db()
+        observed.append((connection.in_atomic_block, member.email_verification_attempted_at))
         return original_send(backend, messages)
 
     monkeypatch.setattr(EmailBackend, "send_messages", send)
@@ -741,15 +729,15 @@ def test_resend_claims_cooldown_before_sending_outside_transaction(
     ],
 )
 def test_dashboard_shows_email_action_or_verified_badge(
-    client, pending, settings, email, verified, expected
+    client, member, settings, email, verified, expected
 ):
     client.cookies[settings.LANGUAGE_COOKIE_NAME] = "en"
     if email:
-        pending.email = email
-        pending.save(update_fields=["email"])
-        EmailAddress.objects.create(user=pending, email=email, verified=verified)
-    pending.refresh_from_db()
-    login(client, pending)
+        member.email = email
+        member.save(update_fields=["email"])
+        EmailAddress.objects.create(user=member, email=email, verified=verified)
+    member.refresh_from_db()
+    login(client, member)
     response = client.get("/account")
     assert response.status_code == 200
     text = response.content.decode()

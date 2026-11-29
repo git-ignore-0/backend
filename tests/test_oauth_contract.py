@@ -683,8 +683,6 @@ def test_native_consent_decline_preserves_state_without_issuing_grant(
     assert not Grant.objects.filter(user=active_user).exists()
 
 
-
-
 @pytest.mark.django_db
 @pytest.mark.parametrize("email_state", ["missing", "unverified", "verified"])
 def test_authorization_code_pkce_flow_issues_token_usable_by_me_api(

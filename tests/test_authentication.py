@@ -98,8 +98,8 @@ def test_suspended_user_cannot_log_in(client):
 @pytest.mark.django_db
 def test_active_unverified_user_can_open_account(client):
     user = User.objects.create_user(
-        email="pending@example.com",
-        name="Pending User",
+        email="member@example.com",
+        name="Member",
         password="StrongPassword12",
     )
     EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=False)

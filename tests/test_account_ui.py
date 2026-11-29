@@ -444,25 +444,49 @@ def test_signup_preserves_bound_value_and_references_error_without_echoing_passw
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("has_email", [False, True])
-def test_completion_uses_bound_email_and_phone_widgets(client, has_email):
+def test_completion_email_and_dashboard_phone_use_shared_widgets(client, has_email):
     user = User.objects.create_user(
         name="Example",
         email="member@example.test" if has_email else None,
         login_phone_number=None if has_email else "0901234567",
+        password="StrongPassword12",
     )
     client.force_login(user, backend="identity.backends.CoreAuthenticationBackend")
-    response = client.get("/account/complete")
-    assert response.status_code == 200
-    controls = Controls(response)
+    completion = client.get("/account/complete")
+    assert completion.status_code == 200
+    controls = Controls(completion)
+    assert not any(
+        attrs.get("name") == "login_phone_number"
+        or (tag == "form" and attrs.get("action") == "/account/phone/add")
+        for tag, attrs in controls.elements
+    )
     if has_email:
-        controls.get("form", method="post", action="/account/phone/add")
-        assert controls.field("login_phone_number", "tel")["data-phone-paste"] == "phone"
-        assert "defer" in controls.get("script", src="/static/js/phone-paste.js")
-        controls.field("current_password", "password")
+        assert user.email.encode() in completion.content
     else:
         controls.get("form", method="post", action="/account/email/add")
         controls.field("email", "email")
         assert not any(attrs.get("name") == "current_password" for _, attrs in controls.elements)
+        bound = client.post("/account/email/add", {"email": "member@example.test"})
+        assert bound.status_code == 200
+        bound_controls = Controls(bound)
+        bound_controls.field("email", "email")
+        bound_controls.field("current_password", "password")
+
+    dashboard = client.get("/account")
+    assert dashboard.status_code == 200
+    dashboard_controls = Controls(dashboard)
+    if has_email:
+        form = dashboard_controls.get("form", method="post", action="/account/phone/add")
+        assert "auth-phone-form" in form["class"].split()
+        phone = dashboard_controls.field("login_phone_number", "tel")
+        assert phone["data-phone-paste"] == "phone"
+        assert phone["autocomplete"] == "tel"
+        dashboard_controls.field("current_password", "password")
+        assert "defer" in dashboard_controls.get("script", src="/static/js/phone-paste.js")
+    else:
+        assert not any(
+            attrs.get("name") == "login_phone_number" for _, attrs in dashboard_controls.elements
+        )
 
 
 @pytest.mark.django_db

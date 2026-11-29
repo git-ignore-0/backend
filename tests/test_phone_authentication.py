@@ -149,15 +149,14 @@ def test_form_accepts_a_domestic_vietnamese_landline():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("status", ["active"])
 @pytest.mark.parametrize("login", ["0901234567", "member@example.com", " Member@EXAMPLE.com\t"])
-def test_phone_or_email_login_uses_status_not_email_verification(client, status, login):
+def test_active_phone_or_email_login_does_not_require_email_verification(client, login):
     user = User.objects.create_user(
         "member@example.com",
         PASSWORD,
         name="Member",
         login_phone_number="0901234567",
-        status=status,
+        status="active",
     )
     response = client.post("/login", {"login": login, "password": PASSWORD, "remember": True})
     assert response.status_code == 302

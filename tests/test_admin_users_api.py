@@ -140,6 +140,7 @@ def test_state_matrix_and_retry(cms, active_user, action, start, end):
     user = target(start)
     url = f"{USERS}/{user.pk}/{action}"
     initial_events = IdentityEvent.objects.filter(user=user).count()
+    initial_audit_ids = set(AuditLog.objects.filter(user=user).values_list("pk", flat=True))
     for _ in range(2):
         result = cms.post(url)
         assert result.status_code == (200 if end else 409)
@@ -149,7 +150,8 @@ def test_state_matrix_and_retry(cms, active_user, action, start, end):
     assert user.status == (end or start) and not user.email_verified
     changed = bool(end and end != start)
     assert IdentityEvent.objects.filter(user=user).count() == initial_events + changed
-    entries = AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"})
+    entries = AuditLog.objects.filter(user=user).exclude(pk__in=initial_audit_ids)
+    assert AuditLog.objects.filter(user=user).count() == len(initial_audit_ids) + changed
     assert entries.count() == changed
     if changed:
         assert entries.get().context["actor_user_id"] == str(active_user.pk)
@@ -189,12 +191,13 @@ def test_mutation_requires_bearer_group_scope_and_active_actor(
 def test_protected_target(cms, active_user, action, protected):
     user = active_user if protected == "self" else target("suspended", is_superuser=True)
     body = {"password1": PASSWORD, "password2": PASSWORD} if action == "reset-password" else {}
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
+    initial_events = list(IdentityEvent.objects.order_by("pk").values())
     result = cms.post(f"{USERS}/{user.pk}/{action}", body, format="json")
     assert result.status_code == 409
     assert result.json()["errors"][0]["code"] == "account_target_protected"
-    assert not (
-        AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"}).exists()
-    )
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
+    assert list(IdentityEvent.objects.order_by("pk").values()) == initial_events
 
 
 @pytest.mark.parametrize(
@@ -237,7 +240,7 @@ def test_list_filters_status_before_pagination_and_combines_search(cms):
         date_joined=timezone.now() - timezone.timedelta(days=1),
     )
     User.objects.bulk_create(
-        [User(email=f"pending-{index}@example.com", name="Garden Pending") for index in range(30)]
+        [User(email=f"member-{index}@example.com", name="Garden Member") for index in range(30)]
     )
     User.objects.create_user("other@example.com", name="Other", status="suspended", is_active=False)
     unfiltered = cms.get(USERS, {"search": "Garden"}).json()
@@ -347,7 +350,7 @@ def test_phone_search_matches_domestic_landline_prefix_in_canonical_and_legacy_f
         assert {row["id"] for row in response.json()["data"]} == {str(pk) for pk in expected}
 
 
-@pytest.mark.parametrize("action", ["activate", "suspend", "reactivate", "reset-password"])
+@pytest.mark.parametrize("action", ["suspend", "reactivate", "reset-password"])
 def test_actions_validate_body_and_missing_target(cms, action):
     from uuid import uuid4
 
@@ -404,38 +407,58 @@ def test_create_rolls_back_partial_records(cms, monkeypatch, settings, access_to
     "action,start",
     [("suspend", "active"), ("reactivate", "suspended")],
 )
-@pytest.mark.parametrize("stage", ["event", "audit"])
-def test_state_rolls_back_if_event_or_audit_fails(cms, monkeypatch, action, start, stage):
+@pytest.mark.parametrize("stage", ["revoke", "event", "audit"])
+def test_state_rolls_back_if_revocation_event_or_audit_fails(
+    cms, oauth_application, monkeypatch, action, start, stage
+):
+    from identity.passwords import revoke_core_credentials
+
     def fail(*args, **kwargs):
+        if stage == "revoke":
+            revoke_core_credentials(**kwargs)
         raise RuntimeError("Synthetic write error")
 
     user = target(start)
+    password, session_version = user.password, user.session_auth_version
+    access, refresh, grant = credentials(user, oauth_application)
+    initial_events = list(IdentityEvent.objects.filter(user=user).values())
+    initial_audits = list(AuditLog.objects.filter(user=user).values())
     cms.raise_request_exception = False
-    monkeypatch.setattr(
-        IdentityEvent.objects if stage == "event" else AuditLog.objects, "create", fail
-    )
+    if stage == "revoke":
+        monkeypatch.setattr("identity.services.revoke_core_credentials", fail)
+    else:
+        monkeypatch.setattr(
+            IdentityEvent.objects if stage == "event" else AuditLog.objects, "create", fail
+        )
     result = cms.post(f"{USERS}/{user.pk}/{action}")
     assert result.status_code == 500 and result.exc_info[0] is RuntimeError
     user.refresh_from_db()
-    assert user.status == start
-    assert IdentityEvent.objects.filter(user=user).count() == int(user.status == "active")
-    assert not (
-        AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"}).exists()
+    access.refresh_from_db()
+    refresh.refresh_from_db()
+    grant.refresh_from_db()
+    assert (user.status, user.password, user.session_auth_version) == (
+        start,
+        password,
+        session_version,
     )
+    assert refresh.revoked is None
+    assert access.expires > timezone.now() and grant.expires > timezone.now()
+    assert list(IdentityEvent.objects.filter(user=user).values()) == initial_events
+    assert list(AuditLog.objects.filter(user=user).values()) == initial_audits
 
 
-def credentials(user, application):
+def credentials(user, application, *, suffix=""):
     from oauth2_provider.models import AccessToken, Grant, RefreshToken
 
     expires = timezone.now() + timezone.timedelta(minutes=5)
     access = AccessToken.objects.create(
-        user=user, application=application, token=f"access-{user.pk}", expires=expires
+        user=user, application=application, token=f"access-{user.pk}{suffix}", expires=expires
     )
     refresh = RefreshToken.objects.create(
-        user=user, application=application, token=f"refresh-{user.pk}", access_token=access
+        user=user, application=application, token=f"refresh-{user.pk}{suffix}", access_token=access
     )
     grant = Grant.objects.create(
-        user=user, application=application, code=f"code-{user.pk}", expires=expires
+        user=user, application=application, code=f"code-{user.pk}{suffix}", expires=expires
     )
     return access, refresh, grant
 
@@ -682,15 +705,15 @@ def test_admin_targets_are_read_only(cms, role, action, state):
     original_hash = user.password
     endpoint = f"{USERS}/{user.pk}"
     body = {"password1": PASSWORD, "password2": PASSWORD} if action == "reset-password" else {}
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
+    initial_events = list(IdentityEvent.objects.order_by("pk").values())
     response = cms.post(f"{endpoint}/{action}", body, format="json")
     assert response.status_code == 409
     assert response.json() == {"errors": [{"code": "account_target_protected"}]}
     user.refresh_from_db()
     assert (user.status, user.password) == (state, original_hash)
-    assert not (
-        AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"}).exists()
-    )
-    assert IdentityEvent.objects.filter(user=user).count() == int(user.status == "active")
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
+    assert list(IdentityEvent.objects.order_by("pk").values()) == initial_events
     detail = cms.get(endpoint)
     assert detail.status_code == 200
     assert detail.json()["data"]["account_actions"] == []
@@ -780,3 +803,92 @@ def test_suspend_revokes_refresh_and_code_exchange_even_after_reactivation(
             "client_secret": "test-forum-secret", **fields,
         })
         assert response.status_code == 400
+
+
+def test_legacy_suspended_credentials_are_revoked_before_reactivation(
+    cms, client, active_user, oauth_application
+):
+    import base64
+    import hashlib
+
+    from identity.services import transition_account
+
+    user = target("suspended")  # Legacy state bypasses the new suspension service.
+    password = user.password
+    session_version = user.session_auth_version
+    access, refresh, grant = credentials(user, oauth_application)
+    access.scope = "profile email"
+    access.save(update_fields=["scope"])
+    verifier = "a" * 64
+    grant.redirect_uri = oauth_application.redirect_uris
+    grant.scope = access.scope
+    grant.code_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    )
+    grant.code_challenge_method = "S256"
+    grant.save(update_fields=["redirect_uri", "scope", "code_challenge", "code_challenge_method"])
+    assert access.is_valid(scopes=["profile", "email"])
+    assert refresh.revoked is None and grant.expires > timezone.now()
+    before_events = IdentityEvent.objects.filter(user=user).count()
+    before_audits = AuditLog.objects.filter(user=user).count()
+    endpoint = f"{USERS}/{user.pk}/reactivate"
+
+    response = cms.post(endpoint)
+    assert response.status_code == 200 and response.json()["data"]["status"] == "active"
+    user.refresh_from_db()
+    refresh.refresh_from_db()
+    assert user.password == password and user.session_auth_version == session_version
+    assert refresh.revoked is not None
+    assert not type(access).objects.filter(pk=access.pk).exists()
+    assert not type(grant).objects.filter(pk=grant.pk).exists()
+    assert client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {access.token}").status_code == 401
+    for grant_type, fields in [
+        ("refresh_token", {"refresh_token": refresh.token}),
+        (
+            "authorization_code",
+            {
+                "code": grant.code,
+                "redirect_uri": oauth_application.redirect_uris,
+                "code_verifier": verifier,
+            },
+        ),
+    ]:
+        exchanged = client.post(
+            "/oauth/token",
+            {
+                "grant_type": grant_type,
+                "client_id": oauth_application.client_id,
+                "client_secret": "test-forum-secret",
+                **fields,
+            },
+        )
+        assert exchanged.status_code == 400
+    assert IdentityEvent.objects.filter(user=user).count() == before_events + 1
+    assert IdentityEvent.objects.get(user=user, type="user.activated").payload == {
+        "user_id": str(user.pk),
+        "status": "active",
+    }
+    assert AuditLog.objects.filter(user=user).count() == before_audits + 1
+    assert AuditLog.objects.get(user=user, action="user.activated").context == {
+        "source": "admin",
+        "actor_user_id": str(active_user.pk),
+    }
+    assert client.post(
+        "/login", {"login": "0912345678", "password": "Previous-password-42!"}
+    ).status_code == 302
+    assert client.get("/account").status_code == 200
+
+    new_access, new_refresh, new_grant = credentials(user, oauth_application, suffix="-new")
+    new_access.scope = "profile email"
+    new_access.save(update_fields=["scope"])
+    assert transition_account(user, "active", source="admin", actor=active_user).status == "active"
+    assert cms.post(endpoint).status_code == 200
+    new_access.refresh_from_db()
+    new_refresh.refresh_from_db()
+    new_grant.refresh_from_db()
+    assert new_refresh.revoked is None
+    assert client.get(
+        "/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {new_access.token}"
+    ).status_code == 200
+    assert IdentityEvent.objects.filter(user=user).count() == before_events + 1
+    assert AuditLog.objects.filter(user=user).count() == before_audits + 1

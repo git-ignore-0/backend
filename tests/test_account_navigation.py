@@ -531,9 +531,9 @@ def test_verification_resumes_oauth_at_script_mount(
         "ui_locales": "en",
     }
     continuation_path = "/oauth/authorize?" + urlencode(oauth_query)
-    restricted = client.get(continuation_path, SCRIPT_NAME=script_mount)
-    assert restricted.status_code == 302
-    assert restricted.url == script_mount + "/account/complete"
+    completion_redirect = client.get(continuation_path, SCRIPT_NAME=script_mount)
+    assert completion_redirect.status_code == 302
+    assert completion_redirect.url == script_mount + "/account/complete"
 
     if overwrite_next:
         other_oauth = (

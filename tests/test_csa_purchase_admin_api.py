@@ -379,25 +379,27 @@ def test_admin_rejects_open_request_and_audits(
 def test_reject_requires_reason(admin_api, request_factory):
     item = request_factory()
 
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(request_url(item, "reject"), {}, format="json")
 
     assert response.status_code == 400
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
 def test_admin_cannot_reject_approved_request(admin_api, request_factory):
     item = request_factory(status=CSAPurchaseRequestStatus.APPROVED)
 
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "reject"), {"rejection_reason": "Retry"}, format="json"
     )
 
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_request_state_conflict"}]
-    assert AuditLog.objects.exclude(action="user.activated").count() == 0
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1266,6 +1268,7 @@ def test_reject_conflict_resolution_uses_reject_flow(admin_api, request_factory)
     customer_from_request(item, name="Tên hiện tại")
     reason = "Thông tin người mua không khớp hồ sơ Customer."
 
+    initial_audit_ids = set(AuditLog.objects.values_list("pk", flat=True))
     response = admin_api.post(
         request_url(item, "approve"),
         {
@@ -1282,7 +1285,10 @@ def test_reject_conflict_resolution_uses_reject_flow(admin_api, request_factory)
     assert item.rejection_reason == reason
     assert item.membership is None
     assert not Membership.objects.exists()
-    assert set(AuditLog.objects.exclude(action="user.activated").values_list("action", flat=True)) == {
+    new_audits = AuditLog.objects.exclude(pk__in=initial_audit_ids)
+    assert new_audits.count() == 2
+    assert AuditLog.objects.count() == len(initial_audit_ids) + 2
+    assert set(new_audits.values_list("action", flat=True)) == {
         "csa_purchase_request.conflict_resolved",
         "csa_purchase_request.rejected",
     }
@@ -1297,6 +1303,7 @@ def test_reject_conflict_requires_reason_without_mutating_request(admin_api, req
     item = request_factory()
     customer_from_request(item, name="Tên hiện tại")
 
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"),
         {"start_date": str(timezone.localdate()), "customer_resolution": "reject_conflict"},
@@ -1309,7 +1316,7 @@ def test_reject_conflict_requires_reason_without_mutating_request(admin_api, req
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
     assert item.rejection_reason == ""
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1378,6 +1385,7 @@ def test_request_user_link_reports_unavailable_shipping_address_without_mutating
     existing = customer_from_request(item)
     user.shipping_address.delete()
 
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
     )
@@ -1393,7 +1401,7 @@ def test_request_user_link_reports_unavailable_shipping_address_without_mutating
     assert existing.user_id is None
     assert existing.address == item.address_snapshot
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1573,6 +1581,7 @@ def test_approve_rolls_back_new_customer_when_membership_creation_fails(
 
     monkeypatch.setattr("memberships.purchases.assign_membership", fail_assignment)
 
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
     )
@@ -1584,7 +1593,7 @@ def test_approve_rolls_back_new_customer_when_membership_creation_fails(
     assert item.membership is None
     assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1598,6 +1607,7 @@ def test_approve_rolls_back_customer_update_when_membership_creation_fails(
         raise MembershipError("Simulated assignment failure")
 
     monkeypatch.setattr("memberships.purchases.assign_membership", fail_assignment)
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"),
         {
@@ -1616,7 +1626,7 @@ def test_approve_rolls_back_customer_update_when_membership_creation_fails(
     assert customer.name == "Tên cũ"
     assert customer.address == "Địa chỉ cũ"
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1629,6 +1639,7 @@ def test_approve_rolls_back_when_contract_creation_fails(admin_api, request_fact
         raise CSAContractSnapshotInvalid("Simulated contract failure")
 
     monkeypatch.setattr("memberships.purchases.create_online_contract", fail_contract)
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
     )
@@ -1641,7 +1652,7 @@ def test_approve_rolls_back_when_contract_creation_fails(admin_api, request_fact
     assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1654,6 +1665,7 @@ def test_approve_rolls_back_when_pdf_generation_fails(admin_api, request_factory
         raise CSAContractPDFStorageError("Simulated PDF storage failure")
 
     monkeypatch.setattr("memberships.purchases.issue_contract_version", fail_pdf)
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
     )
@@ -1666,7 +1678,7 @@ def test_approve_rolls_back_when_pdf_generation_fails(admin_api, request_factory
     assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
@@ -1681,6 +1693,7 @@ def test_legacy_request_without_terms_cannot_be_approved(admin_api, request_fact
         terms_acceptance_method=None,
     )
 
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
     response = admin_api.post(
         request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
     )
@@ -1692,7 +1705,7 @@ def test_legacy_request_without_terms_cannot_be_approved(admin_api, request_fact
     assert item.customer_id is None and item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert not AuditLog.objects.exclude(action="user.activated").exists()
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.skipif(
