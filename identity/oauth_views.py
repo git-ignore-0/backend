@@ -16,6 +16,7 @@ from oauth2_provider.views.base import AuthorizationView
 from identity.models import User
 from identity.navigation import (
     PUBLIC_RETURN_TO_SESSION_KEY,
+    _FORUM_OAUTH_SESSION_KEY,
     safe_oauth_signup_next,
     safe_public_return_to,
 )
@@ -26,6 +27,10 @@ from referrals.services import is_referral_code_format, normalize_referral_code
 class _AuthorizationIdentityChanged(Exception):
     def __init__(self, *, session_invalid: bool):
         self.session_invalid = session_invalid
+
+
+class _ForumEmailRequired(Exception):
+    pass
 
 
 class CoreAuthorizationView(AuthorizationView):
@@ -79,11 +84,47 @@ class CoreAuthorizationView(AuthorizationView):
             return render(request, "account/account_inactive.html", status=403)
         try:
             return super().dispatch(request, *args, **kwargs)
+        except _ForumEmailRequired:
+            return redirect("account_complete")
         except _AuthorizationIdentityChanged as error:
             if error.session_invalid:
                 django_logout(request)
                 return self.handle_no_permission()
             return render(request, "account/account_inactive.html", status=403)
+
+    def validate_authorization_request(self, request):
+        scopes, credentials = super().validate_authorization_request(request)
+        self._require_forum_email(request, scopes, credentials)
+        return scopes, credentials
+
+    def _require_forum_email(self, request, scopes, credentials):
+        from identity.oauth import is_forum_application
+
+        application = get_application_model().objects.filter(
+            client_id=credentials.get("client_id")
+        ).first()
+        if (
+            application is None
+            or not application.redirect_uri_allowed(credentials.get("redirect_uri") or "")
+            or not is_forum_application(application)
+            or request.user.email_verified
+        ):
+            return
+        fields = {
+            "client_id", "redirect_uri", "response_type", "state", "code_challenge",
+            "code_challenge_method", "nonce", "claims", "ui_locales", "resource",
+        }
+        params = {
+            key: value for key, value in credentials.items()
+            if key in fields and value is not None
+        }
+        params["scope"] = scopes if isinstance(scopes, str) else " ".join(scopes)
+        params.setdefault("ui_locales", request.LANGUAGE_CODE)
+        next_url = reverse("authorize") + "?" + urlencode(params, doseq=True)
+        request.session[_FORUM_OAUTH_SESSION_KEY] = [
+            str(request.user.pk), request.user.get_session_auth_hash(), next_url,
+        ]
+        raise _ForumEmailRequired
 
     def create_authorization_response(self, request, scopes, credentials, allow):
         if not allow:
@@ -99,6 +140,7 @@ class CoreAuthorizationView(AuthorizationView):
             if not user.can_access_core():
                 raise _AuthorizationIdentityChanged(session_invalid=not user.can_authenticate())
             request.user = user
+            self._require_forum_email(request, scopes, credentials)
             return super().create_authorization_response(request, scopes, credentials, allow)
 
     def render_to_response(self, context, **response_kwargs):

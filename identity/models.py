@@ -11,7 +11,6 @@ from identity.phones import normalize_login_phone
 
 
 class AccountStatus(models.TextChoices):
-    PENDING_ACTIVATION = "pending_activation", "Pending activation"
     ACTIVE = "active", "Active"
     SUSPENDED = "suspended", "Suspended"
     DELETION_REQUESTED = "deletion_requested", "Deletion requested"
@@ -27,12 +26,13 @@ class User(AbstractBaseUser, PermissionsMixin):
     status = models.CharField(
         max_length=32,
         choices=AccountStatus.choices,
-        default=AccountStatus.PENDING_ACTIVATION,
+        default=AccountStatus.ACTIVE,
         db_index=True,
     )
     locale = models.CharField(max_length=10, default="vi")
     is_staff = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
+    session_auth_version = models.PositiveBigIntegerField(default=0, editable=False)
     date_joined = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -46,13 +46,7 @@ class User(AbstractBaseUser, PermissionsMixin):
         constraints = [
             models.CheckConstraint(
                 condition=(
-                    Q(
-                        status__in=[
-                            AccountStatus.PENDING_ACTIVATION,
-                            AccountStatus.ACTIVE,
-                        ],
-                        is_active=True,
-                    )
+                    Q(status=AccountStatus.ACTIVE, is_active=True)
                     | Q(
                         status__in=[
                             AccountStatus.SUSPENDED,
@@ -108,14 +102,20 @@ class User(AbstractBaseUser, PermissionsMixin):
         )
         return any(User.objects.normalize_email(email) == self.email for email in emails)
 
+    def _get_session_auth_hash(self, secret=None):
+        from django.utils.crypto import salted_hmac
+
+        return salted_hmac(
+            "identity.User.session_auth",
+            f"{self.password}:{self.session_auth_version}",
+            secret=secret,
+            algorithm="sha256",
+        ).hexdigest()
+
     def can_authenticate(self) -> bool:
-        return self.is_active and self.status in {
-            AccountStatus.PENDING_ACTIVATION,
-            AccountStatus.ACTIVE,
-        }
+        return self.can_access_core()
 
     def can_access_core(self, *, email_verified: bool | None = None) -> bool:
-        # Retain the legacy keyword while separating Core access from verification.
         return self.is_active and self.status == AccountStatus.ACTIVE
 
 

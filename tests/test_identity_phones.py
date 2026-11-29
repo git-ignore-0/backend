@@ -152,8 +152,8 @@ def test_simultaneous_equivalent_phones_hit_database_unique_constraint(tmp_path)
                 db.execute(
                     "INSERT INTO identity_user "
                     "(id, email, login_phone_number, password, is_superuser, name, status, locale, "
-                    "is_staff, is_active, date_joined, updated_at) "
-                    "VALUES (?, NULL, ?, '', 0, 'Race', 'pending_activation', 'vi', 0, 1, ?, ?)",
+                    "is_staff, is_active, session_auth_version, date_joined, updated_at) "
+                    "VALUES (?, NULL, ?, '', 0, 'Race', 'active', 'vi', 0, 1, 0, ?, ?)",
                     (uuid4().hex, phone, "2026-11-20 00:00:00", "2026-11-20 00:00:00"),
                 )
                 return "created"

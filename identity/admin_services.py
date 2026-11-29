@@ -10,7 +10,7 @@ from django.db import IntegrityError, OperationalError, connection, transaction
 from identity.locks import lock_user_for_shared_read
 from identity.models import AccountStatus, AuditLog, User
 from identity.passwords import revoke_core_credentials
-from identity.services import activate_account, transition_account
+from identity.services import transition_account
 
 
 class AccountConflict(Exception):
@@ -121,13 +121,11 @@ def _has_custom_django_permissions(user):
 
 
 STATE_ACTIONS = {
-    "activate": (AccountStatus.PENDING_ACTIVATION, AccountStatus.ACTIVE),
     "suspend": (AccountStatus.ACTIVE, AccountStatus.SUSPENDED),
     "reactivate": (AccountStatus.SUSPENDED, AccountStatus.ACTIVE),
 }
 PASSWORD_RESET_STATUSES = {
     AccountStatus.ACTIVE,
-    AccountStatus.PENDING_ACTIVATION,
     AccountStatus.SUSPENDED,
 }
 
@@ -156,8 +154,6 @@ def change_account_state(*, actor, user_id, action):
         return user
     if user.status != start:
         raise AccountConflict("account_state_conflict")
-    if action == "activate":
-        return activate_account(user=user, source="admin", actor=current_actor)
     if action == "reactivate":
         return transition_account(user, end, source="admin", actor=current_actor)
     user = transition_account(user, end)

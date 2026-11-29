@@ -133,7 +133,6 @@ MIDDLEWARE += [
     "identity.middleware.UserLocaleMiddleware",
     "identity.middleware.CoreCredentialLockMiddleware",
     "allauth.account.middleware.AccountMiddleware",
-    "identity.middleware.RestrictedAccountMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]

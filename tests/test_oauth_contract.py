@@ -1,7 +1,7 @@
 import base64
 import hashlib
 from datetime import timedelta
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import pytest
 from django.conf import settings
@@ -682,32 +682,6 @@ def test_native_consent_decline_preserves_state_without_issuing_grant(
     assert not Grant.objects.filter(user=active_user).exists()
 
 
-@pytest.mark.django_db
-def test_pending_identity_cannot_enter_authorization_flow(client, oauth_application):
-    user = User.objects.create_user(
-        login_phone_number="0912345678", name="Pending OAuth", password="StrongPassword12"
-    )
-    client.force_login(user, backend="identity.backends.CoreAuthenticationBackend")
-    authorization_data = authorization_request(oauth_application)
-    for response in (
-        client.get("/oauth/authorize", authorization_data),
-        client.post("/oauth/authorize", {**authorization_data, "allow": "Authorize"}),
-    ):
-        assert response.status_code == 302
-        assert response.url == "/account/complete"
-    assert not Grant.objects.filter(user=user).exists()
-    token = AccessToken.objects.create(
-        user=user,
-        application=oauth_application,
-        token="pending-test-token",
-        expires=timezone.now() + timedelta(hours=1),
-        scope="profile email content:manage",
-    )
-    assert client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {token.token}").status_code == 403
-    assert (
-        client.get("/api/v1/admin/session", HTTP_AUTHORIZATION=f"Bearer {token.token}").status_code
-        == 401
-    )
 
 
 @pytest.mark.django_db
@@ -868,3 +842,104 @@ def test_admin_reset_revokes_native_oauth_credentials_for_phone_only_account(
         ).status_code
         == 200
     )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("email_state", ["missing", "unverified"])
+@pytest.mark.parametrize("automatic", [False, True])
+def test_forum_requires_email_and_resumes_bound_authorization(
+    client, active_user, oauth_application, settings, email_state, automatic
+):
+    from allauth.account.models import EmailAddress, EmailConfirmationHMAC
+
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
+    if email_state == "missing":
+        active_user.emailaddress_set.all().delete()
+        active_user.email = None
+        active_user.save(update_fields=["email"])
+    else:
+        active_user.emailaddress_set.update(verified=False)
+    oauth_application.skip_authorization = automatic
+    oauth_application.save(update_fields=["skip_authorization"])
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    data = authorization_request(oauth_application)
+    response = client.get("/oauth/authorize", data)
+    assert response.status_code == 302 and response.url == "/account/complete"
+    assert not Grant.objects.filter(user=active_user).exists()
+    assert client.get("/account").status_code == 200
+    if email_state == "missing":
+        active_user.email = "added@example.com"
+        active_user.save(update_fields=["email"])
+        address = EmailAddress.objects.create(
+            user=active_user, email=active_user.email, primary=True
+        )
+    else:
+        address = active_user.emailaddress_set.get()
+    response = client.post(f"/accounts/confirm-email/{EmailConfirmationHMAC(address).key}/")
+    assert response.status_code == 302
+    parsed = urlsplit(response.url)
+    assert parsed.path == "/oauth/authorize"
+    assert parse_qs(parsed.query)["state"] == [data["state"]]
+    assert parse_qs(parsed.query)["code_challenge"] == [data["code_challenge"]]
+    if automatic:
+        approved = client.get(response.url)
+        code = parse_qs(urlsplit(approved.url).query)["code"][0]
+    else:
+        code = authorize(client, data)
+    assert exchange(client, oauth_application, code).status_code == 200
+
+
+@pytest.mark.django_db
+def test_forum_completion_does_not_resume_for_another_session_owner(
+    client, active_user, oauth_application, settings
+):
+    from allauth.account.models import EmailAddress
+    from identity.navigation import _FORUM_OAUTH_SESSION_KEY
+
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
+    active_user.emailaddress_set.update(verified=False)
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    client.get("/oauth/authorize", authorization_request(oauth_application))
+    entry = client.session[_FORUM_OAUTH_SESSION_KEY]
+    other = User.objects.create_user(email="other@example.com", name="Other")
+    EmailAddress.objects.create(user=other, email=other.email, verified=True)
+    client.force_login(other, backend="identity.backends.CoreAuthenticationBackend")
+    session = client.session
+    session[_FORUM_OAUTH_SESSION_KEY] = entry
+    session.save()
+    response = client.get("/account/complete")
+    assert response.status_code == 200
+    assert _FORUM_OAUTH_SESSION_KEY not in client.session
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("method", ["post", "auto", "skip"])
+def test_native_approval_cannot_use_session_from_before_suspend_reactivate(
+    client, active_user, oauth_application, access_token, method
+):
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    actor = User.objects.create_superuser("reactivator@example.com", "StrongPassword12")
+    transition_account(active_user, "suspended")
+    transition_account(active_user, "active", source="admin", actor=actor)
+    if method == "skip":
+        oauth_application.skip_authorization = True
+        oauth_application.save(update_fields=["skip_authorization"])
+    response = native_approval(client, oauth_application, method)
+    assert response.status_code == 302
+    assert urlsplit(response.url).path == reverse("account_login")
+    assert not Grant.objects.filter(user=active_user).exists()
+    assert SESSION_KEY not in client.session
+
+
+@pytest.mark.django_db
+def test_public_client_still_authorizes_without_email_despite_arbitrary_forum_flag(
+    client, active_user, oauth_application, settings
+):
+    settings.FLARUM_LIFECYCLE_URL = "https://separate-forum.example.com/api/nfv/core-lifecycle"
+    active_user.emailaddress_set.all().delete()
+    active_user.email = None
+    active_user.save(update_fields=["email"])
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    params = {**authorization_request(oauth_application), "forum": "1", "email_verified": "true"}
+    code = authorize(client, params)
+    assert exchange(client, oauth_application, code).status_code == 200

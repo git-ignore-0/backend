@@ -361,9 +361,6 @@ msgstr "Xác minh email"
 msgid "Confirm that <strong>%(email)s</strong> is your email address."
 msgstr "Xác nhận <strong>%(email)s</strong> là địa chỉ email của bạn."
 
-msgid "Verify and activate"
-msgstr "Xác minh và kích hoạt"
-
 msgid "This verification link is invalid or has expired."
 msgstr "Liên kết xác minh không hợp lệ hoặc đã hết hạn."
 
@@ -373,8 +370,8 @@ msgstr "Kiểm tra email của bạn"
 msgid "One more step"
 msgstr "Còn một bước"
 
-msgid "We sent you a verification link. Open it to activate your account."
-msgstr "Chúng tôi đã gửi liên kết xác minh. Hãy mở liên kết đó để kích hoạt tài khoản."
+msgid "We sent you a verification link. Open it to verify your email."
+msgstr "Chúng tôi đã gửi liên kết xác minh. Hãy mở liên kết đó để xác minh email."
 
 msgid "If you do not see the email, check your spam folder or request a new verification email."
 msgstr "Nếu không thấy email, hãy kiểm tra thư mục Spam hoặc yêu cầu gửi lại email xác minh."
@@ -587,11 +584,11 @@ msgstr "Xác minh địa chỉ email của bạn"
 msgid "You created a shared account for the Natural Farming Vietnam website and forum."
 msgstr "Bạn đã tạo tài khoản dùng chung cho website và diễn đàn Natural Farming Vietnam."
 
-msgid "Enter this verification code in the browser to activate your account:"
-msgstr "Nhập mã xác minh này vào trình duyệt để kích hoạt tài khoản:"
+msgid "Enter this verification code in the browser to verify your email:"
+msgstr "Nhập mã xác minh này vào trình duyệt để xác minh email:"
 
-msgid "Open the link below to verify your email and activate your account:"
-msgstr "Mở liên kết bên dưới để xác minh email và kích hoạt tài khoản:"
+msgid "Open the link below to verify your email:"
+msgstr "Mở liên kết bên dưới để xác minh email:"
 
 msgid "If you did not create this account, you can safely ignore this email."
 msgstr "Nếu bạn không tạo tài khoản này, bạn có thể bỏ qua email này."
@@ -683,13 +680,6 @@ msgid "Complete your account"
 msgstr "Hoàn tất tài khoản"
 
 msgid ""
-"Your account is waiting for activation. Verify your email or ask an "
-"administrator to activate it."
-msgstr ""
-"Tài khoản đang chờ kích hoạt. Hãy xác minh email hoặc nhờ quản trị viên kích"
-" hoạt."
-
-msgid ""
 "Your account is active. Email verification is optional for Core access and "
 "required for email recovery and the forum."
 msgstr ""
@@ -707,16 +697,6 @@ msgstr "Chưa xác minh"
 
 msgid "Resend verification email"
 msgstr "Gửi lại email xác minh"
-
-msgid "Add login phone number"
-msgstr "Bổ sung số điện thoại đăng nhập"
-
-msgid ""
-"Sign up with your phone number. Email is optional. Verify your email or ask "
-"an administrator to activate your account."
-msgstr ""
-"Đăng ký bằng số điện thoại, email không bắt buộc. Hãy xác minh email hoặc "
-"nhờ quản trị viên kích hoạt tài khoản."
 
 msgid ""
 "If you do not have a verified email address, contact an administrator for "

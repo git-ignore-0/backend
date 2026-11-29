@@ -32,19 +32,19 @@ def payload(**fields):
     }
 
 
-def target(status="pending_activation", **fields):
+def target(status="active", **fields):
     return User.objects.create_user(
         password="Previous-password-42!",
         name="Garden Member",
         login_phone_number="0912345678",
         status=status,
-        is_active=status in {"pending_activation", "active"},
+        is_active=status == "active",
         **fields,
     )
 
 
 @pytest.mark.parametrize("email", [None, "", "  ", "  PERSON@Example.com  "])
-def test_create_and_activate_then_login(cms, active_user, client, mailoutbox, email):
+def test_create_active_then_login(cms, active_user, client, mailoutbox, email):
     response = cms.post(USERS, payload(email=email), format="json")
     assert response.status_code == 201
     data = response.json()["data"]
@@ -62,7 +62,7 @@ def test_create_and_activate_then_login(cms, active_user, client, mailoutbox, em
     assert data["name"] == "Garden Member"
     assert data["login_phone_number"] == "+84901234567"
     assert data["locale"] == "vi"
-    assert user.status == "pending_activation" and user.is_active
+    assert user.status == "active" and user.is_active
     assert not user.is_staff and not user.is_superuser and not user.groups.exists()
     assert user.check_password(PASSWORD) and not user.check_password(PASSWORD.strip())
     assert data["email"] == ("person@example.com" if email and email.strip() else None)
@@ -74,8 +74,7 @@ def test_create_and_activate_then_login(cms, active_user, client, mailoutbox, em
     assert user.referral_account.code
     audit = AuditLog.objects.get(user=user, action="user.created")
     assert audit.context == {"actor_user_id": str(active_user.pk)}
-    activated = cms.post(f"{USERS}/{user.pk}/activate", {}, format="json")
-    assert activated.status_code == 200 and not activated.json()["data"]["email_verified"]
+    assert IdentityEvent.objects.filter(user=user, type="user.activated").count() == 1
     signed_in = client.post("/login", {"login": "0901234567", "password": PASSWORD})
     assert signed_in.status_code == 302 and signed_in.url == "/account"
     assert client.get("/account").status_code == 200
@@ -126,18 +125,13 @@ def test_create_rejects_duplicate_identity(cms, duplicate):
 @pytest.mark.parametrize(
     ("action", "start", "end"),
     [
-        ("activate", "pending_activation", "active"),
-        ("activate", "active", "active"),
-        ("activate", "suspended", None),
         ("suspend", "active", "suspended"),
         ("suspend", "suspended", "suspended"),
-        ("suspend", "pending_activation", None),
         ("reactivate", "suspended", "active"),
         ("reactivate", "active", "active"),
-        ("reactivate", "pending_activation", None),
         *[
             (action, state, None)
-            for action in ("activate", "suspend", "reactivate")
+            for action in ("suspend", "reactivate")
             for state in ("deletion_requested", "anonymized")
         ],
     ],
@@ -145,6 +139,7 @@ def test_create_rejects_duplicate_identity(cms, duplicate):
 def test_state_matrix_and_retry(cms, active_user, action, start, end):
     user = target(start)
     url = f"{USERS}/{user.pk}/{action}"
+    initial_events = IdentityEvent.objects.filter(user=user).count()
     for _ in range(2):
         result = cms.post(url)
         assert result.status_code == (200 if end else 409)
@@ -153,8 +148,8 @@ def test_state_matrix_and_retry(cms, active_user, action, start, end):
     user.refresh_from_db()
     assert user.status == (end or start) and not user.email_verified
     changed = bool(end and end != start)
-    assert IdentityEvent.objects.filter(user=user).count() == changed
-    entries = AuditLog.objects.filter(user=user)
+    assert IdentityEvent.objects.filter(user=user).count() == initial_events + changed
+    entries = AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"})
     assert entries.count() == changed
     if changed:
         assert entries.get().context["actor_user_id"] == str(active_user.pk)
@@ -197,11 +192,13 @@ def test_protected_target(cms, active_user, action, protected):
     result = cms.post(f"{USERS}/{user.pk}/{action}", body, format="json")
     assert result.status_code == 409
     assert result.json()["errors"][0]["code"] == "account_target_protected"
-    assert not AuditLog.objects.filter(user=user).exists()
+    assert not (
+        AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"}).exists()
+    )
 
 
 @pytest.mark.parametrize(
-    "state", ["active", "pending_activation", "suspended", "deletion_requested", "anonymized"]
+    "state", ["active", "suspended", "deletion_requested", "anonymized"]
 )
 @pytest.mark.parametrize("evidence", ["missing", "unverified", "verified"])
 def test_reset_eligibility_preserves_status(cms, mailoutbox, state, evidence):
@@ -405,7 +402,7 @@ def test_create_rolls_back_partial_records(cms, monkeypatch, settings, access_to
 
 @pytest.mark.parametrize(
     "action,start",
-    [("activate", "pending_activation"), ("suspend", "active"), ("reactivate", "suspended")],
+    [("suspend", "active"), ("reactivate", "suspended")],
 )
 @pytest.mark.parametrize("stage", ["event", "audit"])
 def test_state_rolls_back_if_event_or_audit_fails(cms, monkeypatch, action, start, stage):
@@ -421,8 +418,10 @@ def test_state_rolls_back_if_event_or_audit_fails(cms, monkeypatch, action, star
     assert result.status_code == 500 and result.exc_info[0] is RuntimeError
     user.refresh_from_db()
     assert user.status == start
-    assert not IdentityEvent.objects.filter(user=user).exists()
-    assert not AuditLog.objects.filter(user=user).exists()
+    assert IdentityEvent.objects.filter(user=user).count() == int(user.status == "active")
+    assert not (
+        AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"}).exists()
+    )
 
 
 def credentials(user, application):
@@ -670,7 +669,6 @@ def test_cms_reset_protects_privileged_targets_and_leaves_credentials_intact(
 @pytest.mark.parametrize(
     ("action", "state"),
     [
-        ("activate", "pending_activation"),
         ("suspend", "active"),
         ("reactivate", "suspended"),
         ("reset-password", "active"),
@@ -688,8 +686,10 @@ def test_admin_targets_are_read_only(cms, role, action, state):
     assert response.json() == {"errors": [{"code": "account_target_protected"}]}
     user.refresh_from_db()
     assert (user.status, user.password) == (state, original_hash)
-    assert not AuditLog.objects.filter(user=user).exists()
-    assert not IdentityEvent.objects.filter(user=user).exists()
+    assert not (
+        AuditLog.objects.filter(user=user).exclude(context={"source": "account_creation"}).exists()
+    )
+    assert IdentityEvent.objects.filter(user=user).count() == int(user.status == "active")
     detail = cms.get(endpoint)
     assert detail.status_code == 200
     assert detail.json()["data"]["account_actions"] == []
@@ -699,7 +699,6 @@ def test_admin_targets_are_read_only(cms, role, action, state):
 @pytest.mark.parametrize(
     ("state", "verified", "actions"),
     [
-        ("pending_activation", False, ["activate", "reset-password"]),
         ("active", False, ["suspend", "reset-password"]),
         ("suspended", False, ["reactivate", "reset-password"]),
         ("active", True, ["suspend"]),
@@ -725,3 +724,58 @@ def test_verification_projection_matches_only_the_current_email(cms):
     row = result.json()["data"][0]
     assert row["id"] == str(user.pk)
     assert row["email_verified"] is user.email_verified is False
+
+
+@pytest.mark.parametrize("read_before_reactivate", [False, True])
+def test_suspend_reactivate_never_restores_old_credentials_or_browser_session(
+    cms, client, oauth_application, read_before_reactivate
+):
+    from oauth2_provider.models import AccessToken, Grant
+
+    user = target("active")
+    password = user.password
+    access, refresh, grant = credentials(user, oauth_application)
+    client.force_login(user, backend="identity.backends.CoreAuthenticationBackend")
+    assert cms.post(f"{USERS}/{user.pk}/suspend").status_code == 200
+    if read_before_reactivate:
+        assert client.get("/account").status_code == 302
+    assert cms.post(f"{USERS}/{user.pk}/reactivate").status_code == 200
+    user.refresh_from_db()
+    refresh.refresh_from_db()
+    assert user.password == password
+    assert user.session_auth_version == 1
+    assert refresh.revoked is not None
+    assert not AccessToken.objects.filter(pk=access.pk).exists()
+    assert not Grant.objects.filter(pk=grant.pk).exists()
+    assert client.get("/account").status_code == 302
+    assert client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {access.token}").status_code == 401
+    assert client.post(
+        "/login", {"login": "0912345678", "password": "Previous-password-42!"}
+    ).status_code == 302
+    assert client.get("/account").status_code == 200
+
+
+def test_retired_activation_endpoint_is_absent(cms):
+    user = target()
+    assert cms.post(f"{USERS}/{user.pk}/activate").status_code == 404
+
+
+def test_suspend_revokes_refresh_and_code_exchange_even_after_reactivation(
+    cms, client, oauth_application
+):
+    user = target()
+    access, refresh, grant = credentials(user, oauth_application)
+    assert cms.post(f"{USERS}/{user.pk}/suspend").status_code == 200
+    assert cms.post(f"{USERS}/{user.pk}/reactivate").status_code == 200
+    for grant_type, fields in [
+        ("refresh_token", {"refresh_token": refresh.token}),
+        ("authorization_code", {
+            "code": grant.code, "redirect_uri": oauth_application.redirect_uris,
+            "code_verifier": "a" * 64,
+        }),
+    ]:
+        response = client.post("/oauth/token", {
+            "grant_type": grant_type, "client_id": oauth_application.client_id,
+            "client_secret": "test-forum-secret", **fields,
+        })
+        assert response.status_code == 400

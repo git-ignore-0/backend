@@ -37,6 +37,7 @@ def set_authenticated_password(*, user_id, session_hash, password, current_passw
         raise PermissionDenied
     user.set_password(password)
     user.save(update_fields=["password", "updated_at"])
+    revoke_core_credentials(user=user)
     return user
 
 

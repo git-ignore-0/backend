@@ -96,7 +96,7 @@ def test_suspended_user_cannot_log_in(client):
 
 
 @pytest.mark.django_db
-def test_pending_user_is_sent_to_account_completion(client):
+def test_active_unverified_user_can_open_account(client):
     user = User.objects.create_user(
         email="pending@example.com",
         name="Pending User",
@@ -107,8 +107,7 @@ def test_pending_user_is_sent_to_account_completion(client):
 
     response = client.get("/account")
 
-    assert response.status_code == 302
-    assert response.url == "/account/complete"
+    assert response.status_code == 200
 
 
 @pytest.mark.django_db

@@ -123,7 +123,7 @@ def test_reset_rechecks_evidence_after_token_was_accepted(client, active_user, c
     assert response.status_code == 200
     active_user.refresh_from_db()
     assert active_user.check_password(OLD_PASSWORD)
-    assert not IdentityEvent.objects.filter(user=active_user).exists()
+    assert IdentityEvent.objects.filter(user=active_user).count() == 1
 
 
 @pytest.mark.django_db
@@ -192,7 +192,7 @@ def test_reset_invalidates_old_password_session_tokens_and_codes_only_for_target
         oauth_application,
         SimpleNamespace(user=None, scopes=None),
     )
-    assert not IdentityEvent.objects.filter(user=active_user).exists()
+    assert IdentityEvent.objects.filter(user=active_user).count() == 1
 
 
 @pytest.mark.django_db
@@ -223,14 +223,14 @@ def test_reset_keeps_password_policy_and_confirm(client, active_user, changes):
 
 
 @pytest.mark.django_db
-def test_pending_verified_reset_does_not_activate(client):
+def test_verified_reset_does_not_emit_another_activation(client):
     user = User.objects.create_user("pending@example.com", OLD_PASSWORD, name="Pending")
     EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
     accepted = client.get(key_path(user))
     assert client.post(accepted.url, reset_payload()).status_code == 302
     user.refresh_from_db()
-    assert user.status == "pending_activation" and user.email_verified
-    assert not IdentityEvent.objects.filter(user=user).exists()
+    assert user.status == "active" and user.email_verified
+    assert IdentityEvent.objects.filter(user=user).count() == 1
 
 
 @pytest.mark.django_db

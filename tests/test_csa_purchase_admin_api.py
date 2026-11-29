@@ -384,7 +384,7 @@ def test_reject_requires_reason(admin_api, request_factory):
     assert response.status_code == 400
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -397,7 +397,7 @@ def test_admin_cannot_reject_approved_request(admin_api, request_factory):
 
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_request_state_conflict"}]
-    assert AuditLog.objects.count() == 0
+    assert AuditLog.objects.exclude(action="user.activated").count() == 0
 
 
 @pytest.mark.django_db
@@ -1282,7 +1282,7 @@ def test_reject_conflict_resolution_uses_reject_flow(admin_api, request_factory)
     assert item.rejection_reason == reason
     assert item.membership is None
     assert not Membership.objects.exists()
-    assert set(AuditLog.objects.values_list("action", flat=True)) == {
+    assert set(AuditLog.objects.exclude(action="user.activated").values_list("action", flat=True)) == {
         "csa_purchase_request.conflict_resolved",
         "csa_purchase_request.rejected",
     }
@@ -1309,7 +1309,7 @@ def test_reject_conflict_requires_reason_without_mutating_request(admin_api, req
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
     assert item.rejection_reason == ""
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -1393,7 +1393,7 @@ def test_request_user_link_reports_unavailable_shipping_address_without_mutating
     assert existing.user_id is None
     assert existing.address == item.address_snapshot
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -1584,7 +1584,7 @@ def test_approve_rolls_back_new_customer_when_membership_creation_fails(
     assert item.membership is None
     assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -1616,7 +1616,7 @@ def test_approve_rolls_back_customer_update_when_membership_creation_fails(
     assert customer.name == "Tên cũ"
     assert customer.address == "Địa chỉ cũ"
     assert not Membership.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -1641,7 +1641,7 @@ def test_approve_rolls_back_when_contract_creation_fails(admin_api, request_fact
     assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -1666,7 +1666,7 @@ def test_approve_rolls_back_when_pdf_generation_fails(admin_api, request_factory
     assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.django_db
@@ -1692,7 +1692,7 @@ def test_legacy_request_without_terms_cannot_be_approved(admin_api, request_fact
     assert item.customer_id is None and item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert not AuditLog.objects.exists()
+    assert not AuditLog.objects.exclude(action="user.activated").exists()
 
 
 @pytest.mark.skipif(

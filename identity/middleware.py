@@ -4,7 +4,6 @@ from django.utils import translation
 from identity.navigation import (
     LOGIN_NEXT_SESSION_KEY,
     PUBLIC_RETURN_TO_SESSION_KEY,
-    account_destination,
     public_return_from_oauth_next,
     safe_local_next,
     safe_public_return_to,
@@ -62,60 +61,6 @@ class UserLocaleMiddleware:
                     samesite=settings.LANGUAGE_COOKIE_SAMESITE,
                 )
         return response
-
-
-class RestrictedAccountMiddleware:
-    """Restrict authenticated pending accounts only on protected HTML routes."""
-
-    allowed = {
-        "account_complete",
-        "account_email_add",
-        "account_phone_add",
-        "account_email_resend",
-        "account_confirm_email",
-        "account_email_verification_sent",
-        "fixed-account-email",
-        "account_logout",
-        "public-logout",
-        "set-language",
-        "account_login",
-        "account_login_alias",
-        "account_reset_password",
-        "account_reset_password_done",
-        "account_reset_password_from_key",
-        "account_reset_password_from_key_done",
-        "account_phone_management_disabled",
-    }
-
-    def __init__(self, get_response):
-        self.get_response = get_response
-
-    def __call__(self, request):
-        return self.get_response(request)
-
-    def process_view(self, request, view_func, view_args, view_kwargs):
-        from django.contrib.auth import logout
-        from django.shortcuts import redirect
-
-        user = request.user
-        if not user.is_authenticated:
-            return None
-        path = request.path_info
-        protected = path.rstrip("/") in {"/account", "/oauth/authorize"} or path.startswith(
-            ("/account/", "/accounts/", "/admin/")
-        )
-        if not protected:
-            return None
-        if not user.can_authenticate():
-            logout(request)
-            return redirect("account_login")
-        if user.can_access_core() or request.resolver_match.url_name in self.allowed:
-            return None
-        if path.rstrip("/") == "/oauth/authorize":
-            return redirect(
-                account_destination(request, user=user, candidate=request.get_full_path())
-            )
-        return redirect("account_complete")
 
 
 class CoreCredentialLockMiddleware:

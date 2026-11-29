@@ -9,7 +9,7 @@ from django.utils.translation import gettext as _
 
 from identity.mail import deliver_account_email
 from identity.models import AccountStatus, User
-from identity.navigation import account_destination, pending_oauth_destination
+from identity.navigation import account_destination, forum_oauth_destination
 from identity.phones import normalize_login_phone
 
 
@@ -27,10 +27,12 @@ class CoreAccountAdapter(DefaultAccountAdapter):
             if language in {code for code, _ in settings.LANGUAGES}
             else settings.LANGUAGE_CODE
         )
-        user.status = AccountStatus.PENDING_ACTIVATION
+        user.status = AccountStatus.ACTIVE
         user.is_active = True
         if commit:
-            user.save()
+            from identity.services import create_active_account
+
+            create_active_account(user)
         return user
 
     def add_message(
@@ -76,7 +78,6 @@ class CoreAccountAdapter(DefaultAccountAdapter):
             )
             return False
         address.user = user
-        # Native allauth verification still emits BE01's unchanged activation signal.
         return super().confirm_email(request, address)
 
     def get_login_redirect_url(self, request) -> str:
@@ -92,7 +93,7 @@ class CoreAccountAdapter(DefaultAccountAdapter):
                 user.email == User.objects.normalize_email(email_address.email)
                 and user.email_verified
             ):
-                if destination := pending_oauth_destination(request, user=user):
+                if destination := forum_oauth_destination(request, user=user):
                     return destination
         return account_destination(request)
 

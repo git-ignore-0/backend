@@ -1,6 +1,8 @@
 import hashlib
 from datetime import timedelta
+from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.utils import timezone
 from oauth2_provider.models import AccessToken
 from oauth2_provider.oauth2_validators import OAuth2Validator
@@ -48,3 +50,14 @@ def access_token_from_request(request):
 
 def has_me_scopes(token) -> bool:
     return REQUIRED_ME_SCOPES.issubset(set(token.scope.split()))
+
+
+def is_forum_application(application):
+    """Match registered callbacks to the configured, trusted Flarum origin."""
+    origin = urlsplit(settings.FLARUM_LIFECYCLE_URL)
+    if origin.scheme not in {"http", "https"} or not origin.netloc:
+        return False
+    return any(
+        urlsplit(uri)[:2] == origin[:2]
+        for uri in application.redirect_uris.split()
+    )

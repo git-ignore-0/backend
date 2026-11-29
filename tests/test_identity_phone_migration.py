@@ -11,6 +11,8 @@ OLD = ("identity", "0003_single_email_per_user")
 NEW = ("identity", "0004_phone_identity_activation")
 BACKFILL = ("identity", "0005_backfill_legacy_login_phones")
 
+pytestmark = pytest.mark.usefixtures("empty_identity_schema_reverse")
+
 
 @pytest.fixture
 def legacy_schema(transactional_db):

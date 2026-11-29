@@ -54,3 +54,17 @@ def access_token(db, active_user, oauth_application):
         expires=timezone.now() + timezone.timedelta(hours=1),
         scope="profile email",
     )
+
+
+@pytest.fixture
+def empty_identity_schema_reverse(monkeypatch):
+    """Permit schema-only downgrade on an empty test DB, never reverse converted data."""
+    from importlib import import_module
+
+    migration = import_module("identity.migrations.0007_active_accounts_and_session_version")
+
+    def reverse_empty_database(apps, schema_editor):
+        historical_user = apps.get_model("identity", "User")
+        assert not historical_user.objects.using(schema_editor.connection.alias).exists()
+
+    monkeypatch.setattr(migration.Migration.operations[1], "reverse_code", reverse_empty_database)

@@ -5,7 +5,7 @@ from django.urls import reverse
 
 PUBLIC_RETURN_TO_SESSION_KEY = "nfv_public_return_to"
 LOGIN_NEXT_SESSION_KEY = "nfv_login_next"
-_PENDING_OAUTH_SESSION_KEY = "nfv_pending_completion_oauth"
+_FORUM_OAUTH_SESSION_KEY = "nfv_forum_completion_oauth"
 
 
 def safe_public_return_to(value: str | None) -> str | None:
@@ -133,17 +133,23 @@ def password_reset_login_url(request, return_to) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, "/api/auth/login", query, ""))
 
 
-def pending_oauth_destination(request, *, user) -> str | None:
-    if not user.can_access_core():
+def forum_oauth_destination(request, *, user) -> str | None:
+    entry = request.session.get(_FORUM_OAUTH_SESSION_KEY)
+    if not entry:
         return None
-    pending_user, next_url = request.session.pop(_PENDING_OAUTH_SESSION_KEY, (None, None))
-    if pending_user == str(user.pk):
-        return account_destination(request, user=user, candidate=next_url)
-    return None
+    owner, auth_hash, next_url = entry
+    if owner != str(user.pk) or auth_hash != user.get_session_auth_hash():
+        request.session.pop(_FORUM_OAUTH_SESSION_KEY, None)
+        return None
+    if not user.can_access_core() or not user.email_verified:
+        return None
+    request.session.pop(_FORUM_OAUTH_SESSION_KEY, None)
+    request.session.pop(LOGIN_NEXT_SESSION_KEY, None)
+    return safe_local_next(next_url)
 
 
 def account_destination(request, *, user=None, candidate=None, consume=True) -> str:
-    """Retain safe continuation through the restricted session, consume on access."""
+    """Consume a validated local continuation after successful authentication."""
     from identity.models import User
 
     user = user or request.user
@@ -170,9 +176,7 @@ def account_destination(request, *, user=None, candidate=None, consume=True) -> 
             is_oauth_next = path == reverse("authorize").rstrip("/")
             request.session[LOGIN_NEXT_SESSION_KEY] = next_url
     if not user.can_access_core():
-        if requested_next and is_oauth_next and user.can_authenticate():
-            request.session[_PENDING_OAUTH_SESSION_KEY] = [str(user.pk), next_url]
-        return reverse("account_complete")
+        return reverse("account_login")
     if is_oauth_next:
         query = [
             (key, value)
@@ -182,6 +186,4 @@ def account_destination(request, *, user=None, candidate=None, consume=True) -> 
         next_url = urlunsplit(("", "", parsed.path, urlencode(query), parsed.fragment))
     if consume:
         request.session.pop(LOGIN_NEXT_SESSION_KEY, None)
-        if is_oauth_next:
-            request.session.pop(_PENDING_OAUTH_SESSION_KEY, None)
     return next_url or reverse("account")

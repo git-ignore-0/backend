@@ -5,7 +5,7 @@
 <div class="auth-status">
     {% include "account/partials/status_icon.html" with icon="mail" %}
     <h1>{% translate "Check your email" %}</h1>
-    <p>{% translate "We sent you a verification link. Open it to activate your account." %}</p>
+    <p>{% translate "We sent you a verification link. Open it to verify your email." %}</p>
     <c-alert>{% translate "If you do not see the email, check your spam folder or request a new verification email." %}</c-alert>
     <div class="auth-actions">
         <a class="auth-button auth-button-primary" href="{{ core_login_url }}">{% translate "Back to sign in" %}</a>

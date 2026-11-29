@@ -120,8 +120,6 @@ def render_account_dashboard(request, *, account_user, profile_form=None, phone_
 @require_http_methods(["GET", "POST"])
 def account(request):
     if not request.user.can_access_core():
-        if request.user.can_authenticate():
-            return redirect("account_complete")
         return render(request, "account/account_inactive.html", status=403)
     form = _account_profile_form(request.user, request.POST if request.method == "POST" else None)
     if request.method == "POST" and form.is_valid():
