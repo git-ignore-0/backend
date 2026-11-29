@@ -640,6 +640,26 @@ def test_authenticated_reset_uses_current_user_despite_crafted_target(
 
 
 @pytest.mark.django_db
+def test_authenticated_native_disabled_email_submission_sends_current_user_reset(
+    client, active_user, mailoutbox
+):
+    from tests.test_account_ui import Controls
+
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    page = client.get(reverse("account_reset_password"))
+    assert page.status_code == 200
+    email = Controls(page).get("input", name="email", type="email")
+    assert "disabled" in email and email["value"] == active_user.email
+    assert not mailoutbox
+
+    response = client.post(reverse("account_reset_password"), {})
+
+    assert response.status_code == 302 and response.url == "/accounts/password/reset/done/"
+    assert len(mailoutbox) == 1 and mailoutbox[0].to == [active_user.email]
+    assert f"/accounts/password/reset/key/{user_pk_to_url_str(active_user)}-" in mailoutbox[0].body
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("change", ["email", "unverified", "suspended", "password"])
 def test_authenticated_reset_rechecks_locked_identity_after_form_clean(
     client, active_user, mailoutbox, monkeypatch, change
@@ -677,9 +697,7 @@ def test_authenticated_reset_rechecks_locked_identity_after_form_clean(
 
 
 @pytest.mark.django_db
-def test_authenticated_reset_cannot_use_email_verified_only_at_get(
-    client, active_user, mailoutbox
-):
+def test_authenticated_reset_cannot_use_email_verified_only_at_get(client, active_user, mailoutbox):
     client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
     assert client.get(reverse("account_reset_password")).status_code == 200
     active_user.emailaddress_set.update(verified=False)

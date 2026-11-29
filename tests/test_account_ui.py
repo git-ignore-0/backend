@@ -108,6 +108,41 @@ def test_password_change_recovery_guidance_matches_email_eligibility(
         assert support[language] in html
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("language", ["vi", "en"])
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_recovery_description_matches_anonymous_or_bound_email_form(
+    client, active_user, settings, language, authenticated
+):
+    if authenticated:
+        client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    client.cookies[settings.LANGUAGE_COOKIE_NAME] = language
+
+    response = client.get(reverse("account_reset_password"))
+
+    assert response.status_code == 200
+    html = response.content.decode()
+    anonymous_copy = {
+        "vi": "Nhập email và chúng tôi sẽ gửi cho bạn liên kết đặt lại mật khẩu.",
+        "en": "Enter your email and we will send you a password reset link.",
+    }
+    authenticated_copy = {
+        "vi": "Chúng tôi sẽ gửi liên kết đặt lại mật khẩu đến email của bạn.",
+        "en": "We will send a password reset link to your email address.",
+    }
+    expected, other = (
+        (authenticated_copy, anonymous_copy)
+        if authenticated
+        else (anonymous_copy, authenticated_copy)
+    )
+    assert expected[language] in html and other[language] not in html
+    controls = Controls(response)
+    email = controls.field("email", "email")
+    assert ("disabled" in email) is authenticated
+    if authenticated:
+        assert email["value"] == active_user.email
+
+
 def assert_close_in_topbar(html):
     before_main, _separator, main = html.partition('<main class="auth-stage">')
     topbar = re.search(r'<div class="auth-topbar">(.*?)</div>', before_main, re.S)

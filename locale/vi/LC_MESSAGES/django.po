@@ -489,6 +489,9 @@ msgstr "Đặt lại mật khẩu"
 msgid "Enter your email and we will send you a password reset link."
 msgstr "Nhập email và chúng tôi sẽ gửi cho bạn liên kết đặt lại mật khẩu."
 
+msgid "We will send a password reset link to your email address."
+msgstr "Chúng tôi sẽ gửi liên kết đặt lại mật khẩu đến email của bạn."
+
 msgid "Send reset link"
 msgstr "Gửi liên kết"
 
