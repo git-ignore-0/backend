@@ -1181,7 +1181,10 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
     latest = executor.loader.graph.leaf_nodes()
     try:
         executor.migrate([migrate_from])
-        old_apps = executor.loader.project_state([migrate_from]).apps
+        # Identity stays at its applied schema while memberships moves back.
+        old_apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         LegacyUser = old_apps.get_model("identity", "User")
         LegacyProduct = old_apps.get_model("memberships", "Product")
         LegacyPackage = old_apps.get_model("memberships", "MembershipPackage")
@@ -1291,7 +1294,9 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
 
         executor = MigrationExecutor(connection)
         executor.migrate([migrate_to])
-        new_apps = executor.loader.project_state([migrate_to]).apps
+        new_apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         PriceOption = new_apps.get_model("memberships", "MembershipPackagePriceOption")
         MigratedMembership = new_apps.get_model("memberships", "Membership")
         MigratedQuota = new_apps.get_model("memberships", "MembershipCycleQuota")

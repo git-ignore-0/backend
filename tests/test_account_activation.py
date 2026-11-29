@@ -10,13 +10,12 @@ from identity.services import InvalidAccountTransition, transition_account
 @pytest.mark.django_db
 @pytest.mark.parametrize("email", [None, "unverified@example.com"])
 def test_creation_is_active_with_one_atomic_activation_event(email):
-    user = User.objects.create_user(
-        email=email, login_phone_number="0901234567", name="Member"
-    )
+    user = User.objects.create_user(email=email, login_phone_number="0901234567", name="Member")
     assert user.can_access_core() and user.can_authenticate()
     assert not user.email_verified
     assert IdentityEvent.objects.get(user=user).payload == {
-        "user_id": str(user.pk), "status": "active"
+        "user_id": str(user.pk),
+        "status": "active",
     }
     assert AuditLog.objects.get(user=user, action="user.activated").context == {
         "source": "account_creation"

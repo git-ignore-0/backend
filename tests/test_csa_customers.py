@@ -949,7 +949,8 @@ def test_customer_migration_backfills_only_membership_users_without_losing_histo
     latest = executor.loader.graph.leaf_nodes()
     try:
         executor.migrate([migrate_from, members_target])
-        old = executor.loader.project_state([migrate_from, members_target]).apps
+        # Identity stays at its applied schema while only the related apps move back.
+        old = MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         OldUser = old.get_model("identity", "User")
         OldProfile = old.get_model("members", "MemberProfile")
         OldProduct = old.get_model("memberships", "Product")
@@ -1055,7 +1056,7 @@ def test_customer_migration_backfills_only_membership_users_without_losing_histo
 
         executor = MigrationExecutor(connection)
         executor.migrate([migrate_to])
-        new = executor.loader.project_state([migrate_to]).apps
+        new = MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         Customer = new.get_model("memberships", "CSACustomer")
         NewMembership = new.get_model("memberships", "Membership")
         NewUsage = new.get_model("memberships", "MembershipUsageOrder")

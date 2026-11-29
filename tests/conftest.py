@@ -68,3 +68,12 @@ def empty_identity_schema_reverse(monkeypatch):
         assert not historical_user.objects.using(schema_editor.connection.alias).exists()
 
     monkeypatch.setattr(migration.Migration.operations[1], "reverse_code", reverse_empty_database)
+
+
+@pytest.fixture
+def isolated_auth_rate_limits():
+    from django.core.cache import cache
+
+    cache.clear()
+    yield
+    cache.clear()

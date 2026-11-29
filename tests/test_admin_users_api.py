@@ -200,9 +200,7 @@ def test_protected_target(cms, active_user, action, protected):
     assert list(IdentityEvent.objects.order_by("pk").values()) == initial_events
 
 
-@pytest.mark.parametrize(
-    "state", ["active", "suspended", "deletion_requested", "anonymized"]
-)
+@pytest.mark.parametrize("state", ["active", "suspended", "deletion_requested", "anonymized"])
 @pytest.mark.parametrize("evidence", ["missing", "unverified", "verified"])
 def test_reset_eligibility_preserves_status(cms, mailoutbox, state, evidence):
     email = None if evidence == "missing" else "reset@example.com"
@@ -773,9 +771,12 @@ def test_suspend_reactivate_never_restores_old_credentials_or_browser_session(
     assert not Grant.objects.filter(pk=grant.pk).exists()
     assert client.get("/account").status_code == 302
     assert client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {access.token}").status_code == 401
-    assert client.post(
-        "/login", {"login": "0912345678", "password": "Previous-password-42!"}
-    ).status_code == 302
+    assert (
+        client.post(
+            "/login", {"login": "0912345678", "password": "Previous-password-42!"}
+        ).status_code
+        == 302
+    )
     assert client.get("/account").status_code == 200
 
 
@@ -793,15 +794,24 @@ def test_suspend_revokes_refresh_and_code_exchange_even_after_reactivation(
     assert cms.post(f"{USERS}/{user.pk}/reactivate").status_code == 200
     for grant_type, fields in [
         ("refresh_token", {"refresh_token": refresh.token}),
-        ("authorization_code", {
-            "code": grant.code, "redirect_uri": oauth_application.redirect_uris,
-            "code_verifier": "a" * 64,
-        }),
+        (
+            "authorization_code",
+            {
+                "code": grant.code,
+                "redirect_uri": oauth_application.redirect_uris,
+                "code_verifier": "a" * 64,
+            },
+        ),
     ]:
-        response = client.post("/oauth/token", {
-            "grant_type": grant_type, "client_id": oauth_application.client_id,
-            "client_secret": "test-forum-secret", **fields,
-        })
+        response = client.post(
+            "/oauth/token",
+            {
+                "grant_type": grant_type,
+                "client_id": oauth_application.client_id,
+                "client_secret": "test-forum-secret",
+                **fields,
+            },
+        )
         assert response.status_code == 400
 
 
@@ -873,22 +883,31 @@ def test_legacy_suspended_credentials_are_revoked_before_reactivation(
         "source": "admin",
         "actor_user_id": str(active_user.pk),
     }
-    assert client.post(
-        "/login", {"login": "0912345678", "password": "Previous-password-42!"}
-    ).status_code == 302
+    assert (
+        client.post(
+            "/login", {"login": "0912345678", "password": "Previous-password-42!"}
+        ).status_code
+        == 302
+    )
     assert client.get("/account").status_code == 200
+    assert AuditLog.objects.filter(user=user, action="auth.login").count() == 1
 
     new_access, new_refresh, new_grant = credentials(user, oauth_application, suffix="-new")
     new_access.scope = "profile email"
     new_access.save(update_fields=["scope"])
+    before_repeat_audits = list(AuditLog.objects.filter(user=user).order_by("pk").values())
+    before_repeat_events = list(IdentityEvent.objects.filter(user=user).order_by("pk").values())
     assert transition_account(user, "active", source="admin", actor=active_user).status == "active"
     assert cms.post(endpoint).status_code == 200
     new_access.refresh_from_db()
     new_refresh.refresh_from_db()
     new_grant.refresh_from_db()
     assert new_refresh.revoked is None
-    assert client.get(
-        "/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {new_access.token}"
-    ).status_code == 200
-    assert IdentityEvent.objects.filter(user=user).count() == before_events + 1
-    assert AuditLog.objects.filter(user=user).count() == before_audits + 1
+    assert (
+        client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {new_access.token}").status_code == 200
+    )
+    assert (
+        list(IdentityEvent.objects.filter(user=user).order_by("pk").values())
+        == before_repeat_events
+    )
+    assert list(AuditLog.objects.filter(user=user).order_by("pk").values()) == before_repeat_audits

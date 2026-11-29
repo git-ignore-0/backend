@@ -15,8 +15,8 @@ from oauth2_provider.views.base import AuthorizationView
 
 from identity.models import User
 from identity.navigation import (
-    PUBLIC_RETURN_TO_SESSION_KEY,
     _FORUM_OAUTH_SESSION_KEY,
+    PUBLIC_RETURN_TO_SESSION_KEY,
     safe_oauth_signup_next,
     safe_public_return_to,
 )
@@ -97,9 +97,9 @@ class CoreAuthorizationView(AuthorizationView):
     def _require_forum_email(self, request, scopes, credentials):
         from identity.oauth import is_forum_application
 
-        application = get_application_model().objects.filter(
-            client_id=credentials.get("client_id")
-        ).first()
+        application = (
+            get_application_model().objects.filter(client_id=credentials.get("client_id")).first()
+        )
         if (
             application is None
             or not application.redirect_uri_allowed(credentials.get("redirect_uri") or "")
@@ -108,18 +108,27 @@ class CoreAuthorizationView(AuthorizationView):
         ):
             return
         fields = {
-            "client_id", "redirect_uri", "response_type", "state", "code_challenge",
-            "code_challenge_method", "nonce", "claims", "ui_locales", "resource",
+            "client_id",
+            "redirect_uri",
+            "response_type",
+            "state",
+            "code_challenge",
+            "code_challenge_method",
+            "nonce",
+            "claims",
+            "ui_locales",
+            "resource",
         }
         params = {
-            key: value for key, value in credentials.items()
-            if key in fields and value is not None
+            key: value for key, value in credentials.items() if key in fields and value is not None
         }
         params["scope"] = scopes if isinstance(scopes, str) else " ".join(scopes)
         params.setdefault("ui_locales", request.LANGUAGE_CODE)
         next_url = reverse("authorize") + "?" + urlencode(params, doseq=True)
         request.session[_FORUM_OAUTH_SESSION_KEY] = [
-            str(request.user.pk), request.user.get_session_auth_hash(), next_url,
+            str(request.user.pk),
+            request.user.get_session_auth_hash(),
+            next_url,
         ]
         raise _ForumEmailRequired
 

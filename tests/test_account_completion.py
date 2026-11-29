@@ -14,16 +14,9 @@ from identity.navigation import LOGIN_NEXT_SESSION_KEY, PUBLIC_RETURN_TO_SESSION
 from identity.services import transition_account
 from members.models import MemberProfile
 
+pytestmark = pytest.mark.usefixtures("isolated_auth_rate_limits")
+
 PASSWORD = "StrongPassword12"
-
-
-@pytest.fixture(autouse=True)
-def isolated_auth_rate_limits():
-    from django.core.cache import cache
-
-    cache.clear()
-    yield
-    cache.clear()
 
 
 @pytest.fixture
@@ -560,9 +553,7 @@ def test_stale_confirmation_cannot_replace_or_verify_current_email(client, prima
         "member@" + ".".join(["İ" * 30] * 5) + ".vn",
     ],
 )
-def test_add_email_validates_canonical_model_length_before_write(
-    client, member, mailoutbox, email
-):
+def test_add_email_validates_canonical_model_length_before_write(client, member, mailoutbox, email):
     login(client, member)
     assert (
         client.post(
@@ -599,9 +590,7 @@ def test_current_password_is_redacted_by_exception_reporter(client, active_user,
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    "mutation_path", ["/account/email/add", "/account/email/resend"]
-)
+@pytest.mark.parametrize("mutation_path", ["/account/email/add", "/account/email/resend"])
 def test_language_switch_from_post_only_form_returns_to_get_completion(
     client, member, mutation_path
 ):

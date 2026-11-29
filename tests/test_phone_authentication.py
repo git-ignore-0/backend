@@ -13,6 +13,8 @@ from identity.models import AuditLog, IdentityEvent, User
 from members.models import MemberProfile
 from referrals.models import ReferralAccount
 
+pytestmark = pytest.mark.usefixtures("isolated_auth_rate_limits")
+
 PASSWORD = "StrongPassword12"
 NON_LOCAL_PHONES = [
     "84901234567",
@@ -29,15 +31,6 @@ NON_LOCAL_PHONES = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def isolated_auth_rate_limits():
-    from django.core.cache import cache
-
-    cache.clear()
-    yield
-    cache.clear()
-
-
 def signup_data(**overrides):
     return {
         "name": "New Member",
@@ -52,9 +45,7 @@ def signup_data(**overrides):
 @pytest.mark.django_db
 @pytest.mark.parametrize("path", ["/register", "/register/", "/accounts/signup/"])
 @pytest.mark.parametrize("email", ["", " New@EXAMPLE.COM "])
-def test_signup_aliases_create_active_phone_identity_without_login(
-    client, mailoutbox, path, email
-):
+def test_signup_aliases_create_active_phone_identity_without_login(client, mailoutbox, path, email):
     response = client.post(
         path,
         signup_data(

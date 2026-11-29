@@ -24,14 +24,24 @@ def test_pending_conversion_preserves_identity_permissions_email_and_event_histo
     password = make_password("Migration-Password-42!")
     users = []
     try:
-        for index, status in enumerate([
-            "pending_activation", "pending_activation", "active", "suspended",
-            "deletion_requested", "anonymized",
-        ]):
+        for index, status in enumerate(
+            [
+                "pending_activation",
+                "pending_activation",
+                "active",
+                "suspended",
+                "deletion_requested",
+                "anonymized",
+            ]
+        ):
             user = User.objects.create(
-                email=f"member-{index}@example.com", name="Member", password=password,
-                status=status, is_active=status in {"pending_activation", "active"},
-                is_staff=index == 1, is_superuser=index == 1,
+                email=f"member-{index}@example.com",
+                name="Member",
+                password=password,
+                status=status,
+                is_active=status in {"pending_activation", "active"},
+                is_staff=index == 1,
+                is_superuser=index == 1,
             )
             user.groups.add(group)
             Email.objects.create(
@@ -39,8 +49,10 @@ def test_pending_conversion_preserves_identity_permissions_email_and_event_histo
             )
             users.append(user)
         historical_event = Event.objects.create(
-            user_id=users[1].pk, type="user.activated",
-            payload={"user_id": str(users[1].pk), "status": "active"}, status="processed",
+            user_id=users[1].pk,
+            type="user.activated",
+            payload={"user_id": str(users[1].pk), "status": "active"},
+            status="processed",
         )
         MigrationExecutor(connection).migrate([NEW])
         state = MigrationExecutor(connection).loader.project_state([NEW])

@@ -1,6 +1,5 @@
 import base64
 import hashlib
-from datetime import timedelta
 from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import pytest
@@ -10,9 +9,8 @@ from django.db import connection
 from django.db.models.signals import pre_save
 from django.test import Client
 from django.urls import get_script_prefix, reverse, set_script_prefix
-from django.utils import timezone
 from oauth2_provider.exceptions import FatalClientError
-from oauth2_provider.models import AccessToken, Grant
+from oauth2_provider.models import Grant
 from oauthlib.oauth2.rfc6749.errors import InvalidRequestFatalError
 
 from identity.models import AccountStatus, IdentityEvent, User
@@ -20,6 +18,8 @@ from identity.navigation import PUBLIC_RETURN_TO_SESSION_KEY
 from identity.services import transition_account
 from identity.signup import SIGNUP_REFERRAL_SESSION_KEY
 from members.models import MemberProfile
+
+pytestmark = pytest.mark.usefixtures("isolated_auth_rate_limits")
 
 
 def test_pkce_is_required():
@@ -781,7 +781,10 @@ def test_locked_identity_cannot_use_oauth_credentials_issued_while_active(
         assert denied.status_code == 400 and denied.json()["error"] == "invalid_grant"
     bearer = {"HTTP_AUTHORIZATION": f"Bearer {tokens['access_token']}"}
     me = client.get("/api/v1/me", **bearer)
-    assert me.status_code == 403 and me.json() == {"code": "account_inactive"}
+    expected_status, expected_code = (
+        (401, "invalid_token") if state == AccountStatus.SUSPENDED else (403, "account_inactive")
+    )
+    assert (me.status_code, me.json()) == (expected_status, {"code": expected_code})
     assert client.get("/api/v1/admin/session", **bearer).status_code == 401
 
 
@@ -942,9 +945,10 @@ def test_forum_requires_email_and_resumes_bound_authorization(
     active_user.refresh_from_db()
     assert active_user.can_access_core() and active_user.email_verified
     assert IdentityEvent.objects.filter(user=active_user).count() == initial_events
-    assert IdentityEvent.objects.filter(
-        user=active_user, type="user.activated"
-    ).count() == initial_activations
+    assert (
+        IdentityEvent.objects.filter(user=active_user, type="user.activated").count()
+        == initial_activations
+    )
 
 
 @pytest.mark.django_db
@@ -952,6 +956,7 @@ def test_forum_completion_does_not_resume_for_another_session_owner(
     client, active_user, oauth_application, settings
 ):
     from allauth.account.models import EmailAddress
+
     from identity.navigation import _FORUM_OAUTH_SESSION_KEY
 
     settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"

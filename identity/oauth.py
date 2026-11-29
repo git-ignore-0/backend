@@ -57,7 +57,4 @@ def is_forum_application(application):
     origin = urlsplit(settings.FLARUM_LIFECYCLE_URL)
     if origin.scheme not in {"http", "https"} or not origin.netloc:
         return False
-    return any(
-        urlsplit(uri)[:2] == origin[:2]
-        for uri in application.redirect_uris.split()
-    )
+    return any(urlsplit(uri)[:2] == origin[:2] for uri in application.redirect_uris.split())
