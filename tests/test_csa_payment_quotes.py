@@ -35,8 +35,6 @@ from memberships.models import (
     MembershipPaymentType,
     QuotaPolicy,
 )
-from tests.csa_user_helpers import purchase_client, purchase_user  # noqa: F401
-
 from memberships.purchases import (
     AuthAccountInactive,
     PaymentQuoteExpired,
@@ -47,13 +45,15 @@ from memberships.purchases import (
     _quote_token,
     confirm_csa_payment_quote,
     create_csa_payment_quote,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     csa_payment_quote_payload,
     update_membership_payment_settings,
 )
 from memberships.terms import get_current_csa_terms, publish_csa_terms
 from memberships.tracker import tracker_request_payload
 from memberships.views import admin_csa_purchase_payload, csa_purchase_error
+from tests.csa_user_helpers import purchase_client as purchase_client
+from tests.csa_user_helpers import purchase_user as purchase_user
 
 QUOTE_URL = "/api/v1/public/csa-payment-quotes"
 CONFIRM_URL = "/api/v1/public/csa-purchase-requests/confirm-transfer"
@@ -191,7 +191,7 @@ def quote_payload(package, option, plan):
 
 
 @pytest.mark.django_db
-def test_quote_rejects_terms_that_are_no_longer_current(purchase_user, catalog, payment_settings, identity_data):
+def test_quote_rejects_terms_that_are_no_longer_current(purchase_user, catalog, payment_settings):
     accepted = get_current_csa_terms("vi")
     draft = CSATermsDocument.objects.create(
         version="CSA_TERMS_NEXT", title_vi="Điều khoản mới", title_en="New terms"
@@ -221,8 +221,8 @@ def test_quote_rejects_terms_that_are_no_longer_current(purchase_user, catalog, 
 
 
 @pytest.mark.django_db
-def test_quote_is_stateless_and_uses_full_payment_total_for_qr(purchase_client,
-    catalog, payment_settings, identity_data
+def test_quote_is_stateless_and_uses_full_payment_total_for_qr(
+    purchase_client, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -248,7 +248,9 @@ def test_quote_is_stateless_and_uses_full_payment_total_for_qr(purchase_client,
 
 
 @pytest.mark.django_db
-def test_quote_requires_the_exact_terms_version_and_hash(purchase_client, catalog, payment_settings, identity_data):
+def test_quote_requires_the_exact_terms_version_and_hash(
+    purchase_client, catalog, payment_settings
+):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
     payload = quote_payload(package, option, plan)
@@ -264,8 +266,8 @@ def test_quote_requires_the_exact_terms_version_and_hash(purchase_client, catalo
 
 
 @pytest.mark.django_db
-def test_user_quote_rejects_an_area_that_is_not_enabled_for_shipping(purchase_client,
-    catalog, payment_settings, identity_data
+def test_user_quote_rejects_an_area_that_is_not_enabled_for_shipping(
+    purchase_client, catalog, payment_settings
 ):
     ShippingArea.objects.all().delete()
     package, option = catalog
@@ -303,8 +305,8 @@ def test_malformed_signed_quote_is_unavailable_not_server_error(quote):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("section", ["subject", "selection", "payment", "terms"])
-def test_malformed_signed_quote_sections_are_unavailable_not_server_error(purchase_user,
-    section, catalog, payment_settings, identity_data
+def test_malformed_signed_quote_sections_are_unavailable_not_server_error(
+    purchase_user, section, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -321,8 +323,8 @@ def test_malformed_signed_quote_sections_are_unavailable_not_server_error(purcha
 
 
 @pytest.mark.django_db
-def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(purchase_client,
-    catalog, payment_settings, identity_data
+def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(
+    purchase_client, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
@@ -358,14 +360,13 @@ def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(
 
 
 @pytest.mark.django_db
-def test_confirm_quote_creates_one_payment_confirmed_request_and_is_idempotent(purchase_client,
-    catalog, payment_settings, identity_data
+def test_confirm_quote_creates_one_payment_confirmed_request_and_is_idempotent(
+    purchase_client, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
     quoted = (
-        purchase_client
-        .post(QUOTE_URL, quote_payload(package, option, plan), format="json")
+        purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
         .json()["data"]
     )
     assert quoted["shipping_address_updated_at"]
@@ -459,8 +460,7 @@ def test_retry_returns_existing_request_after_shipping_area_is_disabled(purchase
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
     quoted = (
-        purchase_client
-        .post(QUOTE_URL, quote_payload(package, option, plan), format="json")
+        purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
         .json()["data"]
     )
     first = purchase_client.post(
@@ -507,7 +507,7 @@ def test_member_csa_checks_access_before_new_writes_and_replays(
     }
     token, _quote = create_csa_payment_quote(**purchase)
     if confirmed_before_suspension:
-        _confirmed, _ = confirm_csa_payment_quote(quote_token=token, user=active_user)
+        confirm_csa_payment_quote(quote_token=token, user=active_user)
     transition_account(active_user, AccountStatus.SUSPENDED)
 
     with pytest.raises(AuthAccountInactive) as denied:
@@ -516,15 +516,15 @@ def test_member_csa_checks_access_before_new_writes_and_replays(
     assert response.status_code == 403
     assert response.data == {"errors": [{"code": "account_inactive"}]}
     with pytest.raises(AuthAccountInactive):
-        create_public_csa_purchase_request(**purchase)
+        create_csa_purchase_request(**purchase)
     with pytest.raises(AuthAccountInactive):
         confirm_csa_payment_quote(quote_token=token, user=active_user)
     assert CSAPurchaseRequest.objects.count() == int(confirmed_before_suspension)
 
 
 @pytest.mark.django_db
-def test_confirm_rejects_expired_or_identity_mismatched_quote_without_creating_request(purchase_user,
-    catalog, payment_settings, identity_data
+def test_confirm_rejects_expired_or_identity_mismatched_quote_without_creating_request(
+    purchase_user, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -597,13 +597,12 @@ def test_authenticated_quote_is_bound_to_the_current_user(
 
     address.address = "Delivery address"
     address.save(update_fields=["address", "updated_at"])
-    item, guest_token = confirm_csa_payment_quote(quote_token=token, user=active_user)
+    item = confirm_csa_payment_quote(quote_token=token, user=active_user)
     assert item.user_id == active_user.pk
     assert item.name_snapshot == active_user.name
     assert item.address_snapshot == "Delivery address"
     assert item.email_snapshot == active_user.email
     assert item.phone_e164 == "+84987654321"
-    assert guest_token is None
 
 
 @pytest.mark.django_db
@@ -723,7 +722,7 @@ def test_member_purchase_checks_prior_request_with_a_different_phone(
     package, option = catalog
     selection = {"package_id": str(package.pk), "price_option_id": str(option.pk)}
     token, _ = create_csa_payment_quote(**selection, user=active_user)
-    previous = create_public_csa_purchase_request(
+    previous = create_csa_purchase_request(
         user=active_user,
         **selection,
     )
@@ -777,7 +776,7 @@ def test_legacy_recovery_lookup_returns_the_owned_request_using_only_its_code(
     token, quote = create_csa_payment_quote(
         package_id=package.pk, price_option_id=option.pk, user=active_user
     )
-    item, _ = confirm_csa_payment_quote(quote_token=token, user=active_user)
+    item = confirm_csa_payment_quote(quote_token=token, user=active_user)
     CSAPurchaseRequest.objects.filter(pk=item.pk).update(
         phone_e164=legacy_member_address.phone_number
     )
@@ -811,12 +810,14 @@ def test_legacy_recovery_lookup_returns_the_owned_request_using_only_its_code(
     data = recovered.json()["data"]
     assert data["reference_code"] == item.request_code
     assert data["status"] == "payment_confirmed"
-    assert data["recipient_phone"] == item.phone_e164
+    assert "recipient_phone" not in data
     assert "guest_confirmation_token" not in data
 
 
 @pytest.mark.django_db
-def test_tampered_quote_token_is_unavailable(purchase_user, purchase_client, catalog, payment_settings, identity_data):
+def test_tampered_quote_token_is_unavailable(
+    purchase_user, purchase_client, catalog, payment_settings
+):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
     token, _quote = create_csa_payment_quote(
@@ -838,8 +839,8 @@ def test_tampered_quote_token_is_unavailable(purchase_user, purchase_client, cat
 
 
 @pytest.mark.django_db
-def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_confirmation(purchase_user,
-    catalog, payment_settings, identity_data
+def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_confirmation(
+    purchase_user, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
@@ -862,7 +863,7 @@ def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_conf
         direct_transfer_enabled=True,
     )
 
-    item, _guest_token = confirm_csa_payment_quote(quote_token=token, user=purchase_user)
+    item = confirm_csa_payment_quote(quote_token=token, user=purchase_user)
     assert item.amount_snapshot == 1_300_000
     assert item.account_number_snapshot == quote["payment"]["account_number"]
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
@@ -934,11 +935,9 @@ def coupon_client(coupon_user, access_token):
     ],
 )
 def test_coupon_quote_confirm_snapshot_and_replay(
-    coupon_user,
     coupon_client,
     catalog,
     payment_settings,
-    identity_data,
     payment_type,
     discount_type,
     value,
@@ -950,11 +949,7 @@ def test_coupon_quote_confirm_snapshot_and_replay(
     plan = make_plan(option, payment_type=payment_type)
     coupon = make_coupon(discount_type=discount_type, value=value)
     payload = {
-        **{
-            key: value
-            for key, value in quote_payload(package, option, plan).items()
-            if key != "identity_data"
-        },
+        **quote_payload(package, option, plan),
         "coupon_code": " tettrungthu2026 ",
     }
     quoted = coupon_client.post(QUOTE_URL, payload, format="json")
@@ -1006,10 +1001,8 @@ def test_coupon_quote_confirm_snapshot_and_replay(
 )
 def test_percent_coupon_cap_is_applied_and_snapshotted(
     coupon_user,
-    coupon_client,
     catalog,
     payment_settings,
-    identity_data,
     payment_type,
     maximum_discount,
     expected_discount,
@@ -1040,14 +1033,14 @@ def test_percent_coupon_cap_is_applied_and_snapshotted(
     CSACoupon.objects.filter(pk=coupon.pk).update(
         maximum_discount_amount=Decimal("1"), is_active=False
     )
-    request, _ = confirm_csa_payment_quote(quote_token=token, user=coupon_user)
+    request = confirm_csa_payment_quote(quote_token=token, user=coupon_user)
     assert request.coupon_snapshot == quote["coupon"]
     assert request.payments.get(installment_sequence=1).amount_due == Decimal(expected_initial)
 
 
 @pytest.mark.django_db
 def test_coupon_fixed_above_first_payment_is_rejected(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data
+    coupon_user, coupon_client, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="installment")
@@ -1055,11 +1048,7 @@ def test_coupon_fixed_above_first_payment_is_rejected(
     response = coupon_client.post(
         QUOTE_URL,
         {
-            **{
-                key: value
-                for key, value in quote_payload(package, option, plan).items()
-                if key != "identity_data"
-            },
+            **quote_payload(package, option, plan),
             "coupon_code": "tettrungthu2026",
         },
         format="json",
@@ -1084,7 +1073,7 @@ def test_coupon_fixed_above_first_payment_is_rejected(
     ],
 )
 def test_coupon_eligibility_errors(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data, changes, error_code
+    coupon_user, coupon_client, catalog, payment_settings, changes, error_code
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1106,11 +1095,7 @@ def test_coupon_eligibility_errors(
     response = coupon_client.post(
         QUOTE_URL,
         {
-            **{
-                key: value
-                for key, value in quote_payload(package, option, plan).items()
-                if key != "identity_data"
-            },
+            **quote_payload(package, option, plan),
             "coupon_code": coupon.code,
         },
         format="json",
@@ -1121,7 +1106,7 @@ def test_coupon_eligibility_errors(
 
 @pytest.mark.django_db
 def test_coupon_quote_retains_discount_after_live_coupon_change(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data
+    coupon_user, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="installment")
@@ -1134,14 +1119,14 @@ def test_coupon_quote_retains_discount_after_live_coupon_change(
         user=coupon_user,
     )
     CSACoupon.objects.filter(pk=coupon.pk).update(discount_value=Decimal("200000"), is_active=False)
-    item, _ = confirm_csa_payment_quote(quote_token=token, user=coupon_user)
+    item = confirm_csa_payment_quote(quote_token=token, user=coupon_user)
     assert item.coupon_snapshot == quote["coupon"]
     assert item.payments.get(installment_sequence=1).amount_due == Decimal("400000")
 
 
 @pytest.mark.django_db
 def test_malformed_signed_coupon_id_returns_stable_quote_error(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data
+    coupon_user, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1160,7 +1145,7 @@ def test_malformed_signed_coupon_id_returns_stable_quote_error(
 
 @pytest.mark.django_db
 def test_coupon_usage_checked_again_at_confirm_and_expired_quote_does_not_consume(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data
+    coupon_user, catalog, payment_settings
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1189,9 +1174,7 @@ def test_coupon_usage_checked_again_at_confirm_and_expired_quote_does_not_consum
 
 
 @pytest.mark.django_db
-def test_coupon_cannot_be_used_twice_by_same_uuid(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data
-):
+def test_coupon_cannot_be_used_twice_by_same_uuid(coupon_user, catalog, payment_settings):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
     coupon = make_coupon(value="100000", usage_limit=2)
@@ -1216,7 +1199,7 @@ def test_coupon_cannot_be_used_twice_by_same_uuid(
 
 @pytest.mark.django_db
 def test_coupon_without_catalog_payment_plan_uses_discounted_qr(
-    coupon_user, coupon_client, catalog, payment_settings, identity_data
+    coupon_user, catalog, payment_settings
 ):
     package, option = catalog
     coupon = make_coupon(value="100000")
@@ -1228,7 +1211,7 @@ def test_coupon_without_catalog_payment_plan_uses_discounted_qr(
     )
     assert quote["selection"]["plan"]["total_amount"] == "1200000"
     assert csa_payment_quote_payload(token, quote)["qr_payload"]["amount"] == "1100000"
-    item, _ = confirm_csa_payment_quote(quote_token=token, user=coupon_user)
+    item = confirm_csa_payment_quote(quote_token=token, user=coupon_user)
     assert item.amount_snapshot == 1200000
     assert item.payments.get().amount_due == Decimal("1100000")
 

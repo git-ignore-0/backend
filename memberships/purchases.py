@@ -330,7 +330,7 @@ def _require_available_purchase_slot(*, user, phone_e164, now, coupon_id=None):
 
 
 @transaction.atomic
-def _create_csa_purchase_request(
+def create_csa_purchase_request(
     *,
     package_id,
     price_option_id,
@@ -451,7 +451,11 @@ def _create_csa_purchase_request(
         with transaction.atomic():
             item.save(force_insert=True)
     except IntegrityError as error:
-        if _matching_purchase_requests(user=user, phone_e164=normalized_phone).filter(open_slot=True).exists():
+        if (
+            _matching_purchase_requests(user=user, phone_e164=normalized_phone)
+            .filter(open_slot=True)
+            .exists()
+        ):
             raise PurchaseRequestConflict(
                 "Phone already has an open CSA purchase request"
             ) from error
@@ -462,14 +466,6 @@ def _create_csa_purchase_request(
     except CSAPaymentError as error:
         raise CSAPurchaseError("Purchase payment schedule is invalid") from error
     return item
-
-
-def create_csa_purchase_request(**kwargs) -> CSAPurchaseRequest:
-    return _create_csa_purchase_request(**kwargs)
-
-
-def create_public_csa_purchase_request(**kwargs) -> CSAPurchaseRequest:
-    return _create_csa_purchase_request(**kwargs)
 
 
 def _purchase_identity_fingerprint(identity: dict) -> str:
@@ -919,7 +915,7 @@ def csa_payment_quote_payload(quote_token: str, quote: dict) -> dict:
 
 
 @transaction.atomic
-def confirm_csa_payment_quote(*, quote_token, user=None, now=None):
+def confirm_csa_payment_quote(*, quote_token, user=None, now=None) -> CSAPurchaseRequest:
     _require_authenticated_user(user)
     supplied_now = now
     now = now or timezone.now()
@@ -937,7 +933,7 @@ def confirm_csa_payment_quote(*, quote_token, user=None, now=None):
     if existing is not None:
         if existing.user_id != locked_user.pk:
             raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-        return existing, None
+        return existing
     identity = _purchase_identity_from_locked_user(locked_user, quote_version=quote["v"])
     user = locked_user
     if not hmac.compare_digest(
@@ -1067,8 +1063,12 @@ def confirm_csa_payment_quote(*, quote_token, user=None, now=None):
         if existing is not None:
             if existing.user_id != user.pk:
                 raise PaymentQuoteIdentityMismatch("Payment quote is unavailable") from error
-            return existing, None
-        if _matching_purchase_requests(user=user, phone_e164=identity["phone"]).filter(open_slot=True).exists():
+            return existing
+        if (
+            _matching_purchase_requests(user=user, phone_e164=identity["phone"])
+            .filter(open_slot=True)
+            .exists()
+        ):
             raise PurchaseRequestConflict(
                 "Phone already has an open CSA purchase request"
             ) from error
@@ -1084,7 +1084,7 @@ def confirm_csa_payment_quote(*, quote_token, user=None, now=None):
         raise CSAPurchaseError("Purchase payment schedule is invalid") from error
     if coupon is not None:
         consume_coupon(coupon=coupon, user=user, purchase_request=item)
-    return item, None
+    return item
 
 
 def confirm_csa_purchase_payment(*, request_id, user=None) -> CSAPurchaseRequest:
@@ -1101,26 +1101,29 @@ def confirm_csa_purchase_payment(*, request_id, user=None) -> CSAPurchaseRequest
             raise PurchaseConfirmationDenied("Purchase request is unavailable")
         expire_csa_purchase_request_if_due(request_id=item.pk)
         item.refresh_from_db()
-        if item.status == CSAPurchaseRequestStatus.EXPIRED:
-            raise PurchaseRequestExpired("Purchase request has expired")
-        if item.status != CSAPurchaseRequestStatus.PENDING:
-            raise PurchaseTransitionConflict("Purchase request is no longer pending")
+        expired = item.status == CSAPurchaseRequestStatus.EXPIRED
+        if not expired:
+            if item.status != CSAPurchaseRequestStatus.PENDING:
+                raise PurchaseTransitionConflict("Purchase request is no longer pending")
 
-        try:
-            ensure_csa_payment_schedule(request_id=item.pk)
-        except CSAPaymentError as error:
-            raise CSAPurchaseError("Purchase payment schedule is invalid") from error
-        first = CSAPurchasePayment.objects.select_for_update().get(
-            purchase_request=item, installment_sequence=1
-        )
-        if first.status == CSAPurchasePaymentStatus.PENDING:
-            first.status = CSAPurchasePaymentStatus.REPORTED
-            first.save(update_fields=["status", "updated_at"])
+            try:
+                ensure_csa_payment_schedule(request_id=item.pk)
+            except CSAPaymentError as error:
+                raise CSAPurchaseError("Purchase payment schedule is invalid") from error
+            first = CSAPurchasePayment.objects.select_for_update().get(
+                purchase_request=item, installment_sequence=1
+            )
+            if first.status == CSAPurchasePaymentStatus.PENDING:
+                first.status = CSAPurchasePaymentStatus.REPORTED
+                first.save(update_fields=["status", "updated_at"])
 
-        item.status = CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-        item.payment_confirmed_at = timezone.now()
-        item.save(update_fields=["status", "payment_confirmed_at", "updated_at"])
-        return item
+            item.status = CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
+            item.payment_confirmed_at = timezone.now()
+            item.save(update_fields=["status", "payment_confirmed_at", "updated_at"])
+            return item
+    # Returning an expired business error inside atomic would undo the expiry,
+    # slot/coupon release and audit. Authorization was checked before any write.
+    raise PurchaseRequestExpired("Purchase request has expired")
 
 
 def _audit_purchase_request(*, item, actor, action, **context):
@@ -1246,7 +1249,6 @@ def mark_csa_purchase_request_refunded(*, request_id, actor, note="") -> CSAPurc
 def approve_csa_purchase_request(
     *, request_id, start_date: date, actor
 ) -> tuple[CSAPurchaseRequest, Membership | None]:
-    expire_csa_purchase_request_if_due(request_id=request_id)
     storage = get_contract_pdf_storage()
     documents = None
     try:
@@ -1272,11 +1274,16 @@ def approve_csa_purchase_request(
                 item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
             except CSAPurchaseRequest.DoesNotExist as error:
                 raise PurchaseAdminNotFound("Purchase request does not exist") from error
-            if item.user_id != owner_id or locked_user is None:
+            if item.user_id != owner_id:
                 raise PurchaseAdminWorkflowConflict("Original purchaser ownership is unavailable")
-            if not locked_user.can_access_core():
-                raise AuthAccountInactive("The account cannot access Core")
             if item.status == CSAPurchaseRequestStatus.APPROVED and item.membership_id:
+                # Completed replay preserves even suspended/settled guest history.
+                # The original purchaser is never inferred from the beneficiary.
+                membership = Membership.objects.select_for_update().get(pk=item.membership_id)
+                if owner_id is not None and membership.user_id != owner_id:
+                    raise PurchaseAdminWorkflowConflict(
+                        "Approved purchase ownership is inconsistent"
+                    )
                 contract = (
                     CSAContract.objects.select_for_update()
                     .filter(purchase_request=item, membership_id=item.membership_id)
@@ -1297,99 +1304,108 @@ def approve_csa_purchase_request(
                     raise CSAContractPDFStorageError(
                         "Approved purchase request contract PDF storage is incomplete"
                     )
-                return item, item.membership
-            if item.status == CSAPurchaseRequestStatus.EXPIRED:
-                raise PurchaseRequestExpired("Purchase request has expired")
-            if item.status != CSAPurchaseRequestStatus.PAYMENT_CONFIRMED or item.membership_id:
-                raise PurchaseAdminWorkflowConflict(
-                    "Only a payment-confirmed request can be approved"
+                return item, membership
+            if locked_user is None:
+                raise PurchaseAdminWorkflowConflict("Original purchaser ownership is unavailable")
+            if not locked_user.can_access_core():
+                raise AuthAccountInactive("The account cannot access Core")
+            # Recheck after the owner/request waits. Expiry release is the final
+            # lock stage of this branch, and its error is raised after commit.
+            expire_csa_purchase_request_if_due(request_id=item.pk)
+            item.refresh_from_db()
+            expired = item.status == CSAPurchaseRequestStatus.EXPIRED
+            if not expired:
+                if item.status != CSAPurchaseRequestStatus.PAYMENT_CONFIRMED or item.membership_id:
+                    raise PurchaseAdminWorkflowConflict(
+                        "Only a payment-confirmed request can be approved"
+                    )
+                existing_memberships = list(
+                    Membership.objects.select_for_update()
+                    .filter(user=locked_user)
+                    .exclude(status=MembershipStatus.REVOKED)
+                    .order_by("start_date", "id")
                 )
-
-            existing_memberships = list(
-                Membership.objects.select_for_update()
-                .filter(user=locked_user)
-                .exclude(status=MembershipStatus.REVOKED)
-                .order_by("start_date", "id")
-            )
-            proposed_end = add_months(start_date, item.duration_months_snapshot)
-            if any(
-                membership.start_date < proposed_end and membership.end_date > start_date
-                for membership in existing_memberships
-            ):
-                raise MembershipOverlap("Membership dates overlap an existing membership")
-            today = timezone.localdate()
-            next_valid_start = max(
-                [
-                    today,
-                    *(
-                        membership.end_date
-                        for membership in existing_memberships
-                        if membership.end_date > today
-                    ),
-                ]
-            )
-            if start_date < next_valid_start:
-                raise PurchaseStartDateInvalid(
-                    "Start date is before the next available user date"
+                proposed_end = add_months(start_date, item.duration_months_snapshot)
+                if any(
+                    membership.start_date < proposed_end and membership.end_date > start_date
+                    for membership in existing_memberships
+                ):
+                    raise MembershipOverlap("Membership dates overlap an existing membership")
+                today = timezone.localdate()
+                next_valid_start = max(
+                    [
+                        today,
+                        *(
+                            membership.end_date
+                            for membership in existing_memberships
+                            if membership.end_date > today
+                        ),
+                    ]
                 )
+                if start_date < next_valid_start:
+                    raise PurchaseStartDateInvalid(
+                        "Start date is before the next available user date"
+                    )
 
-            ensure_csa_payment_schedule(request_id=item.pk)
+                ensure_csa_payment_schedule(request_id=item.pk)
 
-            membership = assign_membership(
-                user_id=locked_user.pk,
-                package_id=item.package_id,
-                price_option_id=item.price_option_id,
-                start_date=start_date,
-                farmbrite_order_reference=item.request_code,
-                actor=actor,
-                purchase_request=item,
-            )
-            item.membership = membership
-            item.status = CSAPurchaseRequestStatus.APPROVED
-            item.approved_by = actor
-            item.approved_at = timezone.now()
-            item.save(
-                update_fields=[
-                    "membership",
-                    "status",
-                    "approved_by",
-                    "approved_at",
-                    "updated_at",
-                ]
-            )
-            set_csa_payment_due_dates(request_id=item.pk, start_date=start_date)
-            first = CSAPurchasePayment.objects.select_for_update().get(
-                purchase_request=item, installment_sequence=1
-            )
-            confirm_locked_csa_payment(payment=first, amount_paid=first.amount_due, actor=actor)
-            from memberships.services import ensure_due_cycles
+                membership = assign_membership(
+                    user_id=locked_user.pk,
+                    package_id=item.package_id,
+                    price_option_id=item.price_option_id,
+                    start_date=start_date,
+                    farmbrite_order_reference=item.request_code,
+                    actor=actor,
+                    purchase_request=item,
+                )
+                item.membership = membership
+                item.status = CSAPurchaseRequestStatus.APPROVED
+                item.approved_by = actor
+                item.approved_at = timezone.now()
+                item.save(
+                    update_fields=[
+                        "membership",
+                        "status",
+                        "approved_by",
+                        "approved_at",
+                        "updated_at",
+                    ]
+                )
+                set_csa_payment_due_dates(request_id=item.pk, start_date=start_date)
+                first = CSAPurchasePayment.objects.select_for_update().get(
+                    purchase_request=item, installment_sequence=1
+                )
+                confirm_locked_csa_payment(payment=first, amount_paid=first.amount_due, actor=actor)
+                from memberships.services import ensure_due_cycles
 
-            ensure_due_cycles(membership)
-            snapshot = build_online_contract_snapshot(
-                purchase_request=item,
-                membership=membership,
-            )
-            contract = create_online_contract(
-                membership_id=membership.pk,
-                purchase_request_id=item.pk,
-                snapshot=snapshot,
-            )
-            _audit_purchase_request(
-                item=item,
-                actor=actor,
-                action="approved",
-                user_id=str(locked_user.pk),
-                membership_id=str(membership.pk),
-                contract_id=str(contract.pk),
-                contract_reference_code=contract.reference_code,
-                start_date=start_date.isoformat(),
-            )
-            _version, documents = issue_contract_version(
-                contract_id=contract.pk,
-                reason=CSAContractVersionReason.ISSUED,
-                actor=actor,
-                storage=storage,
-            )
+                ensure_due_cycles(membership)
+                snapshot = build_online_contract_snapshot(
+                    purchase_request=item,
+                    membership=membership,
+                )
+                contract = create_online_contract(
+                    membership_id=membership.pk,
+                    purchase_request_id=item.pk,
+                    snapshot=snapshot,
+                )
+                _audit_purchase_request(
+                    item=item,
+                    actor=actor,
+                    action="approved",
+                    user_id=str(locked_user.pk),
+                    membership_id=str(membership.pk),
+                    contract_id=str(contract.pk),
+                    contract_reference_code=contract.reference_code,
+                    start_date=start_date.isoformat(),
+                )
+                _version, documents = issue_contract_version(
+                    contract_id=contract.pk,
+                    reason=CSAContractVersionReason.ISSUED,
+                    actor=actor,
+                    storage=storage,
+                )
+        if expired:
+            raise PurchaseRequestExpired("Purchase request has expired")
         return item, membership
     except Exception:
         if documents is not None:

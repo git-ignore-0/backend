@@ -23,11 +23,12 @@ from memberships.models import (
     MembershipPackagePriceOption,
     QuotaPolicy,
 )
-from tests.csa_user_helpers import purchase_client, purchase_user  # noqa: F401
+from tests.csa_user_helpers import purchase_client as purchase_client
+from tests.csa_user_helpers import purchase_user as purchase_user
 
 from memberships.purchases import (
     PurchaseRequestConflict,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     update_membership_payment_settings,
 )
 from memberships.terms import (
@@ -881,7 +882,7 @@ def test_concurrent_create_cannot_create_two_open_requests(purchase_user, packag
         close_old_connections()
         try:
             barrier.wait()
-            create_public_csa_purchase_request(
+            create_csa_purchase_request(
                 user=purchase_user,
                 package_id=package.pk,
                 price_option_id=option.pk,

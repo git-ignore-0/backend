@@ -53,7 +53,7 @@ from memberships.purchases import (
     confirm_csa_payment_quote,
     confirm_csa_purchase_payment,
     create_csa_payment_quote,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     update_membership_payment_settings,
 )
 from memberships.services import (
@@ -117,7 +117,7 @@ def catalog():
 @pytest.fixture
 def purchase_request(catalog):
     package, option, plan = catalog
-    return create_public_csa_purchase_request(
+    return create_csa_purchase_request(
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=plan.pk,
@@ -177,7 +177,7 @@ def test_legacy_request_materializes_one_payment_only_when_confirmed(catalog, ac
     package, option, plan = catalog
     plan.is_active = False
     plan.save(update_fields=["is_active"])
-    item = create_public_csa_purchase_request(
+    item = create_csa_purchase_request(
         package_id=package.pk,
         price_option_id=option.pk,
         user=create_csa_user(name="Buyer", phone="0912345678", address="12 Main Street"),
@@ -212,7 +212,7 @@ def test_full_plan_approval_confirms_single_payment(catalog, active_user):
         amount=Decimal("5700000"),
         cycle_count=6,
     )
-    item = create_public_csa_purchase_request(
+    item = create_csa_purchase_request(
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=full_plan.pk,
@@ -284,7 +284,7 @@ def test_existing_installment_coupon_request_approves_and_versions_snapshot(cata
         coupon_code=coupon.code,
         user=user,
     )
-    item, _unused = confirm_csa_payment_quote(
+    item = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )
@@ -406,7 +406,7 @@ def test_installment_coupon_snapshot_total_or_cycles_mismatch_blocks_approval(
         coupon_code=coupon.code,
         user=user,
     )
-    item, _unused = confirm_csa_payment_quote(
+    item = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )

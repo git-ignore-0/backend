@@ -16,6 +16,7 @@ from rest_framework.test import APIClient
 from commerce.models import ShippingAddress, ShippingArea
 from identity.locks import lock_user_for_shared_read
 from identity.models import AccountStatus, AuditLog, User
+from identity.services import transition_account
 from members.models import MemberProfile
 from memberships.models import (
     CSAContract,
@@ -36,20 +37,19 @@ from memberships.models import (
     Product,
     QuotaPolicy,
 )
-from tests.csa_user_helpers import make_csa_user
-
 from memberships.purchases import (
     PurchaseAdminWorkflowConflict,
     approve_csa_purchase_request,
     confirm_csa_payment_quote,
     create_csa_payment_quote,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     mark_csa_purchase_request_refunded,
     reject_csa_purchase_request,
     update_membership_payment_settings,
 )
 from memberships.services import MembershipError, assign_membership
 from memberships.views import csa_purchase_admin_queryset
+from tests.csa_user_helpers import make_csa_user
 
 LIST_URL = "/api/v1/admin/csa-purchase-requests"
 TEST_BANK = {
@@ -133,8 +133,14 @@ def request_factory(package_and_option, payment_settings):
         payment_plan_id=None,
     ):
         if user is None:
-            user = make_csa_user(phone=phone, name=name, province_code=province_code, ward_code=ward_code, address=address)
-        item = create_public_csa_purchase_request(
+            user = make_csa_user(
+                phone=phone,
+                name=name,
+                province_code=province_code,
+                ward_code=ward_code,
+                address=address,
+            )
+        item = create_csa_purchase_request(
             package_id=package.pk,
             price_option_id=option.pk,
             payment_plan_id=payment_plan_id,
@@ -215,7 +221,7 @@ def confirmed_coupon_request(
         coupon_code=coupon.code,
         user=user,
     )
-    item, _guest_token = confirm_csa_payment_quote(
+    item = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )
@@ -670,10 +676,11 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
         coupon_code=coupon.code,
         user=user,
     )
-    item, _guest_token = confirm_csa_payment_quote(
+    item = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )
+    item.refresh_from_db()
     identity_snapshot = (
         item.name_snapshot,
         item.phone_e164,
@@ -683,6 +690,7 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
     assert item.payment_plan_id is None
     assert item.payment_installments_snapshot is None
     assert item.amount_snapshot == 1_635_000
+    assert item.customer_payable_total_snapshot == Decimal("1471500")
     assert item.payments.get().amount_due == Decimal("1471500")
     coupon.refresh_from_db()
     assert coupon.used_count == 1
@@ -705,6 +713,7 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
     version = contract.current_version
     assert payment.status == CSAPurchasePaymentStatus.CONFIRMED
     assert payment.amount_paid == Decimal("1471500")
+    assert item.customer_payable_total_snapshot == Decimal("1471500")
     assert item.membership.duration_months_snapshot == 1
     assert contract.amount_snapshot == 1_635_000
     assert version.amount_snapshot == Decimal("1635000")
@@ -768,6 +777,8 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
         format="json",
     )
     assert replay.status_code == 200
+    item.refresh_from_db()
+    assert item.customer_payable_total_snapshot == Decimal("1471500")
     coupon.refresh_from_db()
     assert coupon.used_count == 1
     assert Membership.objects.count() == 1
@@ -796,8 +807,10 @@ def test_zero_payable_coupon_approves_versions_pdfs_and_replays(
         discount_value=discount_value,
         code=f"ZERO{discount_type.upper()}",
     )
+    item.refresh_from_db()
     payment = item.payments.get()
     assert item.amount_snapshot == 1_200_000
+    assert item.customer_payable_total_snapshot == 0
     assert payment.amount_due == 0
     assert payment.coupon_zero_amount is True
 
@@ -815,6 +828,7 @@ def test_zero_payable_coupon_approves_versions_pdfs_and_replays(
     version = contract.current_version
     assert payment.status == CSAPurchasePaymentStatus.CONFIRMED
     assert payment.amount_paid == 0
+    assert item.customer_payable_total_snapshot == 0
     assert version.amount_snapshot == Decimal("1200000")
     assert version.total_payment_amount == 0
     assert version.paid_amount == 0
@@ -864,6 +878,8 @@ def test_zero_payable_coupon_approves_versions_pdfs_and_replays(
         format="json",
     )
     assert replay.status_code == 200
+    item.refresh_from_db()
+    assert item.customer_payable_total_snapshot == 0
     coupon.refresh_from_db()
     assert coupon.used_count == 1
     assert Membership.objects.count() == 1
@@ -1093,7 +1109,7 @@ def test_coupon_snapshot_mismatch_is_rejected_without_partial_approval(
         coupon_code=coupon.code,
         user=user,
     )
-    item, _guest_token = confirm_csa_payment_quote(
+    item = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )
@@ -1207,6 +1223,8 @@ def test_approve_rolls_back_when_membership_creation_fails(
     admin_api, request_factory, monkeypatch
 ):
     item = request_factory()
+    initial_request = type(item).objects.filter(pk=item.pk).values().get()
+    initial_payments = list(item.payments.order_by("pk").values())
 
     def fail_assignment(**_kwargs):
         raise MembershipError("Simulated assignment failure")
@@ -1223,12 +1241,17 @@ def test_approve_rolls_back_when_membership_creation_fails(
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
     assert item.membership is None
     assert not Membership.objects.exists()
+    assert not CSAContractVersion.objects.exists()
+    assert type(item).objects.filter(pk=item.pk).values().get() == initial_request
+    assert list(item.payments.order_by("pk").values()) == initial_payments
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
 def test_approve_rolls_back_when_contract_creation_fails(admin_api, request_factory, monkeypatch):
     item = request_factory()
+    initial_request = type(item).objects.filter(pk=item.pk).values().get()
+    initial_payments = list(item.payments.order_by("pk").values())
 
     def fail_contract(**_kwargs):
         from memberships.contracts import CSAContractSnapshotInvalid
@@ -1248,12 +1271,17 @@ def test_approve_rolls_back_when_contract_creation_fails(admin_api, request_fact
     assert item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
+    assert not CSAContractVersion.objects.exists()
+    assert type(item).objects.filter(pk=item.pk).values().get() == initial_request
+    assert list(item.payments.order_by("pk").values()) == initial_payments
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
 @pytest.mark.django_db
 def test_approve_rolls_back_when_pdf_generation_fails(admin_api, request_factory, monkeypatch):
     item = request_factory()
+    initial_request = type(item).objects.filter(pk=item.pk).values().get()
+    initial_payments = list(item.payments.order_by("pk").values())
 
     def fail_pdf(*_args, **_kwargs):
         from memberships.contract_pdfs import CSAContractPDFStorageError
@@ -1273,6 +1301,9 @@ def test_approve_rolls_back_when_pdf_generation_fails(admin_api, request_factory
     assert item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
+    assert not CSAContractVersion.objects.exists()
+    assert type(item).objects.filter(pk=item.pk).values().get() == initial_request
+    assert list(item.payments.order_by("pk").values()) == initial_payments
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
 
@@ -1435,12 +1466,41 @@ def test_approval_keeps_original_user_and_immutable_contract_identity(admin_api,
 
 
 @pytest.mark.django_db
-def test_approval_rejects_ineligible_original_purchaser(admin_api, request_factory):
+def test_approval_rejects_ineligible_original_purchaser(
+    admin_api, request_factory, monkeypatch, settings
+):
     item = request_factory()
-    User.objects.filter(pk=item.user_id).update(status=AccountStatus.SUSPENDED)
-    response = admin_api.post(request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json")
+    owner = transition_account(item.user, AccountStatus.SUSPENDED)
+    initial_user = User.objects.filter(pk=owner.pk).values().get()
+    initial_request = type(item).objects.filter(pk=item.pk).values().get()
+    initial_payments = list(item.payments.order_by("pk").values())
+    initial_audits = list(AuditLog.objects.order_by("pk").values())
+
+    def unexpected_issuance(*_args, **_kwargs):
+        pytest.fail("An ineligible purchase must not issue a contract or PDF")
+
+    monkeypatch.setattr("memberships.purchases.create_online_contract", unexpected_issuance)
+    monkeypatch.setattr("memberships.purchases.issue_contract_version", unexpected_issuance)
+    response = admin_api.post(
+        request_url(item, "approve"),
+        {"start_date": str(timezone.localdate())},
+        format="json",
+    )
+
     assert response.status_code == 403
+    assert response.json()["errors"] == [{"code": "account_inactive"}]
     assert not Membership.objects.exists()
+    assert not CSAContract.objects.exists()
+    assert not CSAContractVersion.objects.exists()
+    assert type(item).objects.filter(pk=item.pk).values().get() == initial_request
+    assert list(item.payments.order_by("pk").values()) == initial_payments
+    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
+    assert User.objects.filter(pk=owner.pk).values().get() == initial_user
+    owner.refresh_from_db()
+    assert owner.status == AccountStatus.SUSPENDED
+    assert owner.is_active is False
+    storage_root = settings.CSA_CONTRACT_PRIVATE_STORAGE_ROOT
+    assert not storage_root.exists() or not any(storage_root.rglob("*.pdf"))
 
 
 @pytest.mark.django_db

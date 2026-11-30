@@ -8,10 +8,12 @@ from allauth.account.models import EmailAddress
 from django.contrib.auth import HASH_SESSION_KEY
 from django.db import IntegrityError
 from django.urls import reverse
+from oauth2_provider.models import AccessToken, Grant
 
 from identity.forms import CoreSignupForm, PASSWORD_LOGIN_SESSION_KEY
 from identity.models import IdentityEvent, User
 from referrals.models import Referral
+from tests.test_oauth_contract import authorization_request, exchange
 
 pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures("isolated_auth_rate_limits")]
 PASSWORD = "StrongPassword12"
@@ -29,14 +31,9 @@ def public_application(oauth_application, settings):
 def continuation(application, **overrides):
     return reverse("authorize") + "?" + urlencode(
         {
-            "client_id": application.client_id,
+            **authorization_request(application),
             "redirect_uri": application.redirect_uris.split()[0],
-            "response_type": "code",
-            "scope": "profile email",
             "state": "original-state",
-            "code_challenge": "a" * 43,
-            "code_challenge_method": "S256",
-            "ui_locales": "en",
             "screen_hint": "signup",
             **overrides,
         }
@@ -100,6 +97,52 @@ def test_public_signup_logs_in_new_identity_and_preserves_oauth_once(
             template.name for template in resumed.templates
         ]
         assert "You can sign in to continue." not in resumed.content.decode()
+        authorization_data = {key: values[0] for key, values in query.items()}
+        authorized = client.post(
+            reverse("authorize"), {**authorization_data, "allow": "Authorize"}
+        )
+        assert authorized.status_code == 302
+        callback = urlsplit(authorized.url)
+        assert (callback.scheme, callback.netloc, callback.path) == (
+            "https", "public.example.com", "/api/auth/callback",
+        )
+        callback_query = parse_qs(callback.query)
+        assert callback_query["state"] == ["original-state"]
+        code = callback_query["code"][0]
+        grant = Grant.objects.get(code=code, application=public_application)
+        assert grant.user_id == user.pk
+        assert user.pk != public_application.user_id
+        rejected = exchange(client, public_application, code, code_verifier="b" * 64)
+        assert rejected.status_code == 400
+        assert rejected.json()["error"] == "invalid_grant"
+        assert not AccessToken.objects.filter(user=user).exists()
+        token_response = exchange(client, public_application, code)
+        assert token_response.status_code == 200
+        tokens = token_response.json()
+        assert set(tokens["scope"].split()) == {"profile", "email"}
+        token = AccessToken.objects.get(token=tokens["access_token"])
+        assert token.user_id == user.pk
+        assert token.application_id == public_application.pk
+        assert client.get("/api/v1/me").status_code == 401
+        profile = client.get(
+            "/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {tokens['access_token']}"
+        )
+        assert profile.status_code == 200
+        assert profile.json()["data"] == {
+            "sub": str(user.pk),
+            "name": user.name,
+            "email": email or None,
+            "email_verified": False,
+            "login_phone_number": "+84901234567",
+            "locale": user.locale,
+            "status": "active",
+            "roles": [],
+            "phone_number": "+84901234567",
+            "date_of_birth": None,
+        }
+        assert client.session["_auth_user_id"] == str(user.pk)
+        assert PASSWORD_LOGIN_SESSION_KEY not in client.session
+        assert signed_up == logged_in == [user.pk]
     finally:
         signals.user_signed_up.disconnect(on_signup)
         signals.user_logged_in.disconnect(on_login)

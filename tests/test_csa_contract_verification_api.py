@@ -23,7 +23,7 @@ from memberships.models import (
     Product,
     QuotaPolicy,
 )
-from memberships.purchases import create_public_csa_purchase_request
+from memberships.purchases import create_csa_purchase_request
 from memberships.services import assign_membership_with_contract
 
 VERIFY_URL = "/api/v1/public/csa-contracts/verify"
@@ -191,7 +191,7 @@ def test_purchase_request_codes_are_never_verified_as_contracts(
     request_status, contract_setup, active_user
 ):
     _contract, package, option = contract_setup
-    item = create_public_csa_purchase_request(
+    item = create_csa_purchase_request(
         user=prepare_csa_user(active_user),
         package_id=package.pk,
         price_option_id=option.pk,

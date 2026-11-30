@@ -11,15 +11,26 @@ from config.phones import normalize_vietnam_phone
 from identity.models import AccountStatus, User
 
 
-def make_csa_user(*, phone="0912345678", name="Nguyễn Văn An", province_code="66", ward_code="22015", address="Số 12, ngõ 5"):
+def make_csa_user(
+    *,
+    phone="0912345678",
+    name="Nguyễn Văn An",
+    province_code="66",
+    ward_code="22015",
+    address="Số 12, ngõ 5",
+):
+    """Create a distinct owner; callers must pass existing Users explicitly."""
     phone = normalize_vietnam_phone(phone)
-    user, _ = User.objects.get_or_create(
+    user = User.objects.create_user(
         login_phone_number=phone,
-        defaults={"name": name, "status": AccountStatus.ACTIVE},
+        name=name,
+        status=AccountStatus.ACTIVE,
     )
-    ShippingAddress.objects.get_or_create(
+    ShippingAddress.objects.create(
         user=user,
-        defaults={"province_code": province_code, "ward_code": ward_code, "address": address},
+        province_code=province_code,
+        ward_code=ward_code,
+        address=address,
     )
     return user
 
@@ -32,8 +43,11 @@ def purchase_user(db):
 @pytest.fixture
 def purchase_client(purchase_user, access_token):
     purchaser_token = AccessToken.objects.create(
-        user=purchase_user, application=access_token.application,
-        token=secrets.token_urlsafe(32), expires=access_token.expires, scope="profile email",
+        user=purchase_user,
+        application=access_token.application,
+        token=secrets.token_urlsafe(32),
+        expires=access_token.expires,
+        scope="profile email",
     )
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {purchaser_token.token}")

@@ -28,7 +28,7 @@ from memberships.models import (
 )
 from memberships.purchases import (
     approve_csa_purchase_request,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     reject_csa_purchase_request,
 )
 from memberships.services import revoke_membership
@@ -103,7 +103,7 @@ def request_factory(package_and_option, payment_settings):
 
     def create(*, phone="0912345678", status=CSAPurchaseRequestStatus.PENDING):
         user = create_csa_user(name="Tracked buyer", phone=phone, address="12 Orchard Road")
-        item = create_public_csa_purchase_request(
+        item = create_csa_purchase_request(
             package_id=package.pk,
             price_option_id=option.pk,
             user=user,

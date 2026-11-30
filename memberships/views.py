@@ -91,7 +91,7 @@ from memberships.payments import (
     csa_payment_schedule_payload,
     reject_csa_payment,
 )
-from memberships.permissions import HasMembershipSelfScopes
+from memberships.permissions import HasMembershipSelfScopes, MembershipSelfScopeDenied
 from memberships.purchases import (
     AuthAccountInactive,
     CSAPurchaseError,
@@ -117,7 +117,7 @@ from memberships.purchases import (
     confirm_csa_payment_quote,
     confirm_csa_purchase_payment,
     create_csa_payment_quote,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     csa_payment_quote_payload,
     mark_csa_purchase_request_refunded,
     preview_csa_voucher,
@@ -1099,8 +1099,21 @@ class CSAVoucherPreviewView(APIView):
         return no_store(Response({"data": result}))
 
 
-class PublicCSAPaymentQuoteView(APIView):
+class CSAPaymentQuoteAPIView(APIView):
     permission_classes = [HasMembershipSelfScopes]
+
+    def handle_exception(self, exc):
+        response = super().handle_exception(exc)
+        if isinstance(exc, MembershipSelfScopeDenied):
+            response.data = {"errors": [{"code": "insufficient_scope"}]}
+            response["WWW-Authenticate"] = (
+                'Bearer error="insufficient_scope", scope="profile email"'
+            )
+            return no_store(response)
+        return response
+
+
+class PublicCSAPaymentQuoteView(CSAPaymentQuoteAPIView):
     throttle_classes = [CSAPaymentQuoteCreateThrottle]
 
     def post(self, request):
@@ -1132,8 +1145,7 @@ class PublicCSAPaymentQuoteView(APIView):
         return no_store(Response({"data": csa_payment_quote_payload(quote_token, quote)}))
 
 
-class PublicCSAPaymentQuoteConfirmView(APIView):
-    permission_classes = [HasMembershipSelfScopes]
+class PublicCSAPaymentQuoteConfirmView(CSAPaymentQuoteAPIView):
     throttle_classes = [CSAPaymentQuoteConfirmThrottle]
 
     def post(self, request):
@@ -1145,7 +1157,7 @@ class PublicCSAPaymentQuoteConfirmView(APIView):
                 fields=serializer.errors,
             )
         try:
-            item, _ = confirm_csa_payment_quote(
+            item = confirm_csa_payment_quote(
                 quote_token=serializer.validated_data["quote_token"],
                 user=user,
             )
@@ -1190,7 +1202,7 @@ class PublicCSAPurchaseRequestCreateView(APIView):
             "terms_acceptance_user_agent": request.META.get("HTTP_USER_AGENT") or None,
         }
         try:
-            item = create_public_csa_purchase_request(user=user, **purchase_data)
+            item = create_csa_purchase_request(user=user, **purchase_data)
         except CSAPurchaseError as error:
             return csa_purchase_error(error)
         return no_store(
