@@ -581,8 +581,7 @@ def test_ended_extension_summary_agrees_with_scoped_history_before_and_after_ref
         "user_id=%20",
         "user_id=invalid",
         "user_id=&user_id=",
-        "user_id=00000000-0000-0000-0000-000000000001"
-        "&user_id=00000000-0000-0000-0000-000000000002",
+        "user_id=00000000-0000-0000-0000-000000000001&user_id=00000000-0000-0000-0000-000000000002",
     ],
 )
 @pytest.mark.parametrize("endpoint", [ORDERS, MEMBERSHIPS])
