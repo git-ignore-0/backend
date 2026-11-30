@@ -7,14 +7,17 @@ import pytest
 from django.contrib.auth.hashers import check_password, make_password
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from django.utils import timezone
 
-from tests.test_user_csa_unification_migration import OLD, legacy_membership, legacy_purchase
-from tests.test_user_csa_unification_preflight import (
-    _legacy_contract_history,
-    _legacy_quota_reservation,
-    _legacy_selection,
-    _legacy_store_order,
+from tests.historical_csa_helpers import (
+    legacy_cancel_order,
+    legacy_membership,
+    legacy_selection,
+    legacy_store_history,
 )
+from tests.test_store_orders import store_product as store_product
+from tests.test_user_csa_unification_migration import OLD, legacy_purchase
+from tests.test_user_csa_unification_preflight import _legacy_contract_history
 
 
 def snapshot(apps, label):
@@ -22,7 +25,11 @@ def snapshot(apps, label):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_schema_reverse):
+def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(
+    empty_user_csa_schema_reverse, store_product, monkeypatch
+):
+    clock = timezone.now().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
@@ -41,6 +48,7 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
             is_active=True,
             is_staff=True,
             session_auth_version=7,
+            date_joined=datetime(2025, 12, 1, tzinfo=UTC),
         )
         suspended = User.objects.create(
             name="Suspended referrer",
@@ -51,6 +59,7 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
             is_active=False,
             is_superuser=True,
             session_auth_version=11,
+            date_joined=datetime(2025, 12, 1, tzinfo=UTC),
         )
         for user, verified in ((owner, True), (suspended, False)):
             apps.get_model("account", "EmailAddress").objects.create(
@@ -77,9 +86,6 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
         owner.groups.add(group)
         suspended.user_permissions.add(permission)
         note = "  Ghi chú gốc\nGiữ nguyên dấu và khoảng trắng  "
-        customer = apps.get_model("memberships", "CSACustomer").objects.create(
-            user=owner, name="Legacy contact", note=note, address="Legacy noncanonical address"
-        )
         apps.get_model("commerce", "ShippingAddress").objects.create(
             user=owner,
             recipient_name="Canonical recipient",
@@ -88,9 +94,20 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
             ward_code="22015",
             address="Canonical address must survive",
         )
-        member = legacy_membership(apps, customer)
+        member, quota = legacy_membership(
+            apps, user=owner, product=store_product, monthly_price_vnd=100_000
+        )
+        apps.get_model("memberships", "CSACustomer").objects.filter(pk=member.customer_id).update(
+            note=note
+        )
+        customer = member.customer
+        # Eight granted units cover two committed usages plus an independent hold.
+        type(quota).objects.filter(pk=quota.pk).update(granted_units=8, remaining_units=8)
+        quota.product_snapshot.quota_units_per_cycle = 8
+        quota.product_snapshot.save(update_fields=["quota_units_per_cycle"])
         guest = legacy_purchase(apps, member, customer=customer)
         contract, version = _legacy_contract_history(apps, member, guest, confirmed_by=owner)
+        assert member.total_price_vnd_snapshot == guest.amount_snapshot == contract.amount_snapshot
         apps.get_model("memberships", "CSAContract").objects.filter(pk=contract.pk).update(
             pdf_vi_storage_key="contracts/current-vi.pdf",
             pdf_en_storage_key="contracts/current-en.pdf",
@@ -102,7 +119,7 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
             original_pdf_en_sha256="f" * 64,
             pdf_generated_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
-        now = datetime(2026, 1, 12, tzinfo=UTC)
+        now = timezone.now().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         refunded = legacy_purchase(
             apps, member, user=owner, customer=customer, status="rejected", phone="+84902345678"
         )
@@ -116,36 +133,58 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
             refund_marked_by=owner,
             refund_note="Historical refund proof",
         )
-        order = _legacy_store_order(apps, owner)
-        reservation = _legacy_quota_reservation(apps, member, order)
-        selection = _legacy_selection(apps, member, order)
-        usage = apps.get_model("memberships", "MembershipUsageOrder").objects.create(
+        order, _ = legacy_store_history(apps, user=owner, product=store_product, quota=quota)
+        apps.get_model("commerce", "Product").objects.filter(pk=store_product.pk).update(
+            csa_quota_cost=1
+        )
+        applied = legacy_selection(apps, membership=member, quota=quota, product=store_product)
+        legacy_store_history(
+            apps,
+            user=owner,
+            product=store_product,
+            quota=quota,
+            native_selection=applied,
+        )
+        reversed_selection = legacy_selection(
+            apps,
             membership=member,
-            customer=customer,
-            store_order=order,
-            csa_selection=selection,
-            idempotency_key=uuid4(),
-            created_by=owner,
-            status="reversed",
-            reversed_at=now,
-            note="Historical quota reversal",
+            quota=quota,
+            product=store_product,
+            sequence=2,
         )
-        apps.get_model("memberships", "CSASelection").objects.filter(pk=selection.pk).update(
-            current_usage=usage
+        reversed_order, _ = legacy_store_history(
+            apps,
+            user=owner,
+            product=store_product,
+            quota=quota,
+            native_selection=reversed_selection,
         )
-        quota = reservation.cycle_quota
-        line = apps.get_model("memberships", "MembershipUsageLine").objects.create(
-            order=usage, product_snapshot=quota.product_snapshot, units="1.25"
+        reversed_usage = legacy_cancel_order(
+            apps,
+            order=reversed_order,
+            actor=owner,
+            reason="Historical quota reversal",
         )
-        apps.get_model("memberships", "MembershipUsageAllocation").objects.create(
-            line=line, cycle_quota=quota, units="1.25"
+        held = legacy_selection(
+            apps,
+            membership=member,
+            quota=quota,
+            product=store_product,
+            sequence=3,
         )
-        apps.get_model("memberships", "MembershipUsageReversal").objects.create(
-            order=usage, actor=owner, reason="Historical reversal proof"
-        )
-        apps.get_model("memberships", "CSAQuotaHold").objects.create(
-            selection=selection, cycle_quota=quota, units="0.75"
-        )
+        applied.refresh_from_db()
+        reversed_selection.refresh_from_db()
+        quota.refresh_from_db()
+        assert applied.current_usage.status == "applied"
+        assert applied.current_usage.membership_id == member.pk
+        assert reversed_selection.state == "cancelled"
+        assert reversed_selection.current_usage_id is None
+        assert reversed_usage.reversal.reason == "Historical quota reversal"
+        assert held.state == "selecting" and held.quota_holds.get().units == 2
+        assert held.stock_holds.get().quantity == held.lines.get().quantity == 2
+        assert quota.remaining_units == 4
+        from farms.migrations._lifecycle_preflight import validate_lifecycle_preflight
+
         coupon = apps.get_model("memberships", "CSACoupon").objects.create(
             code="HISTORY",
             application_scope="both",
@@ -183,21 +222,45 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
                 actor=owner,
                 manual_idempotency_key=uuid4(),
             )
-        # Snapshot every populated concrete table, including authorization through
-        # tables and identity events. Only the four approved cutover shapes vary.
-        labels = [
-            model._meta.label
-            for model in apps.get_models(include_auto_created=True)
-            if model._meta.managed and snapshot(apps, model._meta.label)
+        validate_lifecycle_preflight(apps, connection, now=now)
+        connection.check_constraints()
+        # Include empty tables and authorization through tables. Each table is
+        # read once per side; only the explicitly approved cutover shapes vary.
+        models = [
+            model for model in apps.get_models(include_auto_created=True) if model._meta.managed
         ]
-        before = {label: snapshot(apps, label) for label in labels}
+        before = {model._meta.label: snapshot(apps, model._meta.label) for model in models}
+        business_apps = {
+            "identity",
+            "members",
+            "memberships",
+            "commerce",
+            "farms",
+            "referrals",
+            "content",
+        }
+        empty_business = {
+            model._meta.label
+            for model in models
+            if model._meta.app_label in business_apps and not before[model._meta.label]
+        }
+        assert "identity.AuditLog" in empty_business
+        assert any(before.values()) and empty_business
         assert guest.user_id is None
         assert before["memberships.CSAContractVersion"][0]["id"] == version.pk
         MigrationExecutor(connection).migrate(latest)
         final = (
             MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         )
-        for label in labels:
+        final_labels = {
+            model._meta.label
+            for model in final.get_models(include_auto_created=True)
+            if model._meta.managed
+        }
+        assert final_labels == set(before) - {"memberships.CSACustomer"}
+        after = {label: snapshot(final, label) for label in sorted(final_labels)}
+        assert all(after[label] == [] for label in empty_business)
+        for label in before:
             if label == "memberships.CSACustomer":
                 continue
             expected = before[label]
@@ -222,7 +285,11 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(empty_user_csa_sc
                     }
                     for row in expected
                 ]
-            assert snapshot(final, label) == expected, label
+            assert after[label] == expected, label
+        from farms.preflight import validate_lifecycle_preflight as validate_current
+
+        validate_current(final, connection, now=now)
+        connection.check_constraints()
         with pytest.raises(LookupError):
             final.get_model("memberships", "CSACustomer")
         FinalUser = final.get_model("identity", "User")

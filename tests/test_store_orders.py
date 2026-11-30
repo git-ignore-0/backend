@@ -2705,20 +2705,20 @@ def legacy_store_usage_history(
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    executor.migrate([("memberships", "0045_farm_stock_assignment")])
-    historical = (
-        MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
-    )
-    member, quota = legacy_membership(historical, user=active_user, product=store_product)
-    order, _ = legacy_store_history(
-        historical, user=active_user, product=store_product, quota=quota
-    )
-    Usage = historical.get_model("memberships", "MembershipUsageOrder")
-    usage = Usage.objects.get(store_order_id=order.pk)
-    Usage.objects.filter(pk=usage.pk).update(
-        store_order=None, idempotency_key=order.create_idempotency_key
-    )
     try:
+        executor.migrate([("memberships", "0045_farm_stock_assignment")])
+        historical = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
+        member, quota = legacy_membership(historical, user=active_user, product=store_product)
+        order, _ = legacy_store_history(
+            historical, user=active_user, product=store_product, quota=quota
+        )
+        Usage = historical.get_model("memberships", "MembershipUsageOrder")
+        usage = Usage.objects.get(store_order_id=order.pk)
+        Usage.objects.filter(pk=usage.pk).update(
+            store_order=None, idempotency_key=order.create_idempotency_key
+        )
         yield historical, member, quota, order, usage, latest
     finally:
         MigrationExecutor(connection).migrate(latest)
@@ -2738,15 +2738,60 @@ def test_store_usage_migration_links_legacy_allocations_and_preserves_reversal(
 
     historical, member, quota, order, usage, latest = legacy_store_usage_history
     if cancelled:
-        # Preserve a completed historical reversal, without invoking current
-        # ownership services against the old schema.
-        historical.get_model("memberships", "MembershipUsageOrder").objects.filter(
-            pk=usage.pk
-        ).update(status="reversed", reversed_at=timezone.now())
-        type(quota).objects.filter(pk=quota.pk).update(remaining_units=4)
+        from tests.historical_csa_helpers import legacy_cancel_order
+
+        legacy_cancel_order(
+            historical, order=order, actor=active_user, reason="cancel", usage=usage
+        )
+        usage.refresh_from_db()
+        assert order.status == "cancelled" and order.cancelled_by_id == active_user.pk
+        assert order.cancelled_at is not None and order.cancellation_reason == "cancel"
+        assert usage.reversal.actor_id == active_user.pk and usage.reversal.reason == "cancel"
+        assert order.actions.filter(action="cancel").count() == 1
+        assert list(
+            order.lines.get()
+            .stock_allocations.get()
+            .movements.order_by("kind")
+            .values_list("kind", "quantity")
+        ) == [("restock", 1), ("sale", 1)]
+    preserved_models = {
+        "commerce": (
+            "StoreOrder",
+            "StoreOrderLine",
+            "StoreOrderAction",
+            "StoreStockMovement",
+            "StoreStockAllocation",
+            "StoreStockReservation",
+            "StoreQuotaReservation",
+        ),
+        "memberships": (
+            "MembershipUsageReversal",
+            "MembershipUsageLine",
+            "MembershipUsageAllocation",
+            "MembershipCycleQuota",
+        ),
+    }
+
+    def history():
+        return {
+            f"{app}.{name}": list(historical.get_model(app, name).objects.order_by("pk").values())
+            for app, names in preserved_models.items()
+            for name in names
+        }
+
+    before = history()
+    usage_before = (
+        historical.get_model("memberships", "MembershipUsageOrder")
+        .objects.values()
+        .get(pk=usage.pk)
+    )
     migration = import_module("memberships.migrations.0031_store_usage_link")
     for _ in range(2):
         migration.link_existing_store_usage(historical, SimpleNamespace(connection=connection))
+        assert history() == before
+        assert historical.get_model("memberships", "MembershipUsageOrder").objects.values().get(
+            pk=usage.pk
+        ) == {**usage_before, "store_order_id": order.pk}
     usage.refresh_from_db()
     assert usage.store_order_id == order.pk
     assert usage.status == ("reversed" if cancelled else "applied")
