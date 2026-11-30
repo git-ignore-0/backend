@@ -271,6 +271,16 @@ class AdminMembershipQuerySerializer(LocalePageQuerySerializer):
     search = serializers.CharField(max_length=254, allow_blank=True, default="")
     group = serializers.ChoiceField(choices=("ongoing", "history"), required=False)
 
+    def to_internal_value(self, data):
+        if hasattr(data, "getlist"):
+            repeated = {
+                key: "Provide this parameter once." for key in data if len(data.getlist(key)) > 1
+            }
+            if repeated:
+                raise serializers.ValidationError(repeated)
+            data = data.dict()
+        return super().to_internal_value(data)
+
     def validate(self, attrs):
         if "group" in attrs and "user_id" not in attrs:
             raise serializers.ValidationError({"group": "Requires user_id."})

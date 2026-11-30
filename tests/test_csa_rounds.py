@@ -11,12 +11,34 @@ from django.db import close_old_connections, connection
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import Product, StoreOrder
+from commerce.models import (
+    Product,
+    StoreOrder,
+    StoreOrderAction,
+    StoreOrderLine,
+    StoreQuotaReservation,
+    StoreStockAllocation,
+    StoreStockMovement,
+    StoreStockReservation,
+)
 from commerce.store_orders import StoreOrderError
 from farms.models import FarmProductStockBatch
 from identity.models import AccountStatus, User
 from memberships import csa_rounds as service
-from memberships.models import CSASelection, MembershipCycleQuota
+from memberships.models import (
+    CSAQuotaHold,
+    CSASelection,
+    CSASelectionEvent,
+    CSASelectionLine,
+    CSAStockHold,
+    Membership,
+    MembershipCycle,
+    MembershipCycleQuota,
+    MembershipUsageAllocation,
+    MembershipUsageLine,
+    MembershipUsageOrder,
+    MembershipUsageReversal,
+)
 from tests.test_store_orders import assert_admin_action_receipt, attach_active_membership
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -954,3 +976,76 @@ def test_occurrence_edit_and_companion_settings_cannot_overwrite_a_newer_version
         assert stale.json()["errors"][0]["code"] == "version_conflict"
     updated = client.patch(url, {"version": 2, "name": "Fresh edit"}, format="json").json()["data"]
     assert (updated["version"], updated["name"]) == (3, "Fresh edit")
+
+
+def test_native_csa_order_count_uses_authoritative_buyer(context, access_token):
+    user, product, membership, round_, _ = context
+    selected = save(context)
+    service.process_round(round_.pk, now=round_.closes_at)
+    selected.refresh_from_db()
+    order = selected.order
+    assert order.buyer_user_id == user.pk
+    assert selected.state == CSASelection.State.LOCKED
+    assert selected.current_usage_id is not None
+    assert selected.current_usage.membership_id == membership.pk
+    assert selected.current_usage.csa_selection_id == selected.pk
+    assert selected.current_usage.status == "applied"
+    assert sum(selected.current_usage.lines.values_list("units", flat=True)) == 2
+    assert (
+        sum(
+            MembershipUsageAllocation.objects.filter(
+                line__order=selected.current_usage
+            ).values_list("units", flat=True)
+        )
+        == 2
+    )
+    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
+    assert quota.remaining_units == 2
+    line = order.lines.get(product=product)
+    assert line.quota_quantity == 2 and line.quota_units == 2 and line.cash_quantity == 0
+    assert order.shipping_fee_vnd == order.subtotal_vnd == order.total_vnd == 0
+    assert order.shipping_discount_reason == "csa_round"
+    assert order.payment_status == "not_required" and order.expires_at is None
+    assert all(getattr(order, key) == value for key, value in selected.address_snapshot.items())
+    assert order.recipient_name_snapshot == user.name
+    assert order.phone_e164_snapshot == user.login_phone_number
+
+    user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    admin = APIClient()
+    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    other = User.objects.create_user(email="other-native-owner@example.com", name="Other owner")
+    models = (
+        StoreOrder,
+        StoreOrderLine,
+        StoreOrderAction,
+        StoreStockAllocation,
+        StoreStockMovement,
+        StoreStockReservation,
+        StoreQuotaReservation,
+        Membership,
+        MembershipCycle,
+        MembershipCycleQuota,
+        MembershipUsageOrder,
+        MembershipUsageLine,
+        MembershipUsageAllocation,
+        MembershipUsageReversal,
+        CSASelection,
+        CSASelectionLine,
+        CSASelectionEvent,
+        CSAStockHold,
+        CSAQuotaHold,
+    )
+    before = {model._meta.label: list(model.objects.order_by("pk").values()) for model in models}
+    detail = admin.get(f"/api/v1/admin/users/{user.pk}")
+    assert detail.status_code == 200 and detail.json()["data"]["store_order_count"] == 1
+    listed = admin.get("/api/v1/admin/store-orders", {"user_id": str(user.pk)})
+    assert listed.status_code == 200 and listed.json()["meta"]["total"] == 1
+    assert [row["id"] for row in listed.json()["data"]] == [str(order.pk)]
+    assert listed.json()["data"][0]["csa"]["selection"]["id"] == str(selected.pk)
+    assert admin.get(f"/api/v1/admin/users/{other.pk}").json()["data"]["store_order_count"] == 0
+    others = admin.get("/api/v1/admin/store-orders", {"user_id": str(other.pk)})
+    assert others.json()["data"] == [] and others.json()["meta"]["total"] == 0
+    after = {model._meta.label: list(model.objects.order_by("pk").values()) for model in models}
+    assert after == before

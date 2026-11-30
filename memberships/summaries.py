@@ -1,7 +1,8 @@
 """Bounded, read-only CSA projections for Admin User list and detail.
 
-Terminal rows stay terminal, as in sync_membership_status. No lifecycle writes
-or entitlement decisions belong here. Pass one captured local date per request.
+Mirror refresh_membership_statuses used by Admin history without writing rows.
+Unlike single-row sync, bulk refresh can freeze ended rows with an outstanding
+extension. Revoked stays terminal. Pass one captured local date per request.
 """
 
 from django.db.models import Case, CharField, DateField, F, OuterRef, Subquery, Value, When
@@ -16,15 +17,21 @@ def representative_memberships(*, as_of):
     return (
         Membership.objects.annotate(
             summary_status=Case(
-                When(status__in=[status.ENDED, status.REVOKED], then=F("status")),
+                When(status=status.REVOKED, then=F("status")),
                 When(
                     end_date__lte=as_of,
                     extension_end_date__gte=as_of,
                     then=Value(status.FROZEN),
                 ),
                 When(end_date__lte=as_of, then=Value(status.ENDED)),
-                When(start_date__lte=as_of, then=Value(status.ACTIVE)),
-                default=Value(status.SCHEDULED),
+                When(
+                    status=status.SCHEDULED,
+                    current_slot=True,
+                    start_date__lte=as_of,
+                    end_date__gt=as_of,
+                    then=Value(status.ACTIVE),
+                ),
+                default=F("status"),
                 output_field=CharField(),
             ),
         )

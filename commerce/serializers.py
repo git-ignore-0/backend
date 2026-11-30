@@ -504,6 +504,8 @@ class AdminStoreOrderQuerySerializer(StoreOrderQuerySerializer):
             }
             if repeated:
                 raise serializers.ValidationError(repeated)
+            # A present-but-blank owner must fail UUID validation, never widen scope.
+            data = data.dict()
         return super().to_internal_value(data)
 
 

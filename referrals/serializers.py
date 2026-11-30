@@ -31,6 +31,9 @@ class AdminPageQuerySerializer(StrictSerializer):
             }
             if repeated:
                 raise serializers.ValidationError(repeated)
+            # Query values are API scalars, not HTML form fields. Keep explicit
+            # blanks for normal DRF validation instead of treating them as absent.
+            data = data.dict()
         return super().to_internal_value(data)
 
 

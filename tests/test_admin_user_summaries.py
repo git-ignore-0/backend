@@ -15,12 +15,10 @@ from content.models import AdminCreationReceipt
 from identity.models import User
 from members.models import MemberProfile
 from memberships.models import (
-    CSARound,
-    CSARoundConfiguration,
-    CSASelection,
     Membership,
     MembershipPackage,
     MembershipPackagePriceOption,
+    QuotaPolicy,
 )
 from referrals.models import PointTransaction, Referral, ReferralAccount
 from tests.test_admin_users_api import cms as cms
@@ -40,7 +38,9 @@ def as_of(monkeypatch):
 
 @pytest.fixture
 def member_row(as_of):
-    package = MembershipPackage.objects.create(name="Mutable catalog")
+    package = MembershipPackage.objects.create(
+        name="Mutable catalog", quota_policy=QuotaPolicy.ROLLOVER
+    )
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=1, monthly_price_vnd=1000
     )
@@ -57,7 +57,7 @@ def member_row(as_of):
             duration_months_snapshot=1,
             monthly_price_vnd_snapshot=1000,
             total_price_vnd_snapshot=1000,
-            quota_policy_snapshot="rollover",
+            quota_policy_snapshot=package.quota_policy,
             farmbrite_order_reference=reference,
             farmbrite_order_reference_key=reference,
             status=status,
@@ -107,7 +107,7 @@ def order_row(user, **fields):
         ("active", -30, 0, None, "ended"),
         ("active", -30, 0, 0, "frozen"),
         ("frozen", -40, -10, -1, "ended"),
-        ("ended", -40, -10, 5, "ended"),
+        ("ended", -40, -10, 5, "frozen"),
         ("ended", -10, 20, None, "ended"),
         ("revoked", -40, -10, 5, "revoked"),
     ],
@@ -509,30 +509,119 @@ def test_query_growth_is_bounded_and_records_sql(
         )
 
 
-def test_native_csa_order_count_uses_authoritative_buyer(cms, active_user, member_row, as_of):
-    member = member_row(active_user)
-    now = timezone.now().replace(
-        year=as_of.year,
-        month=as_of.month,
-        day=as_of.day,
-        hour=0,
-        minute=0,
-        second=0,
-        microsecond=0,
+@pytest.mark.parametrize("extension", [0, 5])
+def test_ended_extension_summary_agrees_with_scoped_history_before_and_after_refresh(
+    cms, active_user, member_row, extension
+):
+    # Assignment may end an expired current-slot row while its CSA delivery
+    # extension is still outstanding. Admin history uses the bulk lifecycle.
+    member = member_row(active_user, status="ended", start=-30, end=0, extension=extension)
+    other = member_row(
+        user_row(name="Unrelated extension"), status="ended", start=-30, end=0, extension=5
     )
-    fields = {
-        "name": "Native CSA",
-        "opens_at": now,
-        "closes_at": now + timedelta(hours=1),
-        "delivery_date": as_of + timedelta(days=2),
-    }
-    configuration = CSARoundConfiguration.objects.create(**fields)
-    round_ = CSARound.objects.create(
-        **fields, sequence=1, configuration=configuration, recurrence_week=1
+    expected = None
+    for stored_status in ("ended", "frozen"):
+        member.refresh_from_db()
+        assert member.status == stored_status
+        before = list(Membership.objects.order_by("pk").values())
+        detail = cms.get(f"{USERS}/{active_user.pk}").json()["data"]["csa_summary"]
+        customers = cms.get(
+            USERS,
+            {
+                "include_csa": "true",
+                "has_csa_membership": "true",
+                "csa_status": "frozen",
+            },
+        ).json()
+        mine = next(row for row in customers["data"] if row["id"] == str(active_user.pk))
+        assert detail == mine["csa_summary"]
+        assert detail["membership_id"] == str(member.pk) and detail["status"] == "frozen"
+        if expected is None:
+            expected = detail
+        assert detail == expected
+        assert (
+            cms.get(
+                USERS,
+                {
+                    "include_csa": "true",
+                    "csa_status": "ended",
+                },
+            ).json()["data"]
+            == []
+        )
+        assert list(Membership.objects.order_by("pk").values()) == before
+        history = cms.get(
+            MEMBERSHIPS,
+            {
+                "user_id": str(active_user.pk),
+                "group": "ongoing",
+            },
+        ).json()
+        assert [(row["id"], row["status"]) for row in history["data"]] == [
+            (str(member.pk), "frozen")
+        ]
+    assert (
+        cms.get(
+            MEMBERSHIPS,
+            {
+                "user_id": str(active_user.pk),
+                "group": "history",
+            },
+        ).json()["data"]
+        == []
     )
-    order = order_row(active_user, status="delivered")
-    CSASelection.objects.create(round=round_, membership=member, order=order, state="delivered")
-    data = cms.get(ORDERS, {"user_id": str(active_user.pk)}).json()
-    assert data["meta"]["total"] == 1
-    assert data["data"][0]["id"] == str(order.pk)
-    assert cms.get(f"{USERS}/{active_user.pk}").json()["data"]["store_order_count"] == 1
+    other.refresh_from_db()
+    assert other.status == "ended"  # Scoped history never refreshes this User.
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "user_id=",
+        "user_id=%20",
+        "user_id=invalid",
+        "user_id=&user_id=",
+        "user_id=00000000-0000-0000-0000-000000000001"
+        "&user_id=00000000-0000-0000-0000-000000000002",
+    ],
+)
+@pytest.mark.parametrize("endpoint", [ORDERS, MEMBERSHIPS])
+def test_explicit_owner_query_cannot_be_omitted_or_repeated(cms, endpoint, query):
+    order_row(user_row(name="Must not leak global order"))
+    response = cms.get(f"{endpoint}?{query}")
+    assert response.status_code == 400
+    assert response["Cache-Control"] == "private, no-store"
+    assert "data" not in response.json()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "query"),
+    [
+        (USERS, "include_csa="),
+        (USERS, "include_csa=true&csa_status="),
+        (USERS, "include_csa=false&csa_status="),
+        (USERS, "include_csa=true&locale="),
+        (MEMBERSHIPS, "group="),
+        (MEMBERSHIPS, "user_id=00000000-0000-0000-0000-000000000001&group="),
+        (MEMBERSHIPS, "group=ongoing&user_id="),
+        (MEMBERSHIPS, "user_id=00000000-0000-0000-0000-000000000001&group=history&group=ongoing"),
+    ],
+)
+def test_explicit_blank_new_query_values_are_invalid(cms, endpoint, query):
+    assert cms.get(f"{endpoint}?{query}").status_code == 400
+
+
+def test_omitted_owner_and_intentional_blank_filters_keep_existing_contract(cms, active_user):
+    other = user_row(name="Other owner")
+    order_row(active_user)
+    order_row(other)
+    order_row(None)
+    global_orders = cms.get(ORDERS, {"search": ""})
+    assert global_orders.status_code == 200 and global_orders.json()["meta"]["total"] == 3
+    scoped = cms.get(ORDERS, {"user_id": str(active_user.pk), "search": ""})
+    assert scoped.status_code == 200 and scoped.json()["meta"]["total"] == 1
+    users = cms.get(USERS, {"search": "", "status": ""})
+    assert users.status_code == 200 and users.json()["meta"]["total"] == 2
+    assert cms.get(MEMBERSHIPS, {"search": ""}).status_code == 200
+    assert cms.get("/api/v1/store-orders", {"user_id": ""}).status_code == 400
+    assert cms.get("/api/v1/store-orders", {"user_id": str(other.pk)}).status_code == 400
