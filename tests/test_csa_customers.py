@@ -6,7 +6,6 @@ from datetime import date
 import pytest
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.utils import timezone
 
 from identity.models import AccountStatus
 from memberships.models import Membership, MembershipStatus
@@ -14,14 +13,27 @@ from memberships.services import MembershipOverlap, assign_membership, revoke_me
 from tests.csa_helpers import prepare_csa_user
 from tests.test_memberships import (
     admin_api as admin_api,
+)
+from tests.test_memberships import (
     bearer_client,
     create_package,
+)
+from tests.test_memberships import (
     manual_payment_settings as manual_payment_settings,
 )
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("path", ["", "/lookup", "/from-user", "/00000000-0000-0000-0000-000000000001", "/00000000-0000-0000-0000-000000000001/link-user"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/lookup",
+        "/from-user",
+        "/00000000-0000-0000-0000-000000000001",
+        "/00000000-0000-0000-0000-000000000001/link-user",
+    ],
+)
 @pytest.mark.parametrize("method", ["get", "post", "patch"])
 def test_customer_routes_are_removed(admin_api, path, method):
     response = getattr(admin_api, method)(f"/api/v1/admin/csa-customers{path}", {}, format="json")
@@ -31,10 +43,16 @@ def test_customer_routes_are_removed(admin_api, path, method):
 @pytest.mark.django_db
 def test_assignment_rejects_obsolete_customer_id(admin_api, active_user):
     package, _, option = create_package()
-    response = admin_api.post("/api/v1/admin/memberships", {
-        "customer_id": str(active_user.pk), "package_id": str(package.pk),
-        "price_option_id": str(option.pk), "farmbrite_order_reference": "OBSOLETE",
-    }, format="json")
+    response = admin_api.post(
+        "/api/v1/admin/memberships",
+        {
+            "customer_id": str(active_user.pk),
+            "package_id": str(package.pk),
+            "price_option_id": str(option.pk),
+            "farmbrite_order_reference": "OBSOLETE",
+        },
+        format="json",
+    )
     assert response.status_code == 400
     assert "customer_id" in response.json()
     assert not Membership.objects.exists()
@@ -46,29 +64,52 @@ def test_direct_owner_schedule_uses_all_history_and_self_returns_active(
 ):
     user = prepare_csa_user(active_user)
     package, _, option = create_package(duration=1)
-    first = assign_membership(user_id=user.pk, package_id=package.pk, price_option_id=option.pk,
-                              farmbrite_order_reference="DIRECT-1", actor=user)
+    first = assign_membership(
+        user_id=user.pk,
+        package_id=package.pk,
+        price_option_id=option.pk,
+        farmbrite_order_reference="DIRECT-1",
+        actor=user,
+    )
     for index in range(31):
-        assign_membership(user_id=user.pk, package_id=package.pk, price_option_id=option.pk,
-                          farmbrite_order_reference=f"DIRECT-{index + 2}", actor=user)
+        assign_membership(
+            user_id=user.pk,
+            package_id=package.pk,
+            price_option_id=option.pk,
+            farmbrite_order_reference=f"DIRECT-{index + 2}",
+            actor=user,
+        )
     history = admin_api.get("/api/v1/admin/memberships", {"user_id": str(user.pk), "page": 2})
     assert history.status_code == 200
     assert history.json()["meta"]["page_size"] == 30
     assert len(history.json()["data"]) == 2
     boundary = user.memberships.order_by("-end_date").first().end_date
     assert history.json()["meta"]["next_available_start_date"] == boundary.isoformat()
-    assert bearer_client(access_token).get("/api/v1/memberships/current").json()["data"]["id"] == str(first.pk)
+    assert bearer_client(access_token).get("/api/v1/memberships/current").json()["data"][
+        "id"
+    ] == str(first.pk)
     with pytest.raises(MembershipOverlap):
-        assign_membership(user_id=user.pk, package_id=package.pk, price_option_id=option.pk,
-                          farmbrite_order_reference="OVERLAP", actor=user, start_date=first.start_date)
+        assign_membership(
+            user_id=user.pk,
+            package_id=package.pk,
+            price_option_id=option.pk,
+            farmbrite_order_reference="OVERLAP",
+            actor=user,
+            start_date=first.start_date,
+        )
 
 
 @pytest.mark.django_db
 def test_owner_and_history_survive_revocation(active_user):
     user = prepare_csa_user(active_user)
     package, _, option = create_package(duration=1)
-    member = assign_membership(user_id=user.pk, package_id=package.pk, price_option_id=option.pk,
-                              farmbrite_order_reference="REVOKED", actor=user)
+    member = assign_membership(
+        user_id=user.pk,
+        package_id=package.pk,
+        price_option_id=option.pk,
+        farmbrite_order_reference="REVOKED",
+        actor=user,
+    )
     revoke_membership(membership_id=member.pk, reason="Historical", actor=user)
     user.refresh_from_db()
     assert user.status == AccountStatus.ACTIVE

@@ -327,7 +327,8 @@ def test_manual_contract_uses_the_current_published_terms(package_and_option, ac
     )
 
     snapshot = build_manual_contract_snapshot(
-        user=membership.user, shipping_address=membership.user.shipping_address,
+        user=membership.user,
+        shipping_address=membership.user.shipping_address,
         membership=membership,
         payment_settings=payment_settings,
     )
@@ -548,7 +549,7 @@ def test_contract_migration_does_not_backfill_legacy_memberships(empty_user_csa_
     latest = executor.loader.graph.leaf_nodes()
     try:
         executor.migrate([migrate_from])
-        old = executor.loader.project_state([migrate_from]).apps
+        old = MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         Package = old.get_model("memberships", "MembershipPackage")
         PriceOption = old.get_model("memberships", "MembershipPackagePriceOption")
         Customer = old.get_model("memberships", "CSACustomer")
@@ -590,7 +591,9 @@ def test_contract_migration_does_not_backfill_legacy_memberships(empty_user_csa_
 
         executor = MigrationExecutor(connection)
         executor.migrate([migrate_to])
-        migrated = executor.loader.project_state([migrate_to]).apps
+        migrated = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         assert migrated.get_model("memberships", "Membership").objects.count() == 1
         assert migrated.get_model("memberships", "CSAContract").objects.count() == 0
     finally:
@@ -608,7 +611,8 @@ def test_phone_only_customer_contract_keeps_missing_email_out_of_pdf(package_and
     membership = create_membership(*package_and_option)
     customer = membership.user
     snapshot = build_manual_contract_snapshot(
-        user=customer, shipping_address=customer.shipping_address,
+        user=customer,
+        shipping_address=customer.shipping_address,
         membership=membership,
         payment_settings=MembershipPaymentSettings(
             bank_bin="970436",

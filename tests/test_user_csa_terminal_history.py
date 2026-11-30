@@ -4,7 +4,7 @@ Historical rows reproduce schedule states left by expiry/rejection/refund servic
 these tests do not invoke those services or invent financial reconciliation.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -40,7 +40,7 @@ def test_current_guard_blocks_terminal_guest_schedule_without_rewriting_history(
     member = legacy_membership(apps, customer)
     Purchase = apps.get_model("memberships", "CSAPurchaseRequest")
     Payment = apps.get_model("memberships", "CSAPurchasePayment")
-    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 2, tzinfo=UTC)
     purchase = legacy_purchase(apps, member, status="pending")
     # Historical models have no runtime save hooks. Reproduce every stored field
     # of the terminal transition, including released open slot and refund proof.
@@ -114,8 +114,7 @@ def test_current_guard_distinguishes_settled_approved_guest_from_open_installmen
         installment_count=2,
     )
     installments = [
-        {"sequence": sequence, "amount": "100000", "cycle_count": 1}
-        for sequence in (1, 2)
+        {"sequence": sequence, "amount": "100000", "cycle_count": 1} for sequence in (1, 2)
     ]
     for row in installments:
         apps.get_model("memberships", "MembershipPaymentPlanInstallment").objects.create(
@@ -133,8 +132,8 @@ def test_current_guard_distinguishes_settled_approved_guest_from_open_installmen
         total_payment_amount_snapshot=200_000,
         installment_count_snapshot=2,
         payment_installments_snapshot=installments,
-        payment_confirmed_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        approved_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        payment_confirmed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        approved_at=datetime(2026, 1, 1, tzinfo=UTC),
         approved_by_id=owner.pk,
     )
     # Approval confirms installment one. Only a later installment can remain open
@@ -145,16 +144,16 @@ def test_current_guard_distinguishes_settled_approved_guest_from_open_installmen
         amount_due=100_000,
         cycle_count=1,
         status="confirmed",
-        due_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        due_at=datetime(2026, 1, 1, tzinfo=UTC),
         amount_paid=100_000,
-        confirmed_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        confirmed_at=datetime(2026, 1, 1, tzinfo=UTC),
         confirmed_by_id=owner.pk,
     )
     fields = {}
     if payment_state == "confirmed":
         fields = {
             "amount_paid": 100_000,
-            "confirmed_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "confirmed_at": datetime(2026, 1, 1, tzinfo=UTC),
             "confirmed_by_id": owner.pk,
         }
     Payment.objects.create(
@@ -163,7 +162,7 @@ def test_current_guard_distinguishes_settled_approved_guest_from_open_installmen
         amount_due=100_000,
         cycle_count=1,
         status=payment_state,
-        due_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        due_at=datetime(2026, 2, 1, tzinfo=UTC),
         **fields,
     )
     purchase_before = Purchase.objects.values().get(pk=purchase.pk)

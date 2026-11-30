@@ -353,9 +353,13 @@ def test_public_profile_cannot_read_or_change_internal_user_note(client, active_
     page = client.get("/account")
     assert b"Internal administrator note" not in page.content
     assert "note" not in page.context["profile_form"].fields
-    response = client.post("/account", {"name": "Updated name", "note": "Public overwrite"})
+    response = client.post(
+        "/account",
+        {"name": "Updated name", "date_of_birth": "1990-06-15", "note": "Public overwrite"},
+    )
     assert response.status_code == 302
     active_user.refresh_from_db()
+    assert active_user.name == "Updated name"
     assert active_user.note == "Internal administrator note"
     me = client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
     assert me.status_code == 200

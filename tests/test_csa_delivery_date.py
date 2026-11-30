@@ -172,7 +172,9 @@ def test_migration_converts_vietnam_day_and_keeps_order_snapshot(
     ]
     try:
         executor.migrate(old_target)
-        apps = executor.loader.project_state(old_target).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         OldRound = apps.get_model("memberships", "CSARound")
         OldOrder = apps.get_model("commerce", "StoreOrder")
         import uuid
@@ -224,7 +226,9 @@ def test_migration_refuses_to_shorten_existing_same_day_deadlines(
     old_round = None
     try:
         executor.migrate(old_target)
-        apps = executor.loader.project_state(old_target).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         OldRound = apps.get_model("memberships", "CSARound")
         values = {
             "sequence": 1,
@@ -248,9 +252,7 @@ def test_migration_refuses_to_shorten_existing_same_day_deadlines(
             user = apps.get_model("identity", "User").objects.create(
                 name="Legacy", status="active", is_active=True, password="!"
             )
-            customer = Customer.objects.create(
-                user=user, name="Legacy", phone_e164="+84912345678"
-            )
+            customer = Customer.objects.create(user=user, name="Legacy", phone_e164="+84912345678")
             package = apps.get_model("memberships", "MembershipPackage").objects.create(
                 name="Legacy",
                 quota_policy="expire",

@@ -178,7 +178,7 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
         CouponUsage,
         StoreReferralReward,
         PointTransaction,
-            CSASelection,
+        CSASelection,
         CSAStockHold,
         MembershipUsageOrder,
     ):

@@ -107,7 +107,9 @@ def test_anonymous_csa_mutations_require_authentication(url):
 
 
 def test_assignment_rejects_obsolete_customer_identity():
-    serializer = MembershipAssignSerializer(data={"customer_id": "00000000-0000-0000-0000-000000000001"})
+    serializer = MembershipAssignSerializer(
+        data={"customer_id": "00000000-0000-0000-0000-000000000001"}
+    )
     assert not serializer.is_valid()
     assert "customer_id" in serializer.errors
 
@@ -141,14 +143,18 @@ def test_old_signed_guest_quote_is_rejected_even_for_authenticated_user(
         "subject": {"kind": "guest", "fingerprint": fingerprint},
     }
     token = signing.dumps(quote, salt="memberships.csa-payment-quote.v1", compress=True)
-    assert signing.loads(
-        token, salt="memberships.csa-payment-quote.v1", max_age=timedelta(minutes=5)
-    ) == quote
+    assert (
+        signing.loads(token, salt="memberships.csa-payment-quote.v1", max_age=timedelta(minutes=5))
+        == quote
+    )
     # Holding every other field fixed proves the retired subject is the rejection,
     # rather than an empty or malformed selection/payment/terms snapshot.
-    assert _load_payment_quote(
-        quote_token=_quote_token({**quote, "subject": user_quote["subject"]}), now=now
-    ) == user_quote
+    assert (
+        _load_payment_quote(
+            quote_token=_quote_token({**quote, "subject": user_quote["subject"]}), now=now
+        )
+        == user_quote
+    )
     before = purchase_mutation_counts()
     with pytest.raises(PaymentQuoteUnavailable):
         _load_payment_quote(quote_token=token, now=now)
@@ -264,7 +270,16 @@ def test_every_csa_mutation_requires_both_self_scopes(access_token, scope, url):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("method", ["get", "post"])
-@pytest.mark.parametrize("suffix", ["", "/lookup", "/from-user", "/00000000-0000-0000-0000-000000000001", "/00000000-0000-0000-0000-000000000001/link-user"])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "",
+        "/lookup",
+        "/from-user",
+        "/00000000-0000-0000-0000-000000000001",
+        "/00000000-0000-0000-0000-000000000001/link-user",
+    ],
+)
 def test_retired_customer_routes_do_not_resolve(method, suffix):
     client = APIClient()
     response = getattr(client, method)(f"/api/v1/admin/csa-customers{suffix}", {}, format="json")

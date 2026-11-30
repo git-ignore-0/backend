@@ -508,8 +508,7 @@ def test_csa_bulk_expiry_locks_vouchers_in_uuid_order(
         assert list(dict.fromkeys(locked)) == [high.pk]
         assert CSAPurchaseRequest.objects.filter(pk=second.pk).values().get() == saved_second
         assert (
-            CouponUsage.objects.filter(purchase_request=second).values().get()
-            == saved_second_usage
+            CouponUsage.objects.filter(purchase_request=second).values().get() == saved_second_usage
         )
         assert CouponUsage.objects.filter(released_at__isnull=True).count() == 1
     else:

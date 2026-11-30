@@ -25,10 +25,10 @@ from memberships.models import (
 )
 from memberships.purchases import create_csa_purchase_request
 from memberships.services import assign_membership_with_contract
+from tests.csa_helpers import create_csa_user, prepare_csa_user
 
 VERIFY_URL = "/api/v1/public/csa-contracts/verify"
 TEST_BANK = {"bin": "970436", "name": "Vietcombank"}
-from tests.csa_helpers import create_csa_user, prepare_csa_user
 
 
 @pytest.fixture(autouse=True)

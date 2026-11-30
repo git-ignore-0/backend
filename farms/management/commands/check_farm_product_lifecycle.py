@@ -26,8 +26,14 @@ class Command(BaseCommand):
             targets.extend(
                 node for node in LIFECYCLE_MIGRATIONS if node in loader.applied_migrations
             )
-            state = loader.project_state(targets)
-            validate_lifecycle_preflight(state.apps, connection)
+            if ("memberships", "0048_user_csa_finalize") in loader.applied_migrations:
+                from farms.preflight import validate_lifecycle_preflight as validate_current
+
+                state = loader.project_state(list(loader.applied_migrations))
+                validate_current(state.apps, connection)
+            else:
+                state = loader.project_state(targets)
+                validate_lifecycle_preflight(state.apps, connection)
         except (
             DatabaseError,
             InconsistentMigrationHistory,

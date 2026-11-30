@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import UTC, date, timedelta
 from uuid import uuid4
 
 import pytest
@@ -10,9 +10,7 @@ from commerce.models import StoreStockAllocation, StoreStockMovement
 from content.models import ContentAuditLog
 from farms import services
 from farms.models import FarmProduct, FarmProductStockBatch
-from tests.test_csa_rounds import context as context
-from tests.test_farm_lifecycle_locking import allocated_selection as allocated_selection
-from tests.test_farm_lifecycle_locking import cancel_native_order
+from tests.historical_csa_helpers import legacy_membership, legacy_store_history
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 
@@ -23,18 +21,49 @@ COMPLETE = ("farms", "0007_farm_product_lifecycle_constraints")
 CLASSIFICATION = "farm.product.lifecycle_backfill"
 
 
+@pytest.fixture
+def historical_allocated_order(
+    active_user, store_product, empty_user_csa_schema_reverse, monkeypatch
+):
+    """Populate the ownership schema understood by the frozen Farm cutover."""
+    now = timezone.now().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    executor.migrate([("memberships", "0045_farm_stock_assignment")])
+    apps = MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+    member, quota = legacy_membership(apps, user=active_user, product=store_product)
+    order, _ = legacy_store_history(apps, user=active_user, product=store_product, quota=quota)
+    try:
+        yield active_user, store_product, order, now
+    finally:
+        # Finish the historical Farm policy before crossing U03's one-way cutover.
+        MigrationExecutor(connection).migrate([COMPLETE])
+        MigrationExecutor(connection).migrate(latest)
+
+
 @pytest.mark.django_db(transaction=True)
 def test_lifecycle_cutover_and_reapply_preserve_archive_ledger_and_classification(
-    context, allocated_selection, monkeypatch
+    historical_allocated_order, monkeypatch
 ):
-    actor, product, _, _, now = context
-    cancel_native_order(allocated_selection, actor)
+    actor, product, order, now = historical_allocated_order
+    # Reproduce retained terminal history without current domain services, which
+    # correctly require the post-U03 owner schema.
+    type(order).objects.filter(pk=order.pk).update(
+        status="cancelled",
+        cancelled_at=now,
+        cancelled_by_id=actor.pk,
+        cancellation_reason="No harvest",
+    )
     allocations = list(StoreStockAllocation.objects.values())
     movements = list(StoreStockMovement.objects.values())
     assert allocations and movements
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    legacy_targets = [node for node in latest if node[0] != "farms"] + [LEGACY]
+    legacy_targets = [node for node in latest if node[0] not in {"farms", "memberships"}] + [
+        LEGACY,
+        ("memberships", "0045_farm_stock_assignment"),
+    ]
     try:
         executor.migrate(legacy_targets)
         historical = executor.loader.project_state(legacy_targets).apps
@@ -113,7 +142,7 @@ def test_lifecycle_cutover_and_reapply_preserve_archive_ledger_and_classificatio
         MigrationExecutor(connection).migrate([COMPLETE])
         assert assert_cutover_data() == audit_id
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        MigrationExecutor(connection).migrate([COMPLETE])
 
 
 @pytest.mark.django_db
@@ -172,15 +201,13 @@ def test_lifecycle_rollback_blocks_after_source_has_real_transitions(
 
 @pytest.mark.django_db(transaction=True)
 def test_lifecycle_cutover_rechecks_disabled_source_with_open_allocation(
-    allocated_selection,
+    historical_allocated_order,
 ):
+    _actor, _product, order, _now = historical_allocated_order
     executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
     executor.migrate([LEGACY])
     source = (
-        allocated_selection.order.lines.get()
-        .stock_allocations.values_list("batch__farm_product_id", flat=True)
-        .get()
+        order.lines.get().stock_allocations.values_list("batch__farm_product_id", flat=True).get()
     )
     FarmProduct.objects.filter(pk=source).update(is_active=False)
     try:
@@ -197,4 +224,4 @@ def test_lifecycle_cutover_rechecks_disabled_source_with_open_allocation(
         assert not ContentAuditLog.objects.filter(action=CLASSIFICATION).exists()
     finally:
         FarmProduct.objects.filter(pk=source).update(is_active=True)
-        MigrationExecutor(connection).migrate(latest)
+        MigrationExecutor(connection).migrate([COMPLETE])

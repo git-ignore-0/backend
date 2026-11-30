@@ -24,8 +24,11 @@ def test_assignment_requires_canonical_address(active_user, default_supported_sh
     package, _, option = create_package()
     with pytest.raises(MembershipShippingAddressUnavailable):
         assign_membership(
-            user_id=active_user.pk, package_id=package.pk, price_option_id=option.pk,
-            farmbrite_order_reference="MISSING-ADDRESS", actor=active_user,
+            user_id=active_user.pk,
+            package_id=package.pk,
+            price_option_id=option.pk,
+            farmbrite_order_reference="MISSING-ADDRESS",
+            actor=active_user,
         )
     assert not Membership.objects.exists()
 
@@ -39,8 +42,11 @@ def test_assignment_does_not_reactivate_owner(active_user, status):
     package, _, option = create_package()
     with pytest.raises(MembershipUserUnavailable):
         assign_membership(
-            user_id=active_user.pk, package_id=package.pk, price_option_id=option.pk,
-            farmbrite_order_reference=f"INELIGIBLE-{uuid.uuid4()}", actor=active_user,
+            user_id=active_user.pk,
+            package_id=package.pk,
+            price_option_id=option.pk,
+            farmbrite_order_reference=f"INELIGIBLE-{uuid.uuid4()}",
+            actor=active_user,
         )
     active_user.refresh_from_db()
     assert active_user.status == status
@@ -54,19 +60,31 @@ def test_assignment_preserves_canonical_identity_and_protects_owner(
     active_user.login_phone_number = "+84901234567"
     active_user.save(update_fields=["login_phone_number"])
     address = ShippingAddress.objects.create(
-        user=active_user, province_code="66", ward_code="22015", address="Canonical address",
-        recipient_name="Legacy recipient", phone_number="+84909999999",
+        user=active_user,
+        province_code="66",
+        ward_code="22015",
+        address="Canonical address",
+        recipient_name="Legacy recipient",
+        phone_number="+84909999999",
     )
     before = (active_user.name, active_user.password, active_user.status, address.updated_at)
     package, _, option = create_package()
     membership = assign_membership(
-        user_id=active_user.pk, package_id=package.pk, price_option_id=option.pk,
-        farmbrite_order_reference="DIRECT-USER", actor=active_user,
+        user_id=active_user.pk,
+        package_id=package.pk,
+        price_option_id=option.pk,
+        farmbrite_order_reference="DIRECT-USER",
+        actor=active_user,
     )
     assert membership.user_id == active_user.pk
     active_user.refresh_from_db()
     address.refresh_from_db()
-    assert (active_user.name, active_user.password, active_user.status, address.updated_at) == before
+    assert (
+        active_user.name,
+        active_user.password,
+        active_user.status,
+        address.updated_at,
+    ) == before
     with pytest.raises(ProtectedError):
         active_user.delete()
 
@@ -111,8 +129,10 @@ def test_assignment_without_owner_fails_closed(active_user):
     package, _, option = create_package()
     with pytest.raises(MembershipUserRequired):
         assign_membership(
-            package_id=package.pk, price_option_id=option.pk,
-            farmbrite_order_reference="NO-OWNER", actor=active_user,
+            package_id=package.pk,
+            price_option_id=option.pk,
+            farmbrite_order_reference="NO-OWNER",
+            actor=active_user,
         )
     assert not Membership.objects.exists()
 
@@ -134,8 +154,11 @@ def test_store_entitlement_does_not_upgrade_owner_lock_behind_membership(active_
     user = prepare_csa_user(active_user)
     package, _, option = create_package()
     member = assign_membership(
-        user_id=user.pk, package_id=package.pk, price_option_id=option.pk,
-        farmbrite_order_reference="MIXED-LOCKS", actor=user,
+        user_id=user.pk,
+        package_id=package.pk,
+        price_option_id=option.pk,
+        farmbrite_order_reference="MIXED-LOCKS",
+        actor=user,
     )
     membership_held, owner_shared = Event(), Event()
 
@@ -215,7 +238,8 @@ def test_retail_transition_locks_audit_actor_before_legacy_quota_group(
     Product.objects.filter(pk=store_product.pk).update(
         status=ProductStatus.DISCONTINUED,
         **catalog_services.legacy_product_flags(ProductStatus.DISCONTINUED),
-        csa_quota_group_id=group.pk, csa_quota_cost=1,
+        csa_quota_group_id=group.pk,
+        csa_quota_cost=1,
     )
     acquired = []
     original_shared = catalog_services.lock_user_for_shared_read
@@ -233,7 +257,9 @@ def test_retail_transition_locks_audit_actor_before_legacy_quota_group(
     monkeypatch.setattr(catalog_services, "_get_quota_group", quota_group)
     monkeypatch.setattr(catalog_services, "schedule_store_revalidation", lambda **kwargs: None)
     catalog_services.transition_product(
-        actor=active_user, product_id=store_product.pk,
-        expected_status=ProductStatus.DISCONTINUED, target_status=ProductStatus.ACTIVE,
+        actor=active_user,
+        product_id=store_product.pk,
+        expected_status=ProductStatus.DISCONTINUED,
+        target_status=ProductStatus.ACTIVE,
     )
     assert acquired[:2] == [("actor", active_user.pk), ("group", group.pk)]

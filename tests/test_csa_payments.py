@@ -1007,8 +1007,11 @@ def test_admin_endpoint_permission_payload_and_public_amount_guard(
     from oauth2_provider.models import AccessToken
 
     buyer_token = AccessToken.objects.create(
-        user=item.user, application=access_token.application, token=uuid.uuid4().hex,
-        expires=access_token.expires, scope="profile email",
+        user=item.user,
+        application=access_token.application,
+        token=uuid.uuid4().hex,
+        expires=access_token.expires,
+        scope="profile email",
     )
     buyer = APIClient()
     buyer.credentials(HTTP_AUTHORIZATION=f"Bearer {buyer_token.token}")

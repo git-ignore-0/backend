@@ -1095,7 +1095,9 @@ def test_usage_rejects_other_product_and_corrupted_snapshot_membership(active_us
         idempotency_key=uuid.uuid4(),
         lines=[{"product_id": product.pk, "units": 1}],
     )
-    other_snapshot = assign(create_active_user("other-quota@example.com"))[0].product_snapshots.get()
+    other_snapshot = assign(create_active_user("other-quota@example.com"))[
+        0
+    ].product_snapshots.get()
     MembershipUsageLine.objects.filter(order=order).update(product_snapshot=other_snapshot)
     with pytest.raises(UsageIntegrityConflict):
         undo_usage_order(order_id=order.pk, actor=active_user, reason="Must fail")

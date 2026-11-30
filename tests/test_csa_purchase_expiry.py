@@ -28,10 +28,6 @@ from memberships.models import (
     MembershipPaymentSettings,
     QuotaPolicy,
 )
-from tests.csa_user_helpers import make_csa_user
-from tests.csa_user_helpers import purchase_client as purchase_client
-from tests.csa_user_helpers import purchase_user as purchase_user
-
 from memberships.purchases import (
     PurchaseRequestExpired,
     approve_csa_purchase_request,
@@ -42,6 +38,9 @@ from memberships.purchases import (
 )
 from memberships.terms import get_current_csa_terms
 from memberships.views import admin_csa_purchase_payload
+from tests.csa_user_helpers import make_csa_user
+from tests.csa_user_helpers import purchase_client as purchase_client
+from tests.csa_user_helpers import purchase_user as purchase_user
 
 CREATE_URL = "/api/v1/public/csa-purchase-requests"
 LOOKUP_URL = "/api/v1/public/csa-contract-tracker/lookup"
@@ -136,8 +135,8 @@ def test_runtime_expiry_setting_is_bounded(settings, configured, expected):
 
 @override_settings(CSA_PURCHASE_REQUEST_EXPIRY_SECONDS=3600)
 @pytest.mark.django_db
-def test_public_create_rejects_client_expiry_and_returns_server_expiry(purchase_client,
-    package_and_option, payment_settings
+def test_public_create_rejects_client_expiry_and_returns_server_expiry(
+    purchase_client, package_and_option, payment_settings
 ):
     package, option = package_and_option
     terms = get_current_csa_terms("vi")
@@ -476,9 +475,12 @@ def test_owner_confirmation_commits_new_expiry_before_business_error(request_fac
     assert item.open_slot is None
     assert item.expired_at is not None
     assert item.expired_reason == EXPIRED_REASON
-    assert AuditLog.objects.filter(
-        action="csa_purchase_request.expired", context__request_id=str(item.pk)
-    ).count() == 1
+    assert (
+        AuditLog.objects.filter(
+            action="csa_purchase_request.expired", context__request_id=str(item.pk)
+        ).count()
+        == 1
+    )
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
 
@@ -506,12 +508,17 @@ def test_expiring_confirmation_releases_coupon_once(request_factory):
     item, owner = request_factory()
     now = timezone.now()
     coupon = CSACoupon.objects.create(
-        code="CONFIRM-EXPIRY", discount_type="fixed", discount_value=100,
-        used_count=1, usage_limit=2, starts_at=now - timedelta(days=1),
+        code="CONFIRM-EXPIRY",
+        discount_type="fixed",
+        discount_value=100,
+        used_count=1,
+        usage_limit=2,
+        starts_at=now - timedelta(days=1),
         expires_at=now + timedelta(days=1),
     )
     CSAPurchaseRequest.objects.filter(pk=item.pk).update(
-        coupon=coupon, coupon_snapshot={"coupon_code": coupon.code},
+        coupon=coupon,
+        coupon_snapshot={"coupon_code": coupon.code},
         customer_payable_total_snapshot=item.amount_snapshot - 100,
     )
     usage = CouponUsage.objects.create(coupon=coupon, user=owner, purchase_request=item)
@@ -619,7 +626,9 @@ def test_approval_rechecks_deadline_after_owner_wait_and_commits_expiry(
     monkeypatch.setattr(QuerySet, "first", after_owner_wait)
     with pytest.raises(PurchaseRequestExpired):
         approve_csa_purchase_request(
-            request_id=item.pk, start_date=start.date(), actor=active_user,
+            request_id=item.pk,
+            start_date=start.date(),
+            actor=active_user,
         )
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.EXPIRED

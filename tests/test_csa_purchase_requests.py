@@ -13,14 +13,13 @@ from memberships.models import (
     MembershipPaymentSettings,
     QuotaPolicy,
 )
-from tests.csa_user_helpers import make_csa_user
-
 from memberships.purchases import (
     PurchasePackageUnavailable,
     PurchaseRequestConflict,
     create_csa_purchase_request,
     update_membership_payment_settings,
 )
+from tests.csa_user_helpers import make_csa_user
 
 TEST_BANK = {
     "bin": "970436",
@@ -271,7 +270,9 @@ def test_payment_settings_validate_vietqr_bank_and_account_number(overrides, err
 
 
 @pytest.mark.django_db
-def test_payment_confirmation_requires_the_exact_original_purchaser(package_and_option, payment_settings):
+def test_payment_confirmation_requires_the_exact_original_purchaser(
+    package_and_option, payment_settings
+):
     from memberships.purchases import PurchaseConfirmationDenied, confirm_csa_purchase_payment
 
     package, option = package_and_option
@@ -281,11 +282,16 @@ def test_payment_confirmation_requires_the_exact_original_purchaser(package_and_
         confirm_csa_purchase_payment(request_id=item.pk, user=another_user)
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PENDING
-    assert confirm_csa_purchase_payment(request_id=item.pk, user=item.user).status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
+    assert (
+        confirm_csa_purchase_payment(request_id=item.pk, user=item.user).status
+        == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
+    )
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("field", ["name", "phone", "province_code", "ward_code", "address", "email"])
+@pytest.mark.parametrize(
+    "field", ["name", "phone", "province_code", "ward_code", "address", "email"]
+)
 def test_purchase_service_rejects_retired_identity_arguments(field, active_user):
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         create_csa_purchase_request(

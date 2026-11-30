@@ -155,19 +155,26 @@ def _locked_supported_shipping_address(user):
     try:
         address = ShippingAddress.objects.select_for_update().get(user=user)
     except ShippingAddress.DoesNotExist as error:
-        raise MembershipShippingAddressUnavailable("A supported shipping address is required") from error
+        raise MembershipShippingAddressUnavailable(
+            "A supported shipping address is required"
+        ) from error
     from commerce.serializers import ShippingLocationSerializer
 
     contact = shipping_recipient_details(address, user=user)
-    location = ShippingLocationSerializer(data={
-        "province_code": address.province_code,
-        "ward_code": address.ward_code,
-        "address": address.address,
-    })
+    location = ShippingLocationSerializer(
+        data={
+            "province_code": address.province_code,
+            "ward_code": address.ward_code,
+            "address": address.address,
+        }
+    )
     if not location.is_valid() or not contact["recipient_name"] or not contact["phone_number"]:
         raise MembershipShippingAddressUnavailable("A supported shipping address is required")
     values = location.validated_data
-    if active_shipping_area(province_code=values["province_code"], ward_code=values["ward_code"]) is None:
+    if (
+        active_shipping_area(province_code=values["province_code"], ward_code=values["ward_code"])
+        is None
+    ):
         raise MembershipShippingAddressUnavailable("A supported shipping address is required")
     return address, values
 

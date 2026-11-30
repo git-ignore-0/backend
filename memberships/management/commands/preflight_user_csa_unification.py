@@ -17,4 +17,6 @@ class Command(BaseCommand):
         self.stdout.write(json.dumps(report, sort_keys=True, indent=2))
         if not report["migration_ready"] or not report["operational_ready"]:
             # Do not include exception/model strings, values or SQL in output.
-            raise CommandError("U03 preflight blocked; resolve the reported categories before cutover.")
+            raise CommandError(
+                "U03 preflight blocked; resolve the reported categories before cutover."
+            )

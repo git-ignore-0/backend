@@ -72,7 +72,6 @@ from memberships.payments import (
     set_csa_payment_due_dates,
 )
 from memberships.services import MembershipOverlap, add_months, assign_membership
-
 from memberships.terms import InvalidCSATerms, get_csa_terms, get_current_csa_terms
 from memberships.voucher_usage import consume_coupon, release_coupon
 

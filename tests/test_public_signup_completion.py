@@ -10,7 +10,7 @@ from django.db import IntegrityError
 from django.urls import reverse
 from oauth2_provider.models import AccessToken, Grant
 
-from identity.forms import CoreSignupForm, PASSWORD_LOGIN_SESSION_KEY
+from identity.forms import PASSWORD_LOGIN_SESSION_KEY, CoreSignupForm
 from identity.models import IdentityEvent, User
 from referrals.models import Referral
 from tests.test_oauth_contract import authorization_request, exchange
@@ -29,14 +29,18 @@ def public_application(oauth_application, settings):
 
 
 def continuation(application, **overrides):
-    return reverse("authorize") + "?" + urlencode(
-        {
-            **authorization_request(application),
-            "redirect_uri": application.redirect_uris.split()[0],
-            "state": "original-state",
-            "screen_hint": "signup",
-            **overrides,
-        }
+    return (
+        reverse("authorize")
+        + "?"
+        + urlencode(
+            {
+                **authorization_request(application),
+                "redirect_uri": application.redirect_uris.split()[0],
+                "state": "original-state",
+                "screen_hint": "signup",
+                **overrides,
+            }
+        )
     )
 
 
@@ -71,7 +75,9 @@ def test_public_signup_logs_in_new_identity_and_preserves_oauth_once(
         old_session.save()
         client.cookies[settings.SESSION_COOKIE_NAME] = old_session.session_key
         next_url = continuation(public_application)
-        response = client.post("/register", signup(email=email, next=next_url, note="private input"))
+        response = client.post(
+            "/register", signup(email=email, next=next_url, note="private input")
+        )
         user = User.objects.get(login_phone_number="+84901234567")
         assert response.status_code == 302
         assert urlsplit(response.url).path == reverse("authorize")
@@ -98,13 +104,13 @@ def test_public_signup_logs_in_new_identity_and_preserves_oauth_once(
         ]
         assert "You can sign in to continue." not in resumed.content.decode()
         authorization_data = {key: values[0] for key, values in query.items()}
-        authorized = client.post(
-            reverse("authorize"), {**authorization_data, "allow": "Authorize"}
-        )
+        authorized = client.post(reverse("authorize"), {**authorization_data, "allow": "Authorize"})
         assert authorized.status_code == 302
         callback = urlsplit(authorized.url)
         assert (callback.scheme, callback.netloc, callback.path) == (
-            "https", "public.example.com", "/api/auth/callback",
+            "https",
+            "public.example.com",
+            "/api/auth/callback",
         )
         callback_query = parse_qs(callback.query)
         assert callback_query["state"] == ["original-state"]
@@ -124,9 +130,7 @@ def test_public_signup_logs_in_new_identity_and_preserves_oauth_once(
         assert token.user_id == user.pk
         assert token.application_id == public_application.pk
         assert client.get("/api/v1/me").status_code == 401
-        profile = client.get(
-            "/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {tokens['access_token']}"
-        )
+        profile = client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {tokens['access_token']}")
         assert profile.status_code == 200
         assert profile.json()["data"] == {
             "sub": str(user.pk),
@@ -184,7 +188,9 @@ def test_other_applications_do_not_gain_public_signup_login(client, public_appli
     assert "_auth_user_id" not in client.session
 
 
-@pytest.mark.parametrize("next_url", ["", "//attacker.example/", "https://attacker.example/", "/account"])
+@pytest.mark.parametrize(
+    "next_url", ["", "//attacker.example/", "https://attacker.example/", "/account"]
+)
 def test_direct_core_signup_retains_login_requirement(client, next_url):
     response = client.post("/register", signup(next=next_url))
     assert urlsplit(response.url).path == reverse("account_login")
@@ -198,9 +204,11 @@ def test_public_duplicate_signup_does_not_login_existing_identity(
     existing = User.objects.create_user(
         name="Existing", login_phone_number="0901234567", email="used@example.com"
     )
-    fields = {"email": "other@example.com"} if duplicate == "phone" else {
-        "phone": "0912345678", "email": "used@example.com"
-    }
+    fields = (
+        {"email": "other@example.com"}
+        if duplicate == "phone"
+        else {"phone": "0912345678", "email": "used@example.com"}
+    )
     response = client.post("/register", signup(next=continuation(public_application), **fields))
     assert urlsplit(response.url).path == reverse("account_login")
     assert "_auth_user_id" not in client.session
@@ -224,6 +232,7 @@ def test_public_creation_write_failure_never_logs_in_a_rolled_back_user(
 
         monkeypatch.setattr(CoreSignupForm, "clean", clean_without_preflight_match)
     else:
+
         def fail_after_creation(form, request):
             original_save(form, request)
             raise IntegrityError("unrelated failure after creation")
@@ -276,7 +285,9 @@ def test_public_signup_referral_failure_rolls_back_before_native_login(
     from referrals.services import ReferralCodeInvalid
 
     referrer = User.objects.create_user(name="Referrer", email="referrer@example.com")
-    invite = client.get(continuation(public_application, referral_code=referrer.referral_account.code))
+    invite = client.get(
+        continuation(public_application, referral_code=referrer.referral_account.code)
+    )
     next_url = parse_qs(urlsplit(invite.url).query)["next"][0]
 
     def unavailable(**kwargs):
@@ -324,7 +335,9 @@ def test_public_signup_success_copy_matches_authenticated_flow(
     from django.contrib.messages import get_messages
 
     client.cookies[settings.LANGUAGE_COOKIE_NAME] = locale
-    response = client.post("/register", signup(next=continuation(public_application, ui_locales=locale)))
+    response = client.post(
+        "/register", signup(next=continuation(public_application, ui_locales=locale))
+    )
     messages = [str(item) for item in get_messages(response.wsgi_request)]
     assert expected in messages
     assert not any("You can sign in to continue." in message for message in messages)
@@ -366,7 +379,11 @@ def test_concurrent_public_signups_login_only_the_successfully_created_identity(
             response = browser.post(
                 "/register", signup(next=next_url), HTTP_X_SIGNUP_CONTENDER=str(index)
             )
-            return response.status_code, urlsplit(response.url).path, browser.session.get("_auth_user_id")
+            return (
+                response.status_code,
+                urlsplit(response.url).path,
+                browser.session.get("_auth_user_id"),
+            )
         finally:
             if index == 0:
                 winner_finished.set()

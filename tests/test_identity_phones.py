@@ -152,12 +152,13 @@ def test_simultaneous_equivalent_phones_hit_database_unique_constraint(tmp_path)
                 db.execute(
                     "INSERT INTO identity_user "
                     "(id, email, login_phone_number, password, is_superuser, name, status, locale, "
-                    "is_staff, is_active, session_auth_version, date_joined, updated_at) "
-                    "VALUES (?, NULL, ?, '', 0, 'Race', 'active', 'vi', 0, 1, 0, ?, ?)",
+                    "is_staff, is_active, session_auth_version, date_joined, updated_at, note) "
+                    "VALUES (?, NULL, ?, '', 0, 'Race', 'active', 'vi', 0, 1, 0, ?, ?, '')",
                     (uuid4().hex, phone, "2026-11-20 00:00:00", "2026-11-20 00:00:00"),
                 )
                 return "created"
-            except sqlite3.IntegrityError:
+            except sqlite3.IntegrityError as error:
+                assert "UNIQUE constraint failed: identity_user.login_phone_number" in str(error)
                 return "duplicate"
 
     with ThreadPoolExecutor(max_workers=2) as pool:

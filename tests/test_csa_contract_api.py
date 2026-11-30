@@ -26,9 +26,9 @@ from memberships.services import (
     assign_membership_with_contract,
     revoke_membership,
 )
+from tests.csa_helpers import create_csa_user
 
 TEST_BANK = {"bin": "970436", "name": "Vietcombank"}
-from tests.csa_helpers import create_csa_user
 
 
 def bearer_client(token):

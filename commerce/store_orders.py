@@ -165,8 +165,7 @@ def _active_membership_for_user(user, *, lock=False):
     if lock:
         rows = rows.select_for_update()
     membership = (
-        rows
-        .filter(
+        rows.filter(
             user=user,
             current_slot=True,
             start_date__lte=today,

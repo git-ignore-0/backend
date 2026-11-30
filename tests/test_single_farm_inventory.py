@@ -7,12 +7,11 @@ import pytest
 from django.utils import timezone
 
 from commerce.inventory import _add_recovery_options, _pack_holds, _partition_assigned
-from commerce.models import CatalogTreeLock, StoreStockReservation
+from commerce.models import StoreStockReservation
 from commerce.serializers import StoreCheckoutSerializer
 from commerce.store_orders import StoreOrderError, create_store_checkout, preview_store_voucher
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from tests.test_csa_rounds import context as context
-from tests.test_csa_rounds import save
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
@@ -263,7 +262,9 @@ def test_checkout_rejects_bool_quantity_at_service_boundary(store_product, payme
 
 @pytest.mark.django_db(transaction=True)
 def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
-    store_product, active_user, empty_user_csa_schema_reverse,
+    store_product,
+    active_user,
+    empty_user_csa_schema_reverse,
 ):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
@@ -283,9 +284,9 @@ def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
     try:
         executor = MigrationExecutor(connection)
         executor.migrate(legacy)
-        apps = MigrationExecutor(connection)._create_project_state(
-            with_applied_migrations=True
-        ).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         membership, quota = legacy_membership(apps, user=active_user, product=store_product)
         order, hold = legacy_store_history(apps, user=None, product=store_product)
         selected = legacy_selection(apps, membership=membership, quota=quota, product=store_product)

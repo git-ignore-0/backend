@@ -11,7 +11,8 @@ NEW = ("identity", "0007_active_accounts_and_session_version")
 
 @pytest.mark.django_db(transaction=True)
 def test_pending_conversion_preserves_identity_permissions_email_and_event_history(
-    empty_identity_schema_reverse, empty_user_csa_schema_reverse,
+    empty_identity_schema_reverse,
+    empty_user_csa_schema_reverse,
 ):
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()

@@ -344,9 +344,7 @@ class MemberConfirm(PrivateView):
     permission_classes = [HasMembershipSelfScopes]
 
     def post(self, request, selection_id):
-        own = get_object_or_404(
-            CSASelection, pk=selection_id, membership__user=request.user
-        )
+        own = get_object_or_404(CSASelection, pk=selection_id, membership__user=request.user)
         domain.process_round(own.round_id, user=request.user)
         row = domain.confirm_selection(
             selection_id=selection_id, user=request.user, **validated(ConfirmInput, request)
@@ -362,9 +360,7 @@ class MemberProducts(PrivateView):
             CSARound, pk=round_id, published_at__isnull=False, cancelled_at__isnull=True
         )
         domain.process_round(round_id, user=request.user)
-        existing = CSASelection.objects.filter(
-            round=round_, membership__user=request.user
-        ).first()
+        existing = CSASelection.objects.filter(round=round_, membership__user=request.user).first()
         today = timezone.now().astimezone(domain.VIETNAM).date()
         member = (
             existing.membership

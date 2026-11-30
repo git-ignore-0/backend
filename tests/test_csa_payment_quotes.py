@@ -227,9 +227,7 @@ def test_quote_is_stateless_and_uses_full_payment_total_for_qr(
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
 
-    response = purchase_client.post(
-        QUOTE_URL, quote_payload(package, option, plan), format="json"
-    )
+    response = purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
 
     assert response.status_code == 200
     data = response.json()["data"]
@@ -273,9 +271,7 @@ def test_user_quote_rejects_an_area_that_is_not_enabled_for_shipping(
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
 
-    response = purchase_client.post(
-        QUOTE_URL, quote_payload(package, option, plan), format="json"
-    )
+    response = purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
 
     assert response.status_code == 400
     assert response.json()["errors"][0]["code"] == "csa_purchase_auth_account_incomplete"
@@ -341,9 +337,7 @@ def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(
     assert response.status_code == 400
     assert not CSAPurchaseRequest.objects.exists()
 
-    response = purchase_client.post(
-        QUOTE_URL, quote_payload(package, option, plan), format="json"
-    )
+    response = purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
     data = response.json()["data"]
     assert data["payment"]["amount"] == "500000"
     assert data["qr_payload"]["amount"] == "500000"
@@ -365,10 +359,9 @@ def test_confirm_quote_creates_one_payment_confirmed_request_and_is_idempotent(
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
-    quoted = (
-        purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
-        .json()["data"]
-    )
+    quoted = purchase_client.post(
+        QUOTE_URL, quote_payload(package, option, plan), format="json"
+    ).json()["data"]
     assert quoted["shipping_address_updated_at"]
 
     first = purchase_client.post(
@@ -454,15 +447,14 @@ def test_member_confirm_and_replay_return_the_saved_recipient_phone(
 
 
 @pytest.mark.django_db
-def test_retry_returns_existing_request_after_shipping_area_is_disabled(purchase_client,
-    catalog, payment_settings, identity_data
+def test_retry_returns_existing_request_after_shipping_area_is_disabled(
+    purchase_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
-    quoted = (
-        purchase_client.post(QUOTE_URL, quote_payload(package, option, plan), format="json")
-        .json()["data"]
-    )
+    quoted = purchase_client.post(
+        QUOTE_URL, quote_payload(package, option, plan), format="json"
+    ).json()["data"]
     first = purchase_client.post(
         CONFIRM_URL,
         {"quote_token": quoted["quote_token"]},

@@ -23,8 +23,10 @@ def _shipping_readiness(apps, using, legacy):
     Membership = apps.get_model("memberships", "Membership")
     owner = "customer__user" if legacy else "user"
     rows = (
-        Membership.objects.using(using).filter(status__in=["active", "scheduled"])
-        .select_related(owner, f"{owner}__shipping_address").order_by("pk")
+        Membership.objects.using(using)
+        .filter(status__in=["active", "scheduled"])
+        .select_related(owner, f"{owner}__shipping_address")
+        .order_by("pk")
     )
     result = {"count": 0, "sample_ids": []}
     supported_areas = {}
@@ -35,21 +37,32 @@ def _shipping_readiness(apps, using, legacy):
         try:
             user = row.customer.user if legacy else row.user
             address = user.shipping_address
-            location = ShippingLocationSerializer(data={
-                "province_code": address.province_code,
-                "ward_code": address.ward_code,
-                "address": address.address,
-            })
+            location = ShippingLocationSerializer(
+                data={
+                    "province_code": address.province_code,
+                    "ward_code": address.ward_code,
+                    "address": address.address,
+                }
+            )
             contact = shipping_recipient_details(address, user=user)
             valid = location.is_valid() and bool(
                 contact["recipient_name"] and contact["phone_number"]
             )
             if valid:
-                key = (location.validated_data["province_code"], location.validated_data["ward_code"])
+                key = (
+                    location.validated_data["province_code"],
+                    location.validated_data["ward_code"],
+                )
                 if key not in supported_areas:
-                    supported_areas[key] = active_shipping_area(
-                        province_code=key[0], ward_code=key[1], lock=False, using=using,
-                    ) is not None
+                    supported_areas[key] = (
+                        active_shipping_area(
+                            province_code=key[0],
+                            ward_code=key[1],
+                            lock=False,
+                            using=using,
+                        )
+                        is not None
+                    )
                 valid = supported_areas[key]
         except (AttributeError, ObjectDoesNotExist):
             valid = False

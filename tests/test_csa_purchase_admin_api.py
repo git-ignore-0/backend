@@ -13,7 +13,7 @@ from django.utils import timezone
 from pypdf import PdfReader
 from rest_framework.test import APIClient
 
-from commerce.models import ShippingAddress, ShippingArea
+from commerce.models import ShippingAddress
 from identity.locks import lock_user_for_shared_read
 from identity.models import AccountStatus, AuditLog, User
 from identity.services import transition_account
@@ -1219,9 +1219,7 @@ def test_approve_rejects_start_date_in_the_past(admin_api, request_factory):
 
 
 @pytest.mark.django_db
-def test_approve_rolls_back_when_membership_creation_fails(
-    admin_api, request_factory, monkeypatch
-):
+def test_approve_rolls_back_when_membership_creation_fails(admin_api, request_factory, monkeypatch):
     item = request_factory()
     initial_request = type(item).objects.filter(pk=item.pk).values().get()
     initial_payments = list(item.payments.order_by("pk").values())
@@ -1439,7 +1437,11 @@ def test_concurrent_approve_and_reject_have_one_terminal_winner(active_user, req
 @pytest.mark.parametrize("field", ["customer_resolution", "user_id", "customer_id"])
 def test_approval_rejects_client_owner_or_retired_resolution(admin_api, request_factory, field):
     item = request_factory()
-    response = admin_api.post(request_url(item, "approve"), {"start_date": str(timezone.localdate()), field: "keep_existing"}, format="json")
+    response = admin_api.post(
+        request_url(item, "approve"),
+        {"start_date": str(timezone.localdate()), field: "keep_existing"},
+        format="json",
+    )
     assert response.status_code == 400
     item.refresh_from_db()
     assert item.membership_id is None
@@ -1454,7 +1456,9 @@ def test_approval_keeps_original_user_and_immutable_contract_identity(admin_api,
     owner.name = "Changed canonical name"
     owner.save(update_fields=["name"])
     ShippingAddress.objects.filter(user=owner).update(address="Changed canonical location")
-    response = admin_api.post(request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json")
+    response = admin_api.post(
+        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
+    )
     assert response.status_code == 200, response.json()
     membership = Membership.objects.get()
     assert membership.user_id == item.user_id
@@ -1504,7 +1508,9 @@ def test_approval_rejects_ineligible_original_purchaser(
 
 
 @pytest.mark.django_db
-def test_admin_membership_user_filter_and_scheduling_metadata_cover_all_pages(admin_api, active_user, request_factory, package_and_option):
+def test_admin_membership_user_filter_and_scheduling_metadata_cover_all_pages(
+    admin_api, active_user, request_factory, package_and_option
+):
     from memberships.services import add_months
 
     package, option = package_and_option
@@ -1512,9 +1518,23 @@ def test_admin_membership_user_filter_and_scheduling_metadata_cover_all_pages(ad
     other_owner = make_csa_user(phone="0987654321")
     start = timezone.localdate()
     for index in range(31):
-        membership = assign_membership(user_id=owner.pk, package_id=package.pk, price_option_id=option.pk, start_date=start, farmbrite_order_reference=f"USER-FILTER-{index}", actor=active_user)
+        membership = assign_membership(
+            user_id=owner.pk,
+            package_id=package.pk,
+            price_option_id=option.pk,
+            start_date=start,
+            farmbrite_order_reference=f"USER-FILTER-{index}",
+            actor=active_user,
+        )
         start = add_months(start, 3)
-    assign_membership(user_id=other_owner.pk, package_id=package.pk, price_option_id=option.pk, start_date=timezone.localdate(), farmbrite_order_reference="OTHER-USER", actor=active_user)
+    assign_membership(
+        user_id=other_owner.pk,
+        package_id=package.pk,
+        price_option_id=option.pk,
+        start_date=timezone.localdate(),
+        farmbrite_order_reference="OTHER-USER",
+        actor=active_user,
+    )
 
     response = admin_api.get("/api/v1/admin/memberships", {"user_id": str(owner.pk), "page": 2})
     assert response.status_code == 200
@@ -1524,6 +1544,8 @@ def test_admin_membership_user_filter_and_scheduling_metadata_cover_all_pages(ad
     assert len(body["data"]) == 1
     assert all(row["user_id"] == str(owner.pk) for row in body["data"])
     assert body["meta"]["next_available_start_date"] == membership.end_date.isoformat()
-    searched = admin_api.get("/api/v1/admin/memberships", {"user_id": str(owner.pk), "search": "not-present"})
+    searched = admin_api.get(
+        "/api/v1/admin/memberships", {"user_id": str(owner.pk), "search": "not-present"}
+    )
     assert searched.json()["meta"]["total"] == 0
     assert searched.json()["meta"]["next_available_start_date"] == membership.end_date.isoformat()

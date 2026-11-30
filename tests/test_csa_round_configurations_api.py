@@ -251,7 +251,11 @@ def test_deleting_a_draft_configuration_keeps_round_count(context, admin_client,
 
 @pytest.mark.django_db(transaction=True)
 def test_backfill_preserves_round_ids_selections_and_draft_companion_delivery(
-    active_user, store_product, supported_area, empty_user_csa_schema_reverse, monkeypatch,
+    active_user,
+    store_product,
+    supported_area,
+    empty_user_csa_schema_reverse,
+    monkeypatch,
 ):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
@@ -265,9 +269,9 @@ def test_backfill_preserves_round_ids_selections_and_draft_companion_delivery(
     backfilled = [("memberships", "0041_csa_round_configuration_backfill")]
     try:
         executor.migrate(legacy)
-        apps = MigrationExecutor(connection)._create_project_state(
-            with_applied_migrations=True
-        ).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         membership, _ = legacy_membership(apps, user=active_user, product=store_product)
         OldRound = apps.get_model("memberships", "CSARound")
         OldSchedule = apps.get_model("memberships", "CSARoundRecurrence")

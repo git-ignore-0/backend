@@ -46,7 +46,6 @@ from memberships.models import (
     Product as QuotaGroup,
 )
 from memberships.services import InsufficientQuota, create_usage_order, ensure_due_cycles
-from tests.csa_helpers import create_csa_user
 
 PROVINCE = "66"
 WARD = "22015"
@@ -384,21 +383,13 @@ def attach_active_membership(user, product):
     product.csa_quota_group = group
     product.csa_quota_cost = 2
     product.save(update_fields=["csa_quota_group", "csa_quota_cost", "updated_at"])
-    customer = create_csa_user(
-        user=user,
-        name=user.name,
-        phone_e164=user.login_phone_number,
-        province_code=PROVINCE,
-        ward_code=WARD,
-        address="Số 12 Nguyễn Huệ",
-    )
     package = MembershipPackage.objects.create(name="CSA", quota_policy=QuotaPolicy.EXPIRE)
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=1, monthly_price_vnd=1_000_000
     )
     today = timezone.localdate()
     membership = Membership.objects.create(
-        user=customer,
+        user=user,
         package=package,
         price_option=option,
         package_name_snapshot="CSA",
@@ -2704,74 +2695,96 @@ def test_farm_deactivation_uses_store_inventory_lock_order(active_user, store_pr
     assert locked_models[:3] == ["commerce.product", "farms.farmproduct", "farms.farm"]
 
 
-@pytest.mark.django_db
+@pytest.fixture
+def legacy_store_usage_history(
+    active_user, store_product, transactional_db, empty_user_csa_schema_reverse
+):
+    from django.db.migrations.executor import MigrationExecutor
+
+    from tests.historical_csa_helpers import legacy_membership, legacy_store_history
+
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    executor.migrate([("memberships", "0045_farm_stock_assignment")])
+    historical = (
+        MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+    )
+    member, quota = legacy_membership(historical, user=active_user, product=store_product)
+    order, _ = legacy_store_history(
+        historical, user=active_user, product=store_product, quota=quota
+    )
+    Usage = historical.get_model("memberships", "MembershipUsageOrder")
+    usage = Usage.objects.get(store_order_id=order.pk)
+    Usage.objects.filter(pk=usage.pk).update(
+        store_order=None, idempotency_key=order.create_idempotency_key
+    )
+    try:
+        yield historical, member, quota, order, usage, latest
+    finally:
+        MigrationExecutor(connection).migrate(latest)
+
+
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_store_usage_migration_links_legacy_allocations_and_preserves_reversal(
-    zero_shipping_fee, active_user, access_token, store_product, cancelled
+    legacy_store_usage_history, active_user, cancelled
 ):
     from importlib import import_module
     from types import SimpleNamespace
 
-    from django.apps import apps
+    from django.db.migrations.executor import MigrationExecutor
 
     from commerce.store_orders import cancel_store_order
-    from memberships.models import MembershipUsageOrder
 
-    membership = attach_active_membership(active_user, store_product)
-    data = create_review_quota_checkout(active_user, access_token, store_product)
-    order = approve_review_order(data, active_user)
+    historical, member, quota, order, usage, latest = legacy_store_usage_history
     if cancelled:
-        cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="cancel"
-        )
-    usage = MembershipUsageOrder.objects.get(store_order=order)
-    # The pre-link version stored the checkout UUID in the usage ledger.
-    MembershipUsageOrder.objects.filter(pk=usage.pk).update(
-        store_order=None, idempotency_key=order.create_idempotency_key
-    )
+        # Preserve a completed historical reversal, without invoking current
+        # ownership services against the old schema.
+        historical.get_model("memberships", "MembershipUsageOrder").objects.filter(
+            pk=usage.pk
+        ).update(status="reversed", reversed_at=timezone.now())
+        type(quota).objects.filter(pk=quota.pk).update(remaining_units=4)
     migration = import_module("memberships.migrations.0031_store_usage_link")
     for _ in range(2):
-        migration.link_existing_store_usage(apps, SimpleNamespace(connection=connection))
+        migration.link_existing_store_usage(historical, SimpleNamespace(connection=connection))
     usage.refresh_from_db()
     assert usage.store_order_id == order.pk
     assert usage.status == ("reversed" if cancelled else "applied")
+    MigrationExecutor(connection).migrate(latest)
     if not cancelled:
         cancel_store_order(
             order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="cancel"
         )
-    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
-    assert quota.remaining_units == 4
+    current_quota = MembershipCycleQuota.objects.get(cycle__membership_id=member.pk)
+    assert current_quota.remaining_units == 4
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("mismatch", ["owner", "allocations", "note"])
-def test_store_usage_migration_never_guesses_from_uuid_alone(
-    zero_shipping_fee, active_user, access_token, store_product, mismatch
-):
+def test_store_usage_migration_never_guesses_from_uuid_alone(legacy_store_usage_history, mismatch):
     from importlib import import_module
     from types import SimpleNamespace
 
-    from django.apps import apps
-
-    from memberships.models import MembershipUsageAllocation, MembershipUsageOrder
-
-    attach_active_membership(active_user, store_product)
-    data = create_review_quota_checkout(active_user, access_token, store_product)
-    order = approve_review_order(data, active_user)
-    usage = MembershipUsageOrder.objects.get(store_order=order)
-    MembershipUsageOrder.objects.filter(pk=usage.pk).update(
-        store_order=None, idempotency_key=order.create_idempotency_key
-    )
+    historical, _, _, order, usage, _ = legacy_store_usage_history
+    Usage = historical.get_model("memberships", "MembershipUsageOrder")
+    Allocation = historical.get_model("memberships", "MembershipUsageAllocation")
     if mismatch == "owner":
-        StoreOrder.objects.filter(pk=order.pk).update(buyer_user=None)
+        type(order).objects.filter(pk=order.pk).update(buyer_user=None)
     elif mismatch == "allocations":
-        MembershipUsageAllocation.objects.filter(line__order=usage).update(units=1)
+        Allocation.objects.filter(line__order_id=usage.pk).update(units=1)
     else:
-        MembershipUsageOrder.objects.filter(pk=usage.pk).update(note="Manual CSA usage")
-    migration = import_module("memberships.migrations.0031_store_usage_link")
-    migration.link_existing_store_usage(apps, SimpleNamespace(connection=connection))
-    usage.refresh_from_db()
-    assert usage.store_order_id is None
+        Usage.objects.filter(pk=usage.pk).update(note="Manual CSA usage")
+    try:
+        migration = import_module("memberships.migrations.0031_store_usage_link")
+        migration.link_existing_store_usage(historical, SimpleNamespace(connection=connection))
+        usage.refresh_from_db()
+        assert usage.store_order_id is None
+    finally:
+        # Remove only this disposable fixture's intentional conflict before the
+        # irreversible U03 guard validates the historical database on teardown.
+        type(order).objects.filter(pk=order.pk).update(buyer_user_id=order.buyer_user_id)
+        Allocation.objects.filter(line__order_id=usage.pk).update(units=2)
+        Usage.objects.filter(pk=usage.pk).update(note=f"Store order {order.reference_code}")
 
 
 @pytest.mark.django_db

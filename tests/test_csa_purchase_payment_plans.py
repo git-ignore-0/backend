@@ -25,10 +25,10 @@ from memberships.models import (
     Product,
     QuotaPolicy,
 )
-from tests.csa_user_helpers import purchase_client, purchase_user  # noqa: F401
-
 from memberships.purchases import update_membership_payment_settings
 from memberships.terms import get_current_csa_terms
+from tests.csa_user_helpers import purchase_client as purchase_client
+from tests.csa_user_helpers import purchase_user as purchase_user
 
 CREATE_URL = "/api/v1/public/csa-purchase-requests"
 CATALOG_URL = "/api/v1/public/membership-packages"
@@ -112,6 +112,7 @@ def make_plan(option, *, payment_type=MembershipPaymentType.FULL, active=True, o
 def post_purchase(purchase_client):
     def post(payload):
         return purchase_client.post(CREATE_URL, payload, format="json")
+
     return post
 
 
@@ -119,8 +120,8 @@ def post_purchase(purchase_client):
 @pytest.mark.parametrize(
     "payment_type", [MembershipPaymentType.FULL, MembershipPaymentType.INSTALLMENT]
 )
-def test_request_snapshots_selected_plan_and_uses_plan_amount(post_purchase,
-    catalog, payment_settings, purchase_payload, payment_type
+def test_request_snapshots_selected_plan_and_uses_plan_amount(
+    post_purchase, catalog, payment_settings, purchase_payload, payment_type
 ):
     _package, option = catalog
     plan = make_plan(option, payment_type=payment_type)
@@ -169,8 +170,8 @@ def test_request_snapshots_selected_plan_and_uses_plan_amount(post_purchase,
 
 
 @pytest.mark.django_db
-def test_request_snapshot_and_admin_detail_do_not_read_changed_live_plan(post_purchase,
-    catalog, payment_settings, purchase_payload, active_user, access_token
+def test_request_snapshot_and_admin_detail_do_not_read_changed_live_plan(
+    post_purchase, catalog, payment_settings, purchase_payload, active_user, access_token
 ):
     _package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
@@ -218,7 +219,9 @@ def test_request_snapshot_and_admin_detail_do_not_read_changed_live_plan(post_pu
 
 
 @pytest.mark.django_db
-def test_legacy_create_and_read_without_plan(post_purchase, catalog, payment_settings, purchase_payload):
+def test_legacy_create_and_read_without_plan(
+    post_purchase, catalog, payment_settings, purchase_payload
+):
     response = post_purchase(purchase_payload)
     assert response.status_code == 201
     data = response.json()["data"]
@@ -231,8 +234,8 @@ def test_legacy_create_and_read_without_plan(post_purchase, catalog, payment_set
 
 
 @pytest.mark.django_db
-def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(purchase_client, post_purchase,
-    catalog, payment_settings, purchase_payload, purchase_user
+def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(
+    purchase_client, post_purchase, catalog, payment_settings, purchase_payload, purchase_user
 ):
     plan = make_plan(catalog[1])
     created = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
@@ -260,7 +263,9 @@ def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(purchase_
 
 
 @pytest.mark.django_db
-def test_active_plan_requires_explicit_selection(post_purchase, catalog, payment_settings, purchase_payload):
+def test_active_plan_requires_explicit_selection(
+    post_purchase, catalog, payment_settings, purchase_payload
+):
     make_plan(catalog[1])
     response = post_purchase(purchase_payload)
     assert response.status_code == 409
@@ -269,7 +274,9 @@ def test_active_plan_requires_explicit_selection(post_purchase, catalog, payment
 
 
 @pytest.mark.django_db
-def test_nonexistent_or_unavailable_plan_is_rejected(post_purchase, catalog, payment_settings, purchase_payload):
+def test_nonexistent_or_unavailable_plan_is_rejected(
+    post_purchase, catalog, payment_settings, purchase_payload
+):
     missing = post_purchase({**purchase_payload, "payment_plan_id": str(uuid.uuid4())})
     assert missing.status_code == 409
     assert missing.json()["errors"] == [{"code": "csa_purchase_payment_plan_unavailable"}]
@@ -281,7 +288,9 @@ def test_nonexistent_or_unavailable_plan_is_rejected(post_purchase, catalog, pay
 
 
 @pytest.mark.django_db
-def test_plan_from_other_option_or_package_is_rejected(post_purchase, catalog, payment_settings, purchase_payload):
+def test_plan_from_other_option_or_package_is_rejected(
+    post_purchase, catalog, payment_settings, purchase_payload
+):
     package, _option = catalog
     other_option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=6, monthly_price_vnd=400_000
@@ -300,8 +309,8 @@ def test_plan_from_other_option_or_package_is_rejected(post_purchase, catalog, p
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("corruption", ["missing", "amount", "cycles", "sequence"])
-def test_invalid_plan_config_is_never_snapshotted(post_purchase,
-    catalog, payment_settings, purchase_payload, corruption
+def test_invalid_plan_config_is_never_snapshotted(
+    post_purchase, catalog, payment_settings, purchase_payload, corruption
 ):
     plan = make_plan(catalog[1], payment_type=MembershipPaymentType.INSTALLMENT)
     lines = list(plan.installments.all())
@@ -330,7 +339,9 @@ def test_invalid_plan_config_is_never_snapshotted(post_purchase,
         "installments",
     ],
 )
-def test_client_cannot_supply_snapshot_fields(post_purchase, catalog, payment_settings, purchase_payload, field):
+def test_client_cannot_supply_snapshot_fields(
+    post_purchase, catalog, payment_settings, purchase_payload, field
+):
     response = post_purchase({**purchase_payload, field: "fake"})
     assert response.status_code == 400
     assert field in response.json()["errors"][0]["fields"]
@@ -403,8 +414,14 @@ def test_catalog_only_includes_active_valid_plans_in_order_without_n_plus_one(
 
 
 @pytest.mark.django_db
-def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(purchase_client, post_purchase,
-    catalog, payment_settings, purchase_payload, active_user, access_token
+def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(
+    purchase_client,
+    post_purchase,
+    catalog,
+    payment_settings,
+    purchase_payload,
+    active_user,
+    access_token,
 ):
     plan = make_plan(catalog[1], payment_type=MembershipPaymentType.INSTALLMENT)
     created = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
@@ -453,8 +470,8 @@ def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(purchase_clie
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_plan_deactivation_cannot_create_request_with_stale_active_plan(post_purchase,
-    catalog, payment_settings, purchase_payload
+def test_concurrent_plan_deactivation_cannot_create_request_with_stale_active_plan(
+    post_purchase, catalog, payment_settings, purchase_payload
 ):
     plan = make_plan(catalog[1])
     locked = threading.Event()

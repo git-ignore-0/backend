@@ -15,7 +15,7 @@ def batches(queryset):
         page = queryset.order_by("pk")
         if last_pk is not None:
             page = page.filter(pk__gt=last_pk)
-        rows = list(page[:policy.BATCH_SIZE])
+        rows = list(page[: policy.BATCH_SIZE])
         if not rows:
             return
         yield rows
@@ -29,11 +29,15 @@ def validate_backfill(apps, schema_editor):
     bad = Membership.objects.using(alias).filter(user_id=None)
     mismatch = Membership.objects.using(alias).exclude(user_id=F("customer__user_id"))
     if bad.exists() or mismatch.exists():
-        raise RuntimeError("U03 migration blocked: membership backfill is incomplete or conflicting")
+        raise RuntimeError(
+            "U03 migration blocked: membership backfill is incomplete or conflicting"
+        )
     Customer = apps.get_model("memberships", "CSACustomer")
     for source, target in (
-        Customer.objects.using(alias).order_by("pk")
-        .values_list("note", "user__note").iterator(chunk_size=policy.BATCH_SIZE)
+        Customer.objects.using(alias)
+        .order_by("pk")
+        .values_list("note", "user__note")
+        .iterator(chunk_size=policy.BATCH_SIZE)
     ):
         if source != "" and source != target:
             raise RuntimeError("U03 migration blocked: historical note was not preserved")
@@ -54,7 +58,9 @@ def backfill(apps, schema_editor):
         for rows in batches(Membership.objects.using(alias).select_related("customer")):
             for row in rows:
                 row.user_id = row.customer.user_id
-            Membership.objects.using(alias).bulk_update(rows, ["user"], batch_size=policy.BATCH_SIZE)
+            Membership.objects.using(alias).bulk_update(
+                rows, ["user"], batch_size=policy.BATCH_SIZE
+            )
         for rows in batches(Customer.objects.using(alias).select_related("user")):
             users = []
             for row in rows:

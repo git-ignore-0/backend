@@ -101,9 +101,9 @@ def collect_integrity(apps, using):
     )
     add(
         "selection_usage_membership_mismatch",
-        Selection.objects.using(using).filter(current_usage_id__isnull=False).exclude(
-            membership_id=F("current_usage__membership_id")
-        ),
+        Selection.objects.using(using)
+        .filter(current_usage_id__isnull=False)
+        .exclude(membership_id=F("current_usage__membership_id")),
     )
     add(
         "usage_selection_membership_mismatch",
@@ -114,12 +114,17 @@ def collect_integrity(apps, using):
     for model_name, path, owner in (
         ("MembershipCycleQuota", "product_snapshot__membership_id", "cycle__membership_id"),
         ("MembershipUsageLine", "product_snapshot__membership_id", "order__membership_id"),
-        ("MembershipUsageAllocation", "cycle_quota__cycle__membership_id", "line__order__membership_id"),
+        (
+            "MembershipUsageAllocation",
+            "cycle_quota__cycle__membership_id",
+            "line__order__membership_id",
+        ),
         ("CSAQuotaHold", "cycle_quota__cycle__membership_id", "selection__membership_id"),
     ):
         add(
             f"{model_name.lower()}_membership_mismatch",
-            apps.get_model("memberships", model_name).objects.using(using)
+            apps.get_model("memberships", model_name)
+            .objects.using(using)
             .exclude(**{path: F(owner)}),
         )
     add(
@@ -131,7 +136,9 @@ def collect_integrity(apps, using):
     )
     add(
         "store_selection_buyer_mismatch",
-        Selection.objects.using(using).filter(order_id__isnull=False).filter(
+        Selection.objects.using(using)
+        .filter(order_id__isnull=False)
+        .filter(
             Q(order__buyer_user_id=None)
             | ~Q(order__buyer_user_id=F("membership__customer__user_id"))
         ),
@@ -169,7 +176,9 @@ def collect_integrity(apps, using):
     )
     add(
         "guest_status_unresolved",
-        guest.exclude(status__in=["pending", "payment_confirmed", "approved", "rejected", "expired"]),
+        guest.exclude(
+            status__in=["pending", "payment_confirmed", "approved", "rejected", "expired"]
+        ),
     )
     add(
         "guest_approved_owner_unresolved",
@@ -179,8 +188,9 @@ def collect_integrity(apps, using):
     )
     add(
         "guest_contract_requires_servicing",
-        contracts.filter(purchase_request__user_id=None, purchase_request_id__isnull=False)
-        .filter(current_version__remaining_amount__gt=0),
+        contracts.filter(purchase_request__user_id=None, purchase_request_id__isnull=False).filter(
+            current_version__remaining_amount__gt=0
+        ),
     )
     info["retained_guest_history"] = finding(
         guest.filter(status__in=["approved", "rejected", "expired"])
@@ -211,20 +221,32 @@ def collect_integrity(apps, using):
 
     duplicate_users = (
         purchases.filter(user_id__isnull=False, open_slot=True)
-        .order_by().values("user_id").annotate(total=Count("pk")).filter(total__gt=1)
+        .order_by()
+        .values("user_id")
+        .annotate(total=Count("pk"))
+        .filter(total__gt=1)
         .values("user_id")
     )
-    add("purchase_user_open_slot_conflict", purchases.filter(open_slot=True, user_id__in=duplicate_users))
+    add(
+        "purchase_user_open_slot_conflict",
+        purchases.filter(open_slot=True, user_id__in=duplicate_users),
+    )
     # Preserve existing half-open date boundaries and the rule that every
     # non-revoked membership (including frozen/ended) participates in overlap.
-    overlapping = memberships.exclude(status="revoked").filter(
-        customer__user_id=OuterRef("customer__user_id"),
-        start_date__lt=OuterRef("end_date"),
-        end_date__gt=OuterRef("start_date"),
-    ).exclude(pk=OuterRef("pk"))
+    overlapping = (
+        memberships.exclude(status="revoked")
+        .filter(
+            customer__user_id=OuterRef("customer__user_id"),
+            start_date__lt=OuterRef("end_date"),
+            end_date__gt=OuterRef("start_date"),
+        )
+        .exclude(pk=OuterRef("pk"))
+    )
     add(
         "membership_overlap",
-        memberships.exclude(status="revoked").annotate(overlap=Exists(overlapping)).filter(overlap=True),
+        memberships.exclude(status="revoked")
+        .annotate(overlap=Exists(overlapping))
+        .filter(overlap=True),
     )
     # These models' native constraints normally rule out orphans. Check actual
     # rows too, including deployments where FK checks were once disabled.
@@ -236,11 +258,17 @@ def collect_integrity(apps, using):
                 if not field.many_to_one and not field.one_to_one:
                     continue
                 related = field.remote_field.model
-                orphan = model.objects.using(using).filter(
-                    **{f"{field.attname}__isnull": False}
-                ).exclude(**{
-                    f"{field.attname}__in": related.objects.using(using).values(field.target_field.name)
-                })
+                orphan = (
+                    model.objects.using(using)
+                    .filter(**{f"{field.attname}__isnull": False})
+                    .exclude(
+                        **{
+                            f"{field.attname}__in": related.objects.using(using).values(
+                                field.target_field.name
+                            )
+                        }
+                    )
+                )
                 add(f"orphan_{model._meta.model_name}_{field.name}", orphan)
     return {"migration_blockers": blockers, "informational": info}
 
@@ -248,7 +276,9 @@ def collect_integrity(apps, using):
 def guard(apps, schema_editor):
     report = collect_integrity(apps, schema_editor.connection.alias)
     if report["migration_blockers"]:
-        raise RuntimeError("U03 migration blocked: " + json.dumps(report["migration_blockers"], sort_keys=True))
+        raise RuntimeError(
+            "U03 migration blocked: " + json.dumps(report["migration_blockers"], sort_keys=True)
+        )
 
 
 class Migration(migrations.Migration):

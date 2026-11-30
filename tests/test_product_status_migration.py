@@ -165,7 +165,10 @@ def test_status_constraint_migration_reports_mismatches_without_rewriting_rows(
 
 @pytest.mark.django_db(transaction=True)
 def test_status_schema_roundtrip_preserves_order_and_csa_history(
-    active_user, store_product, supported_area, empty_user_csa_schema_reverse,
+    active_user,
+    store_product,
+    supported_area,
+    empty_user_csa_schema_reverse,
 ):
     from tests.historical_csa_helpers import (
         legacy_membership,
@@ -178,9 +181,9 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
     try:
         # Establish old ownership before inserting any retained CSA data.
         executor.migrate([("memberships", "0045_farm_stock_assignment")])
-        apps = MigrationExecutor(connection)._create_project_state(
-            with_applied_migrations=True
-        ).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         product = store_product
         membership, quota = legacy_membership(apps, user=active_user, product=product)
         legacy_store_history(apps, user=active_user, product=product, quota=quota)
@@ -206,9 +209,11 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
         )
 
         def history():
-            apps = MigrationExecutor(connection)._create_project_state(
-                with_applied_migrations=True
-            ).apps
+            apps = (
+                MigrationExecutor(connection)
+                ._create_project_state(with_applied_migrations=True)
+                .apps
+            )
             return {
                 f"{app}.{model}": list(apps.get_model(app, model).objects.order_by("pk").values())
                 for app, model in models

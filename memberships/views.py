@@ -274,9 +274,7 @@ def csa_purchase_error(error):
         http_status = status.HTTP_409_CONFLICT
     elif isinstance(
         error,
-        (
-            PurchaseStartDateInvalid,
-        ),
+        (PurchaseStartDateInvalid,),
     ):
         http_status = status.HTTP_400_BAD_REQUEST
     elif isinstance(error, CSAPaymentAmountMismatch):
@@ -2423,12 +2421,14 @@ class AdminMembershipViewSet(viewsets.ViewSet):
             )
         next_available_start_date = None
         if user_id is not None:
-            latest_end = Membership.objects.filter(user_id=user_id).exclude(
-                status=MembershipStatus.REVOKED
-            ).aggregate(
-                latest_end=Max("end_date")
-            )["latest_end"]
-            next_available_start_date = max(timezone.localdate(), latest_end or timezone.localdate())
+            latest_end = (
+                Membership.objects.filter(user_id=user_id)
+                .exclude(status=MembershipStatus.REVOKED)
+                .aggregate(latest_end=Max("end_date"))["latest_end"]
+            )
+            next_available_start_date = max(
+                timezone.localdate(), latest_end or timezone.localdate()
+            )
         items, meta = paginate(queryset, query.validated_data["page"])
         if next_available_start_date is not None:
             meta["next_available_start_date"] = next_available_start_date.isoformat()
