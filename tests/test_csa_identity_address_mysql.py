@@ -19,6 +19,7 @@ from memberships.models import (
     CSAContractVersion,
     CSACoupon,
     CSAPurchasePayment,
+    CSAPurchasePaymentStatus,
     CSAPurchaseRequest,
     Membership,
 )
@@ -187,7 +188,9 @@ def test_suspension_races_with_csa_purchase_under_real_user_lock(
         item = CSAPurchaseRequest.objects.get(pk=results["purchase"]["id"])
         assert item.user_id == user.pk
         assert item.status == ("pending" if operation == "create" else "payment_confirmed")
-        assert item.payments.count() == 1
+        assert item.payments.count() == (0 if operation == "create" else 1)
+        if operation != "create":
+            assert item.payments.get().status == CSAPurchasePaymentStatus.REPORTED
         assert not Membership.objects.exists() and not CSAContract.objects.exists()
         coupon.refresh_from_db()
         assert coupon.used_count == (1 if operation == "confirm_quote" else 0)
