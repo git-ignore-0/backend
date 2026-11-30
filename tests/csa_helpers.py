@@ -49,3 +49,23 @@ def create_csa_user(
             **fields,
         )
     return prepare_csa_user(user, province_code=province_code, ward_code=ward_code, address=address)
+
+
+def ensure_published_csa_terms():
+    # Transaction tests flush migration seed data between cases.
+    from memberships.models import CSATermsClause, CSATermsDocument
+    from memberships.terms import publish_csa_terms
+
+    if not CSATermsDocument.objects.filter(status=CSATermsDocument.Status.PUBLISHED).exists():
+        draft = CSATermsDocument.objects.create(
+            version="VOUCHER_TEST_TERMS", title_vi="Điều khoản", title_en="Terms"
+        )
+        CSATermsClause.objects.create(
+            document=draft,
+            key="delivery",
+            heading_vi="Giao hàng",
+            heading_en="Delivery",
+            paragraphs_vi=["Giao hàng."],
+            paragraphs_en=["Delivery."],
+        )
+        publish_csa_terms(draft, actor=None, expected_revision=1)

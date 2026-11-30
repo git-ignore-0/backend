@@ -44,6 +44,7 @@ from memberships.purchases import (
     _load_payment_quote,
     _quote_token,
     confirm_csa_payment_quote,
+    confirm_csa_purchase_payment,
     create_csa_payment_quote,
     create_csa_purchase_request,
     csa_payment_quote_payload,
@@ -52,12 +53,41 @@ from memberships.purchases import (
 from memberships.terms import get_current_csa_terms, publish_csa_terms
 from memberships.tracker import tracker_request_payload
 from memberships.views import admin_csa_purchase_payload, csa_purchase_error
+from tests.csa_helpers import ensure_published_csa_terms
 from tests.csa_user_helpers import purchase_client as purchase_client
 from tests.csa_user_helpers import purchase_user as purchase_user
 
 QUOTE_URL = "/api/v1/public/csa-payment-quotes"
 CONFIRM_URL = "/api/v1/public/csa-purchase-requests/confirm-transfer"
 BANK = {"bin": "970436", "name": "Vietcombank"}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("operation", ["create", "confirm_payment", "confirm_quote"])
+def test_purchase_operations_have_terms_without_migration_seed(
+    catalog, payment_settings, purchase_user, operation
+):
+    from tests.test_voucher_lifecycle import csa_quote
+
+    CSATermsDocument.objects.all().delete()
+    assert not CSATermsDocument.objects.exists()
+    ensure_published_csa_terms()
+    published_before = list(CSATermsDocument.objects.order_by("pk").values())
+    ensure_published_csa_terms()
+    assert list(CSATermsDocument.objects.order_by("pk").values()) == published_before
+    package, option = catalog
+    if operation == "confirm_quote":
+        token = csa_quote(catalog, purchase_user, make_coupon(value="100000"))
+        item = confirm_csa_payment_quote(quote_token=token, user=purchase_user)
+    else:
+        item = create_csa_purchase_request(
+            package_id=package.pk, price_option_id=option.pk, user=purchase_user
+        )
+        if operation == "confirm_payment":
+            item = confirm_csa_purchase_payment(request_id=item.pk, user=purchase_user)
+    assert item.terms_version == get_current_csa_terms("vi")["version"]
+    assert item.status == ("pending" if operation == "create" else "payment_confirmed")
+    assert item.payments.count() == (0 if operation == "create" else 1)
 
 
 @pytest.fixture(autouse=True)

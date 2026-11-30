@@ -26,6 +26,7 @@ from memberships.purchases import (
     mark_csa_purchase_request_refunded,
     reject_csa_purchase_request,
 )
+from tests.csa_helpers import ensure_published_csa_terms
 from tests.test_csa_payment_quotes import catalog as catalog
 from tests.test_shared_store_vouchers import checkout_body, preview
 from tests.test_shared_store_vouchers import context as context
@@ -43,23 +44,7 @@ pytestmark = pytest.mark.django_db
 
 
 def csa_quote(catalog, user, voucher):
-    # Transaction tests flush migration seed data between cases.
-    from memberships.models import CSATermsClause, CSATermsDocument
-    from memberships.terms import publish_csa_terms
-
-    if not CSATermsDocument.objects.filter(status=CSATermsDocument.Status.PUBLISHED).exists():
-        draft = CSATermsDocument.objects.create(
-            version="VOUCHER_TEST_TERMS", title_vi="Điều khoản", title_en="Terms"
-        )
-        CSATermsClause.objects.create(
-            document=draft,
-            key="delivery",
-            heading_vi="Giao hàng",
-            heading_en="Delivery",
-            paragraphs_vi=["Giao hàng."],
-            paragraphs_en=["Delivery."],
-        )
-        publish_csa_terms(draft, actor=None, expected_revision=1)
+    ensure_published_csa_terms()
     package, option = catalog
     return create_csa_payment_quote(
         package_id=package.pk, price_option_id=option.pk, user=user, coupon_code=voucher.code

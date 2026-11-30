@@ -29,6 +29,7 @@ from memberships.purchases import (
     confirm_csa_purchase_payment,
     create_csa_purchase_request,
 )
+from tests.csa_helpers import ensure_published_csa_terms
 from tests.csa_user_helpers import purchase_user as purchase_user
 from tests.test_csa_payment_quotes import catalog as catalog
 from tests.test_csa_payment_quotes import make_coupon
@@ -126,6 +127,7 @@ def run_ordered_user_race(*, winner, operations):
 def test_suspension_races_with_csa_purchase_under_real_user_lock(
     catalog, payment_settings, purchase_user, oauth_application, operation, winner
 ):
+    ensure_published_csa_terms()
     user = purchase_user
     package, option = catalog
     coupon = make_coupon(value="100000")
