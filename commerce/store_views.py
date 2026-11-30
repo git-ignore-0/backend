@@ -35,6 +35,7 @@ from commerce.public_catalog import (
 from commerce.serializers import (
     AdminCreationQuerySerializer,
     AdminStoreOrderCreateSerializer,
+    AdminStoreOrderQuerySerializer,
     AdminStoreOrderQuoteSerializer,
     PublicStoreLocaleSerializer,
     StoreActionSerializer,
@@ -648,11 +649,14 @@ class SelfStoreBuyAgainView(APIView):
 class AdminStoreOrderListView(APIView):
     permission_classes = [IsWebsiteAdmin]
 
+    def finalize_response(self, request, response, *args, **kwargs):
+        return no_store(super().finalize_response(request, response, *args, **kwargs))
+
     def get(self, request):
         if "creation_key" in request.query_params:
             return self.recover_creation(request)
 
-        query = StoreOrderQuerySerializer(data=request.query_params.dict())
+        query = AdminStoreOrderQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
         now = timezone.now()
         rows = filter_order_list_status(
@@ -660,6 +664,8 @@ class AdminStoreOrderListView(APIView):
             query.validated_data.get("status"),
             now=now,
         )
+        if user_id := query.validated_data.get("user_id"):
+            rows = rows.filter(buyer_user_id=user_id)
         if payment_status := query.validated_data.get("payment_status"):
             rows = filter_order_list_payment_status(rows, payment_status, now=now)
         if search := query.validated_data["search"]:

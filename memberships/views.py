@@ -1,7 +1,7 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import F, Max, Prefetch, Q, Sum
+from django.db.models import Case, F, Max, Prefetch, Q, Sum, Value, When
 from django.db.models.deletion import ProtectedError
 from django.db.models.functions import Round
 from django.http import FileResponse
@@ -49,6 +49,7 @@ from memberships.coupons import (
     discounted_plan,
     normalize_coupon_code,
 )
+from memberships.csa_payloads import localized_snapshot
 from memberships.expiry import expire_open_csa_purchase_requests_for_user
 from memberships.models import (
     CSAContract,
@@ -688,43 +689,6 @@ def package_payload(item, *, public=False, locale=MembershipContentLocale.VI):
     return data
 
 
-def _localized_snapshot(
-    *,
-    locale,
-    name_vi,
-    name_en,
-    legacy_name,
-    description_vi=None,
-    description_en=None,
-    legacy_description=None,
-):
-    names = {MembershipContentLocale.VI: name_vi, MembershipContentLocale.EN: name_en}
-    selected_locale = next(
-        (
-            candidate
-            for candidate in (locale, MembershipContentLocale.VI, MembershipContentLocale.EN)
-            if names[candidate]
-        ),
-        MembershipContentLocale.VI,
-    )
-    result = {
-        "name": names.get(selected_locale) or legacy_name,
-        "requested_locale": locale,
-        "content_locale": selected_locale,
-        "is_fallback": selected_locale != locale,
-        "snapshot_complete": bool(name_vi and name_en),
-    }
-    if legacy_description is not None:
-        descriptions = {
-            MembershipContentLocale.VI: description_vi or "",
-            MembershipContentLocale.EN: description_en or "",
-        }
-        result["description"] = (
-            descriptions[selected_locale] if names.get(selected_locale) else legacy_description
-        )
-    return result
-
-
 def membership_payload(
     item,
     *,
@@ -733,7 +697,7 @@ def membership_payload(
     include_user=False,
     admin=False,
 ):
-    content = _localized_snapshot(
+    content = localized_snapshot(
         locale=locale,
         name_vi=item.package_name_vi_snapshot,
         name_en=item.package_name_en_snapshot,
@@ -885,7 +849,7 @@ def quota_payload(
         }
         for snapshot in membership.product_snapshots.all()
         for content in [
-            _localized_snapshot(
+            localized_snapshot(
                 locale=locale,
                 name_vi=snapshot.product_name_vi_snapshot,
                 name_en=snapshot.product_name_en_snapshot,
@@ -916,7 +880,7 @@ def cycle_payload(membership, *, locale=MembershipContentLocale.VI):
                 }
                 for quota in cycle.quotas.all()
                 for content in [
-                    _localized_snapshot(
+                    localized_snapshot(
                         locale=locale,
                         name_vi=quota.product_snapshot.product_name_vi_snapshot,
                         name_en=quota.product_snapshot.product_name_en_snapshot,
@@ -978,7 +942,7 @@ def usage_payload(
             }
             for line in item.lines.all()
             for content in [
-                _localized_snapshot(
+                localized_snapshot(
                     locale=locale,
                     name_vi=line.product_snapshot.product_name_vi_snapshot,
                     name_en=line.product_snapshot.product_name_en_snapshot,
@@ -2404,14 +2368,43 @@ class AdminCSAPaymentRejectView(APIView):
 class AdminMembershipViewSet(viewsets.ViewSet):
     permission_classes = [IsWebsiteAdmin]
 
+    def finalize_response(self, request, response, *args, **kwargs):
+        return no_store(super().finalize_response(request, response, *args, **kwargs))
+
     def list(self, request):
         query = AdminMembershipQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
-        refresh_membership_statuses()
-        queryset = membership_queryset()
         user_id = query.validated_data.get("user_id")
+        as_of = timezone.localdate()
+        refresh_membership_statuses(
+            as_of=as_of, user=User(pk=user_id) if user_id is not None else None
+        )
+        queryset = membership_queryset()
         if user_id is not None:
             queryset = queryset.filter(user_id=user_id)
+        group = query.validated_data.get("group")
+        if group == "ongoing":
+            queryset = (
+                queryset.filter(
+                    status__in=[
+                        MembershipStatus.ACTIVE,
+                        MembershipStatus.FROZEN,
+                        MembershipStatus.SCHEDULED,
+                    ]
+                )
+                .annotate(
+                    group_rank=Case(
+                        When(status=MembershipStatus.ACTIVE, then=Value(0)),
+                        When(status=MembershipStatus.FROZEN, then=Value(1)),
+                        default=Value(2),
+                    )
+                )
+                .order_by("group_rank", "start_date", "id")
+            )
+        elif group == "history":
+            queryset = queryset.filter(
+                status__in=[MembershipStatus.ENDED, MembershipStatus.REVOKED]
+            ).order_by("-end_date", "-activated_at", "id")
         if search := query.validated_data["search"].strip():
             queryset = queryset.filter(
                 Q(user__email__icontains=search)
@@ -2426,9 +2419,7 @@ class AdminMembershipViewSet(viewsets.ViewSet):
                 .exclude(status=MembershipStatus.REVOKED)
                 .aggregate(latest_end=Max("end_date"))["latest_end"]
             )
-            next_available_start_date = max(
-                timezone.localdate(), latest_end or timezone.localdate()
-            )
+            next_available_start_date = max(as_of, latest_end or as_of)
         items, meta = paginate(queryset, query.validated_data["page"])
         if next_available_start_date is not None:
             meta["next_available_start_date"] = next_available_start_date.isoformat()

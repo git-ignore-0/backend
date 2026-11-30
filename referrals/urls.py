@@ -17,6 +17,7 @@ urlpatterns = [
     path("referrals/points", views.SelfPointHistoryView.as_view()),
     path("admin/users", views.AdminUserListView.as_view()),
     path("admin/users/<uuid:user_id>", views.AdminUserDetailView.as_view()),
+    path("admin/users/<uuid:user_id>/invited-users", views.AdminInvitedUsersView.as_view()),
     path("admin/users/<uuid:user_id>/points", views.AdminPointHistoryView.as_view()),
     path("admin/users/<uuid:user_id>/suspend", AdminAccountStateView.as_view(action="suspend")),
     path(

@@ -494,6 +494,19 @@ class StoreOrderQuerySerializer(StrictSerializer):
     )
 
 
+class AdminStoreOrderQuerySerializer(StoreOrderQuerySerializer):
+    user_id = serializers.UUIDField(required=False)
+
+    def to_internal_value(self, data):
+        if hasattr(data, "getlist"):
+            repeated = {
+                key: "Provide this parameter once." for key in data if len(data.getlist(key)) > 1
+            }
+            if repeated:
+                raise serializers.ValidationError(repeated)
+        return super().to_internal_value(data)
+
+
 class StoreGuestLookupSerializer(StrictSerializer):
     reference_code = serializers.CharField(max_length=24, trim_whitespace=True)
     phone_number = serializers.CharField(max_length=32, trim_whitespace=True)

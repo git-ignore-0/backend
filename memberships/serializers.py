@@ -269,6 +269,12 @@ class CSAPurchasePaymentConfirmSerializer(StrictSerializer):
 class AdminMembershipQuerySerializer(LocalePageQuerySerializer):
     user_id = serializers.UUIDField(required=False)
     search = serializers.CharField(max_length=254, allow_blank=True, default="")
+    group = serializers.ChoiceField(choices=("ongoing", "history"), required=False)
+
+    def validate(self, attrs):
+        if "group" in attrs and "user_id" not in attrs:
+            raise serializers.ValidationError({"group": "Requires user_id."})
+        return attrs
 
 
 class AdminCSAPurchaseRequestQuerySerializer(PageQuerySerializer):
