@@ -32,7 +32,7 @@ class CSAContractPDFUnavailable(CSAContractAccessError):
 
 def contract_queryset():
     return CSAContract.objects.select_related(
-        "membership__customer", "purchase_request", "current_version"
+        "membership__user", "purchase_request", "current_version"
     ).prefetch_related("versions", "purchase_request__payments")
 
 
@@ -97,7 +97,7 @@ def contract_payload(contract: CSAContract, *, admin: bool) -> dict:
         "source": contract.source,
         "status": contract.status,
         "membership_id": str(contract.membership_id),
-        "customer_id": str(contract.membership.customer_id),
+        "user_id": str(contract.membership.user_id),
         "package_name_snapshot": contract.package_name_snapshot,
         "price_option_name_snapshot": contract.price_option_name_snapshot,
         "amount_snapshot": str(contract.amount_snapshot),

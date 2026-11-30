@@ -46,6 +46,6 @@ def selection_payload(row, *, admin=False):
         "server_time": timezone.now().isoformat(),
     }
     if admin:
-        result["customer_id"] = str(row.membership.customer_id)
-        result["customer_name"] = row.membership.customer.name
+        result["user_id"] = str(row.membership.user_id)
+        result["user_name"] = row.membership.user.name
     return result

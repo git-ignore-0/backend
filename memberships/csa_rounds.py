@@ -21,6 +21,7 @@ from commerce.store_orders import (
     _translation,
 )
 from farms.models import Farm, FarmProduct
+from identity.locks import lock_user_for_shared_read
 from memberships.models import (
     CSARound,
     CSARoundConfiguration,
@@ -491,6 +492,12 @@ def _lock_resources(selection, product_ids):
     return list(Product.objects.select_for_update().filter(pk__in=ids).order_by("pk"))
 
 
+def _lock_selection_identities(selection, actor=None):
+    # Store/round resource prefix is already held. Membership ownership is immutable.
+    owner = selection.membership.user
+    _lock_checkout_identity(owner, actor=actor)
+
+
 def _entitled_membership(user, round_, existing, now):
     today = now.astimezone(VIETNAM).date()
     if existing:
@@ -501,7 +508,7 @@ def _entitled_membership(user, round_, existing, now):
     member = (
         Membership.objects.select_for_update()
         .filter(
-            customer__user=user,
+            user=user,
             start_date__lte=today,
             end_date__gt=today,
             status__in=["active", "scheduled"],
@@ -590,7 +597,7 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
     round_ = CSARound.objects.select_for_update().get(
         pk=round_id, published_at__isnull=False, cancelled_at__isnull=True
     )
-    existing = CSASelection.objects.filter(round=round_, membership__customer__user=user).first()
+    existing = CSASelection.objects.filter(round=round_, membership__user=user).first()
     if not lines and existing is None:
         _fail("csa_selection_empty")
     requested = [item["product_id"] for item in lines]
@@ -600,8 +607,8 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
     # Snapshot shipping once. Later edits/reselections keep this delivery contract
     # even when the member changes or deletes their current profile address.
     address = None
+    _lock_checkout_identity(user)
     if existing is None:
-        _lock_checkout_identity(user)
         address, _area, _saved_address = _address_for_checkout(user, None)
     now = supplied_now or timezone.now()
     member = _entitled_membership(user, round_, existing, now)
@@ -784,7 +791,6 @@ def _consume(selection, actor):
     )
     usage = MembershipUsageOrder.objects.create(
         membership=selection.membership,
-        customer=selection.membership.customer,
         idempotency_key=uuid.uuid4(),
         csa_selection=selection,
         note=f"CSA {selection.round_id}; order {selection.order_id}",
@@ -815,7 +821,7 @@ def _write_order(selection):
     order = selection.order
     if order is None:
         order = StoreOrder.objects.create(
-            buyer_user=selection.membership.customer.user,
+            buyer_user=selection.membership.user,
             create_idempotency_key=uuid.uuid4(),
             request_fingerprint=str(selection.pk),
             reference_code=_reference_code(),
@@ -865,6 +871,7 @@ def reopen_selection(*, selection_id, actor, deadline, now=None, expected_revisi
         pk=selection_id
     )
     _lock_resources(selection, [])
+    _lock_selection_identities(selection, actor)
     Membership.objects.select_for_update().get(pk=selection.membership_id)
     selection = (
         CSASelection.objects.select_for_update()
@@ -901,10 +908,11 @@ def confirm_selection(*, selection_id, user, now=None, expected_revision=None):
     supplied_now = now
     round_id = CSASelection.objects.values_list("round_id", flat=True).get(pk=selection_id)
     CSARound.objects.select_for_update().get(pk=round_id)
-    selection = CSASelection.objects.select_related("round", "membership__customer", "order").get(
-        pk=selection_id, membership__customer__user=user
+    selection = CSASelection.objects.select_related("round", "membership__user", "order").get(
+        pk=selection_id, membership__user=user
     )
     _lock_resources(selection, [])
+    _lock_selection_identities(selection, user)
     Membership.objects.select_for_update().get(pk=selection.membership_id)
     selection = CSASelection.objects.select_for_update().get(pk=selection_id)
     now = supplied_now or timezone.now()
@@ -954,6 +962,7 @@ def _cancel_locked(selection, actor, reason):
 def cancel_selection(*, selection_id, actor, reason):
     selection = CSASelection.objects.select_related("order").get(pk=selection_id)
     _lock_resources(selection, [])
+    _lock_selection_identities(selection, actor)
     Membership.objects.select_for_update().get(pk=selection.membership_id)
     selection = CSASelection.objects.select_for_update().get(pk=selection_id)
     if selection.order_id and selection.order.approved_at:
@@ -967,10 +976,11 @@ def _process_selection(selection_id, *, now=None):
     round_ = CSARound.objects.select_for_update().get(pk=round_id)
     if round_.published_at is None or round_.cancelled_at:
         return
-    selection = CSASelection.objects.select_related("membership__customer", "order").get(
+    selection = CSASelection.objects.select_related("membership__user", "order").get(
         pk=selection_id
     )
     _lock_resources(selection, [])
+    _lock_selection_identities(selection)
     member = Membership.objects.select_for_update().get(pk=selection.membership_id)
     selection = CSASelection.objects.select_for_update().get(pk=selection_id)
     now = now or timezone.now()
@@ -995,7 +1005,7 @@ def process_round(round_id, *, now=None, user=None, selection_ids=None):
         due |= Q(state="selecting")
     selections = round_.selections.filter(due)
     if user is not None:
-        selections = selections.filter(membership__customer__user=user)
+        selections = selections.filter(membership__user=user)
     if selection_ids is not None:
         selections = selections.filter(pk__in=selection_ids)
     for pk in selections.values_list("pk", flat=True).iterator():
@@ -1026,6 +1036,11 @@ def cancel_round(*, round_id, actor, reason, version=None):
         )
     )
     list(Product.objects.select_for_update().filter(pk__in=product_ids).order_by("pk"))
+    owner_ids = set(selections.values_list("membership__user_id", flat=True))
+    if actor:
+        owner_ids.add(actor.pk)
+    for owner_id in sorted(owner_ids):
+        lock_user_for_shared_read(owner_id)
     list(
         Membership.objects.select_for_update()
         .filter(pk__in=selections.values("membership_id"))
@@ -1151,7 +1166,7 @@ def process_due_rounds(*, now=None, user=None):
         .distinct()
     )
     if user is not None:
-        ids = ids.filter(selections__membership__customer__user=user)
+        ids = ids.filter(selections__membership__user=user)
     count = 0
     for pk in ids.iterator():
         process_round(pk, now=now, user=user)

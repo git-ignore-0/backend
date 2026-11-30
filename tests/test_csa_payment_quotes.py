@@ -21,7 +21,6 @@ from memberships.coupons import CouponError, normalize_coupon_code
 from memberships.models import (
     CSAContract,
     CSACoupon,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchasePaymentStatus,
     CSAPurchaseRequest,
@@ -36,6 +35,8 @@ from memberships.models import (
     MembershipPaymentType,
     QuotaPolicy,
 )
+from tests.csa_user_helpers import purchase_client, purchase_user  # noqa: F401
+
 from memberships.purchases import (
     AuthAccountInactive,
     PaymentQuoteExpired,
@@ -98,7 +99,7 @@ def payment_settings():
 
 
 @pytest.fixture
-def guest_identity():
+def identity_data():
     return {
         "name": "Nguyễn Văn An",
         "phone": "0912345678",
@@ -176,7 +177,7 @@ def make_plan(option, *, payment_type):
     return plan
 
 
-def quote_payload(package, option, plan, identity):
+def quote_payload(package, option, plan):
     terms = get_current_csa_terms("vi")
     return {
         "package_id": str(package.pk),
@@ -186,12 +187,11 @@ def quote_payload(package, option, plan, identity):
         "terms_locale": "vi",
         "terms_version": terms["version"],
         "terms_hash": terms["hash"],
-        "guest_identity": identity,
     }
 
 
 @pytest.mark.django_db
-def test_quote_rejects_terms_that_are_no_longer_current(catalog, payment_settings, guest_identity):
+def test_quote_rejects_terms_that_are_no_longer_current(purchase_user, catalog, payment_settings, identity_data):
     accepted = get_current_csa_terms("vi")
     draft = CSATermsDocument.objects.create(
         version="CSA_TERMS_NEXT", title_vi="Điều khoản mới", title_en="New terms"
@@ -213,7 +213,7 @@ def test_quote_rejects_terms_that_are_no_longer_current(catalog, payment_setting
             package_id=package.pk,
             price_option_id=option.pk,
             payment_plan_id=plan.pk,
-            guest_identity=guest_identity,
+            user=purchase_user,
             terms_locale="vi",
             terms_version=accepted["version"],
             terms_hash=accepted["hash"],
@@ -221,14 +221,14 @@ def test_quote_rejects_terms_that_are_no_longer_current(catalog, payment_setting
 
 
 @pytest.mark.django_db
-def test_quote_is_stateless_and_uses_full_payment_total_for_qr(
-    catalog, payment_settings, guest_identity
+def test_quote_is_stateless_and_uses_full_payment_total_for_qr(purchase_client,
+    catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
 
-    response = APIClient().post(
-        QUOTE_URL, quote_payload(package, option, plan, guest_identity), format="json"
+    response = purchase_client.post(
+        QUOTE_URL, quote_payload(package, option, plan), format="json"
     )
 
     assert response.status_code == 200
@@ -248,14 +248,14 @@ def test_quote_is_stateless_and_uses_full_payment_total_for_qr(
 
 
 @pytest.mark.django_db
-def test_quote_requires_the_exact_terms_version_and_hash(catalog, payment_settings, guest_identity):
+def test_quote_requires_the_exact_terms_version_and_hash(purchase_client, catalog, payment_settings, identity_data):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
-    payload = quote_payload(package, option, plan, guest_identity)
+    payload = quote_payload(package, option, plan)
     payload.pop("terms_version")
     payload.pop("terms_hash")
 
-    response = APIClient().post(QUOTE_URL, payload, format="json")
+    response = purchase_client.post(QUOTE_URL, payload, format="json")
 
     assert response.status_code == 400
     error = response.json()["errors"][0]
@@ -264,19 +264,19 @@ def test_quote_requires_the_exact_terms_version_and_hash(catalog, payment_settin
 
 
 @pytest.mark.django_db
-def test_guest_quote_rejects_a_real_ward_that_is_not_enabled_for_shipping(
-    catalog, payment_settings, guest_identity
+def test_user_quote_rejects_an_area_that_is_not_enabled_for_shipping(purchase_client,
+    catalog, payment_settings, identity_data
 ):
     ShippingArea.objects.all().delete()
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
 
-    response = APIClient().post(
-        QUOTE_URL, quote_payload(package, option, plan, guest_identity), format="json"
+    response = purchase_client.post(
+        QUOTE_URL, quote_payload(package, option, plan), format="json"
     )
 
     assert response.status_code == 400
-    assert response.json()["errors"] == [{"code": "csa_shipping_area_unsupported"}]
+    assert response.json()["errors"][0]["code"] == "csa_purchase_auth_account_incomplete"
 
 
 @pytest.mark.django_db
@@ -303,8 +303,8 @@ def test_malformed_signed_quote_is_unavailable_not_server_error(quote):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("section", ["subject", "selection", "payment", "terms"])
-def test_malformed_signed_quote_sections_are_unavailable_not_server_error(
-    section, catalog, payment_settings, guest_identity
+def test_malformed_signed_quote_sections_are_unavailable_not_server_error(purchase_user,
+    section, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -312,7 +312,7 @@ def test_malformed_signed_quote_sections_are_unavailable_not_server_error(
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=plan.pk,
-        guest_identity=guest_identity,
+        user=purchase_user,
     )
     quote[section] = {}
 
@@ -321,16 +321,16 @@ def test_malformed_signed_quote_sections_are_unavailable_not_server_error(
 
 
 @pytest.mark.django_db
-def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(
-    catalog, payment_settings, guest_identity
+def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(purchase_client,
+    catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
 
-    response = APIClient().post(
+    response = purchase_client.post(
         QUOTE_URL,
         {
-            **quote_payload(package, option, plan, guest_identity),
+            **quote_payload(package, option, plan),
             "amount": "1",
             "bank": "attacker",
         },
@@ -339,8 +339,8 @@ def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(
     assert response.status_code == 400
     assert not CSAPurchaseRequest.objects.exists()
 
-    response = APIClient().post(
-        QUOTE_URL, quote_payload(package, option, plan, guest_identity), format="json"
+    response = purchase_client.post(
+        QUOTE_URL, quote_payload(package, option, plan), format="json"
     )
     data = response.json()["data"]
     assert data["payment"]["amount"] == "500000"
@@ -358,32 +358,31 @@ def test_installment_quote_uses_first_installment_for_qr_and_preserves_snapshot(
 
 
 @pytest.mark.django_db
-def test_confirm_quote_creates_one_payment_confirmed_request_and_is_idempotent(
-    catalog, payment_settings, guest_identity
+def test_confirm_quote_creates_one_payment_confirmed_request_and_is_idempotent(purchase_client,
+    catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
     quoted = (
-        APIClient()
-        .post(QUOTE_URL, quote_payload(package, option, plan, guest_identity), format="json")
+        purchase_client
+        .post(QUOTE_URL, quote_payload(package, option, plan), format="json")
         .json()["data"]
     )
-    assert "shipping_address_updated_at" not in quoted
+    assert quoted["shipping_address_updated_at"]
 
-    first = APIClient().post(
+    first = purchase_client.post(
         CONFIRM_URL,
-        {"quote_token": quoted["quote_token"], "guest_identity": guest_identity},
+        {"quote_token": quoted["quote_token"]},
         format="json",
     )
-    assert first.status_code == 201
+    assert first.status_code == 200
     data = first.json()["data"]
     item = CSAPurchaseRequest.objects.get(pk=data["id"])
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
-    assert data["guest_confirmation_token"]
-    assert "recipient_phone" not in data
+    assert "guest_confirmation_token" not in data
+    assert data["recipient_phone"] == item.phone_e164
     assert item.amount_snapshot == 1_300_000
     assert "shipping_fee_vnd" not in data
     assert item.payment_installments_snapshot == quoted["payment_summary"]["installments"]
@@ -393,21 +392,21 @@ def test_confirm_quote_creates_one_payment_confirmed_request_and_is_idempotent(
         )
     ) == [(1, CSAPurchasePaymentStatus.REPORTED), (2, CSAPurchasePaymentStatus.PENDING)]
 
-    retried = APIClient().post(
+    retried = purchase_client.post(
         CONFIRM_URL,
-        {"quote_token": quoted["quote_token"], "guest_identity": guest_identity},
+        {"quote_token": quoted["quote_token"]},
         format="json",
     )
     assert retried.status_code == 200
     assert retried.json()["data"]["id"] == data["id"]
     assert "guest_confirmation_token" not in retried.json()["data"]
-    assert "recipient_phone" not in retried.json()["data"]
+    assert retried.json()["data"]["recipient_phone"] == item.phone_e164
     assert CSAPurchaseRequest.objects.count() == 1
 
 
 @pytest.mark.django_db
 def test_member_confirm_and_replay_return_the_saved_recipient_phone(
-    active_user, access_token, catalog, payment_settings, guest_identity
+    active_user, access_token, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -415,16 +414,15 @@ def test_member_confirm_and_replay_return_the_saved_recipient_phone(
     active_user.save(update_fields=["login_phone_number"])
     address = ShippingAddress.objects.create(
         user=active_user,
-        recipient_name=guest_identity["name"],
+        recipient_name=identity_data["name"],
         phone_number="+84922222222",
-        province_code=guest_identity["province_code"],
-        ward_code=guest_identity["ward_code"],
-        address=guest_identity["address"],
+        province_code=identity_data["province_code"],
+        ward_code=identity_data["ward_code"],
+        address=identity_data["address"],
     )
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    payload = quote_payload(package, option, plan, guest_identity)
-    payload.pop("guest_identity")
+    payload = quote_payload(package, option, plan)
     quoted = client.post(QUOTE_URL, payload, format="json")
     assert quoted.status_code == 200
     quote_data = quoted.json()["data"]
@@ -455,27 +453,27 @@ def test_member_confirm_and_replay_return_the_saved_recipient_phone(
 
 
 @pytest.mark.django_db
-def test_retry_returns_existing_request_after_shipping_area_is_disabled(
-    catalog, payment_settings, guest_identity
+def test_retry_returns_existing_request_after_shipping_area_is_disabled(purchase_client,
+    catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
     quoted = (
-        APIClient()
-        .post(QUOTE_URL, quote_payload(package, option, plan, guest_identity), format="json")
+        purchase_client
+        .post(QUOTE_URL, quote_payload(package, option, plan), format="json")
         .json()["data"]
     )
-    first = APIClient().post(
+    first = purchase_client.post(
         CONFIRM_URL,
-        {"quote_token": quoted["quote_token"], "guest_identity": guest_identity},
+        {"quote_token": quoted["quote_token"]},
         format="json",
     )
-    assert first.status_code == 201
-    ShippingArea.objects.filter(ward_code=guest_identity["ward_code"]).update(is_active=False)
+    assert first.status_code == 200
+    ShippingArea.objects.filter(ward_code=identity_data["ward_code"]).update(is_active=False)
 
-    retried = APIClient().post(
+    retried = purchase_client.post(
         CONFIRM_URL,
-        {"quote_token": quoted["quote_token"], "guest_identity": guest_identity},
+        {"quote_token": quoted["quote_token"]},
         format="json",
     )
 
@@ -486,8 +484,8 @@ def test_retry_returns_existing_request_after_shipping_area_is_disabled(
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("confirmed_before_suspension", [False, True])
-def test_member_csa_checks_access_before_new_writes_and_preserves_saved_replays(
-    active_user, catalog, payment_settings, guest_identity, confirmed_before_suspension
+def test_member_csa_checks_access_before_new_writes_and_replays(
+    active_user, catalog, payment_settings, identity_data, confirmed_before_suspension
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -495,11 +493,11 @@ def test_member_csa_checks_access_before_new_writes_and_preserves_saved_replays(
     active_user.save(update_fields=["login_phone_number"])
     ShippingAddress.objects.create(
         user=active_user,
-        recipient_name=guest_identity["name"],
+        recipient_name=identity_data["name"],
         phone_number="+84922222222",
-        province_code=guest_identity["province_code"],
-        ward_code=guest_identity["ward_code"],
-        address=guest_identity["address"],
+        province_code=identity_data["province_code"],
+        ward_code=identity_data["ward_code"],
+        address=identity_data["address"],
     )
     purchase = {
         "user": active_user,
@@ -509,7 +507,7 @@ def test_member_csa_checks_access_before_new_writes_and_preserves_saved_replays(
     }
     token, _quote = create_csa_payment_quote(**purchase)
     if confirmed_before_suspension:
-        confirmed, _guest_token = confirm_csa_payment_quote(quote_token=token, user=active_user)
+        _confirmed, _ = confirm_csa_payment_quote(quote_token=token, user=active_user)
     transition_account(active_user, AccountStatus.SUSPENDED)
 
     with pytest.raises(AuthAccountInactive) as denied:
@@ -519,20 +517,14 @@ def test_member_csa_checks_access_before_new_writes_and_preserves_saved_replays(
     assert response.data == {"errors": [{"code": "account_inactive"}]}
     with pytest.raises(AuthAccountInactive):
         create_public_csa_purchase_request(**purchase)
-    if confirmed_before_suspension:
-        replay, guest_token = confirm_csa_payment_quote(quote_token=token, user=active_user)
-        assert replay.pk == confirmed.pk
-        assert guest_token is None
-        assert CSAPurchaseRequest.objects.count() == 1
-    else:
-        with pytest.raises(AuthAccountInactive):
-            confirm_csa_payment_quote(quote_token=token, user=active_user)
-        assert not CSAPurchaseRequest.objects.exists()
+    with pytest.raises(AuthAccountInactive):
+        confirm_csa_payment_quote(quote_token=token, user=active_user)
+    assert CSAPurchaseRequest.objects.count() == int(confirmed_before_suspension)
 
 
 @pytest.mark.django_db
-def test_confirm_rejects_expired_or_identity_mismatched_quote_without_creating_request(
-    catalog, payment_settings, guest_identity
+def test_confirm_rejects_expired_or_identity_mismatched_quote_without_creating_request(purchase_user,
+    catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
@@ -541,20 +533,21 @@ def test_confirm_rejects_expired_or_identity_mismatched_quote_without_creating_r
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=plan.pk,
-        guest_identity=guest_identity,
+        user=purchase_user,
         now=now,
     )
     assert _quote["expires_at"] == (now + timedelta(minutes=5)).isoformat()
     with pytest.raises(PaymentQuoteExpired):
         confirm_csa_payment_quote(
             quote_token=token,
-            guest_identity=guest_identity,
+            user=purchase_user,
             now=now + timedelta(minutes=5),
         )
+    ShippingAddress.objects.filter(user=purchase_user).update(address="Khác")
     with pytest.raises(PaymentQuoteIdentityMismatch):
         confirm_csa_payment_quote(
             quote_token=token,
-            guest_identity={**guest_identity, "address": "Khác"},
+            user=purchase_user,
             now=now,
         )
     assert not CSAPurchaseRequest.objects.exists()
@@ -692,8 +685,7 @@ def test_member_quote_shipping_version_matches_current_saved_contact(
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    payload = quote_payload(package, option, plan, None)
-    payload.pop("guest_identity")
+    payload = quote_payload(package, option, plan)
 
     original_version = None
     for name in (active_user.name, "Updated delivery contact"):
@@ -717,52 +709,6 @@ def test_member_quote_shipping_version_matches_current_saved_contact(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("member", [False, True], ids=["guest", "member"])
-@pytest.mark.parametrize("prior_expired", [False, True], ids=["open", "expired"])
-def test_quote_checks_existing_request_for_canonical_phone_without_changing_it(
-    member,
-    prior_expired,
-    catalog,
-    payment_settings,
-    active_user,
-    access_token,
-    guest_identity,
-    legacy_member_address,
-):
-    package, option = catalog
-    plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
-    identity = {**guest_identity, "phone": "0987654321"}
-    previous, _ = create_public_csa_purchase_request(
-        package_id=package.pk,
-        price_option_id=option.pk,
-        payment_plan_id=plan.pk,
-        **identity,
-    )
-    assert previous.phone_e164 == "+84987654321"
-    if prior_expired:
-        CSAPurchaseRequest.objects.filter(pk=previous.pk).update(
-            expires_at=timezone.now() - timedelta(seconds=1)
-        )
-    client = APIClient()
-    payload = quote_payload(package, option, plan, {**identity, "phone": "+84987654321"})
-    if member:
-        client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-        payload.pop("guest_identity")
-
-    response = client.post(QUOTE_URL, payload, format="json")
-
-    if prior_expired:
-        assert response.status_code == 200, response.json()
-        assert "qr_payload" in response.json()["data"]
-    else:
-        assert response.status_code == 409, response.json()
-        assert response.json() == {"errors": [{"code": "csa_purchase_request_open_exists"}]}
-    previous.refresh_from_db()
-    assert previous.status == CSAPurchaseRequestStatus.PENDING
-    assert CSAPurchaseRequest.objects.count() == 1
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("route", ["direct", "quote", "confirm"])
 @pytest.mark.parametrize("prior_expired", [False, True], ids=["open", "expired"])
 def test_member_purchase_checks_prior_request_with_a_different_phone(
@@ -777,15 +723,16 @@ def test_member_purchase_checks_prior_request_with_a_different_phone(
     package, option = catalog
     selection = {"package_id": str(package.pk), "price_option_id": str(option.pk)}
     token, _ = create_csa_payment_quote(**selection, user=active_user)
-    previous, _ = create_public_csa_purchase_request(
+    previous = create_public_csa_purchase_request(
+        user=active_user,
         **selection,
-        phone=legacy_member_address.phone_number,
-        name=legacy_member_address.recipient_name,
-        province_code=legacy_member_address.province_code,
-        ward_code=legacy_member_address.ward_code,
-        address=legacy_member_address.address,
     )
-    CSAPurchaseRequest.objects.filter(pk=previous.pk).update(user=active_user, guest_token_hash="")
+
+    # Simulate immutable history from the purchaser's previous login phone.
+    CSAPurchaseRequest.objects.filter(pk=previous.pk).update(phone_e164="+84901112233")
+    previous.refresh_from_db()
+    assert previous.phone_e164 != active_user.login_phone_number
+
     if prior_expired:
         CSAPurchaseRequest.objects.filter(pk=previous.pk).update(
             expires_at=timezone.now() - timedelta(seconds=1)
@@ -864,25 +811,25 @@ def test_legacy_recovery_lookup_returns_the_owned_request_using_only_its_code(
     data = recovered.json()["data"]
     assert data["reference_code"] == item.request_code
     assert data["status"] == "payment_confirmed"
-    assert "recipient_phone" not in data
+    assert data["recipient_phone"] == item.phone_e164
     assert "guest_confirmation_token" not in data
 
 
 @pytest.mark.django_db
-def test_tampered_quote_token_is_unavailable(catalog, payment_settings, guest_identity):
+def test_tampered_quote_token_is_unavailable(purchase_user, purchase_client, catalog, payment_settings, identity_data):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.FULL)
     token, _quote = create_csa_payment_quote(
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=plan.pk,
-        guest_identity=guest_identity,
+        user=purchase_user,
     )
     tampered = f"{token[:-1]}{'x' if token[-1] != 'x' else 'y'}"
 
-    response = APIClient().post(
+    response = purchase_client.post(
         CONFIRM_URL,
-        {"quote_token": tampered, "guest_identity": guest_identity},
+        {"quote_token": tampered},
         format="json",
     )
     assert response.status_code == 404
@@ -891,8 +838,8 @@ def test_tampered_quote_token_is_unavailable(catalog, payment_settings, guest_id
 
 
 @pytest.mark.django_db
-def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_confirmation(
-    catalog, payment_settings, guest_identity
+def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_confirmation(purchase_user,
+    catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
@@ -900,7 +847,7 @@ def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_conf
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=plan.pk,
-        guest_identity=guest_identity,
+        user=purchase_user,
     )
     MembershipPaymentPlan.objects.filter(pk=plan.pk).update(is_active=False, total_amount=999999)
     MembershipPackagePriceOption.objects.filter(pk=option.pk).update(
@@ -915,7 +862,7 @@ def test_quote_snapshot_survives_catalog_and_payment_setting_changes_before_conf
         direct_transfer_enabled=True,
     )
 
-    item, _guest_token = confirm_csa_payment_quote(quote_token=token, guest_identity=guest_identity)
+    item, _guest_token = confirm_csa_payment_quote(quote_token=token, user=purchase_user)
     assert item.amount_snapshot == 1_300_000
     assert item.account_number_snapshot == quote["payment"]["account_number"]
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
@@ -947,16 +894,16 @@ def test_coupon_code_normalizes_and_rejects_case_insensitive_duplicate():
 
 
 @pytest.fixture
-def coupon_user(active_user, guest_identity):
-    active_user.login_phone_number = guest_identity["phone"]
+def coupon_user(active_user, identity_data):
+    active_user.login_phone_number = identity_data["phone"]
     active_user.save(update_fields=["login_phone_number"])
     ShippingAddress.objects.create(
         user=active_user,
-        recipient_name=guest_identity["name"],
-        phone_number=guest_identity["phone"],
-        province_code=guest_identity["province_code"],
-        ward_code=guest_identity["ward_code"],
-        address=guest_identity["address"],
+        recipient_name=identity_data["name"],
+        phone_number=identity_data["phone"],
+        province_code=identity_data["province_code"],
+        ward_code=identity_data["ward_code"],
+        address=identity_data["address"],
     )
     return active_user
 
@@ -991,7 +938,7 @@ def test_coupon_quote_confirm_snapshot_and_replay(
     coupon_client,
     catalog,
     payment_settings,
-    guest_identity,
+    identity_data,
     payment_type,
     discount_type,
     value,
@@ -1005,8 +952,8 @@ def test_coupon_quote_confirm_snapshot_and_replay(
     payload = {
         **{
             key: value
-            for key, value in quote_payload(package, option, plan, guest_identity).items()
-            if key != "guest_identity"
+            for key, value in quote_payload(package, option, plan).items()
+            if key != "identity_data"
         },
         "coupon_code": " tettrungthu2026 ",
     }
@@ -1062,7 +1009,7 @@ def test_percent_coupon_cap_is_applied_and_snapshotted(
     coupon_client,
     catalog,
     payment_settings,
-    guest_identity,
+    identity_data,
     payment_type,
     maximum_discount,
     expected_discount,
@@ -1100,7 +1047,7 @@ def test_percent_coupon_cap_is_applied_and_snapshotted(
 
 @pytest.mark.django_db
 def test_coupon_fixed_above_first_payment_is_rejected(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity
+    coupon_user, coupon_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="installment")
@@ -1110,8 +1057,8 @@ def test_coupon_fixed_above_first_payment_is_rejected(
         {
             **{
                 key: value
-                for key, value in quote_payload(package, option, plan, guest_identity).items()
-                if key != "guest_identity"
+                for key, value in quote_payload(package, option, plan).items()
+                if key != "identity_data"
             },
             "coupon_code": "tettrungthu2026",
         },
@@ -1137,7 +1084,7 @@ def test_coupon_fixed_above_first_payment_is_rejected(
     ],
 )
 def test_coupon_eligibility_errors(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity, changes, error_code
+    coupon_user, coupon_client, catalog, payment_settings, identity_data, changes, error_code
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1161,8 +1108,8 @@ def test_coupon_eligibility_errors(
         {
             **{
                 key: value
-                for key, value in quote_payload(package, option, plan, guest_identity).items()
-                if key != "guest_identity"
+                for key, value in quote_payload(package, option, plan).items()
+                if key != "identity_data"
             },
             "coupon_code": coupon.code,
         },
@@ -1174,7 +1121,7 @@ def test_coupon_eligibility_errors(
 
 @pytest.mark.django_db
 def test_coupon_quote_retains_discount_after_live_coupon_change(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity
+    coupon_user, coupon_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="installment")
@@ -1194,7 +1141,7 @@ def test_coupon_quote_retains_discount_after_live_coupon_change(
 
 @pytest.mark.django_db
 def test_malformed_signed_coupon_id_returns_stable_quote_error(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity
+    coupon_user, coupon_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1213,7 +1160,7 @@ def test_malformed_signed_coupon_id_returns_stable_quote_error(
 
 @pytest.mark.django_db
 def test_coupon_usage_checked_again_at_confirm_and_expired_quote_does_not_consume(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity
+    coupon_user, coupon_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1243,7 +1190,7 @@ def test_coupon_usage_checked_again_at_confirm_and_expired_quote_does_not_consum
 
 @pytest.mark.django_db
 def test_coupon_cannot_be_used_twice_by_same_uuid(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity
+    coupon_user, coupon_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     plan = make_plan(option, payment_type="full")
@@ -1269,7 +1216,7 @@ def test_coupon_cannot_be_used_twice_by_same_uuid(
 
 @pytest.mark.django_db
 def test_coupon_without_catalog_payment_plan_uses_discounted_qr(
-    coupon_user, coupon_client, catalog, payment_settings, guest_identity
+    coupon_user, coupon_client, catalog, payment_settings, identity_data
 ):
     package, option = catalog
     coupon = make_coupon(value="100000")

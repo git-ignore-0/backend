@@ -32,7 +32,6 @@ from commerce.models import (
 from content.models import MediaAsset
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships.models import (
-    CSACustomer,
     Membership,
     MembershipCycle,
     MembershipCycleQuota,
@@ -47,6 +46,7 @@ from memberships.models import (
     Product as QuotaGroup,
 )
 from memberships.services import InsufficientQuota, create_usage_order, ensure_due_cycles
+from tests.csa_helpers import create_csa_user
 
 PROVINCE = "66"
 WARD = "22015"
@@ -384,7 +384,7 @@ def attach_active_membership(user, product):
     product.csa_quota_group = group
     product.csa_quota_cost = 2
     product.save(update_fields=["csa_quota_group", "csa_quota_cost", "updated_at"])
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         user=user,
         name=user.name,
         phone_e164=user.login_phone_number,
@@ -398,7 +398,7 @@ def attach_active_membership(user, product):
     )
     today = timezone.localdate()
     membership = Membership.objects.create(
-        customer=customer,
+        user=customer,
         package=package,
         price_option=option,
         package_name_snapshot="CSA",
@@ -891,7 +891,7 @@ def test_cancel_after_approval_reverses_quota_and_batch_ledger(
         {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
         format="json",
     )
-    quota = MembershipCycleQuota.objects.get(cycle__membership__customer__user=active_user)
+    quota = MembershipCycleQuota.objects.get(cycle__membership__user=active_user)
     quota.refresh_from_db()
     assert quota.remaining_units == 0
 

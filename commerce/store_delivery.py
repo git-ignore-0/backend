@@ -23,7 +23,7 @@ def validate_delivery_date(value, *, now=None):
 
 def _selections(user, first, last):
     return CSASelection.objects.filter(
-        membership__customer__user=user,
+        membership__user=user,
         order__isnull=False,
         round__delivery_date__gte=first,
         round__delivery_date__lte=last,

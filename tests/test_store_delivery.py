@@ -774,7 +774,9 @@ def test_frozen_only_blocked_but_renewal_can_use_original_csa_trip(context, monk
 
 
 @pytest.mark.django_db(transaction=True)
-def test_migrations_keep_legacy_orders_and_rounds_without_companion_settings():
+def test_migrations_keep_legacy_orders_and_rounds_without_companion_settings(
+    empty_user_csa_schema_reverse,
+):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 

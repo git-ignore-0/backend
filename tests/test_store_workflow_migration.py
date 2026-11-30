@@ -21,6 +21,7 @@ def test_migration_preserves_legacy_states_deadlines_bank_and_exact_create_retry
     store_product,
     supported_area,
     legacy_without_date,
+    empty_user_csa_schema_reverse,
 ):
     latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     old = [

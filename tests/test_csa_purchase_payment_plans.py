@@ -25,6 +25,8 @@ from memberships.models import (
     Product,
     QuotaPolicy,
 )
+from tests.csa_user_helpers import purchase_client, purchase_user  # noqa: F401
+
 from memberships.purchases import update_membership_payment_settings
 from memberships.terms import get_current_csa_terms
 
@@ -69,17 +71,12 @@ def payment_settings():
 
 
 @pytest.fixture
-def guest_payload(catalog):
+def purchase_payload(catalog):
     package, option = catalog
     terms = get_current_csa_terms("vi")
     return {
         "package_id": str(package.pk),
         "price_option_id": str(option.pk),
-        "name": "Buyer",
-        "phone": "0912345678",
-        "province_code": "66",
-        "ward_code": "22015",
-        "address": "12 Main Street",
         "terms_accepted": True,
         "terms_version": terms["version"],
         "terms_hash": terms["hash"],
@@ -111,20 +108,23 @@ def make_plan(option, *, payment_type=MembershipPaymentType.FULL, active=True, o
     return plan
 
 
-def post_purchase(payload):
-    return APIClient().post(CREATE_URL, payload, format="json")
+@pytest.fixture
+def post_purchase(purchase_client):
+    def post(payload):
+        return purchase_client.post(CREATE_URL, payload, format="json")
+    return post
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "payment_type", [MembershipPaymentType.FULL, MembershipPaymentType.INSTALLMENT]
 )
-def test_request_snapshots_selected_plan_and_uses_plan_amount(
-    catalog, payment_settings, guest_payload, payment_type
+def test_request_snapshots_selected_plan_and_uses_plan_amount(post_purchase,
+    catalog, payment_settings, purchase_payload, payment_type
 ):
     _package, option = catalog
     plan = make_plan(option, payment_type=payment_type)
-    response = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk), "amount": "1"})
+    response = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk), "amount": "1"})
 
     assert response.status_code == 201
     data = response.json()["data"]
@@ -161,7 +161,7 @@ def test_request_snapshots_selected_plan_and_uses_plan_amount(
         == format(plan.installments.order_by("sequence").first().amount, "f")
     )
     assert data["qr_payload"]["amount"] != "1"
-    assert "guest_confirmation_token" in data
+    assert "guest_confirmation_token" not in data
     assert not any(
         key in data
         for key in ("guest_token_hash", "terms_acceptance_ip", "terms_acceptance_user_agent")
@@ -169,12 +169,12 @@ def test_request_snapshots_selected_plan_and_uses_plan_amount(
 
 
 @pytest.mark.django_db
-def test_request_snapshot_and_admin_detail_do_not_read_changed_live_plan(
-    catalog, payment_settings, guest_payload, active_user, access_token
+def test_request_snapshot_and_admin_detail_do_not_read_changed_live_plan(post_purchase,
+    catalog, payment_settings, purchase_payload, active_user, access_token
 ):
     _package, option = catalog
     plan = make_plan(option, payment_type=MembershipPaymentType.INSTALLMENT)
-    created = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk)})
+    created = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
     assert created.status_code == 201
     request_id = created.json()["data"]["id"]
     original = created.json()["data"]["payment_plan"]
@@ -218,8 +218,8 @@ def test_request_snapshot_and_admin_detail_do_not_read_changed_live_plan(
 
 
 @pytest.mark.django_db
-def test_legacy_create_and_read_without_plan(catalog, payment_settings, guest_payload):
-    response = post_purchase(guest_payload)
+def test_legacy_create_and_read_without_plan(post_purchase, catalog, payment_settings, purchase_payload):
+    response = post_purchase(purchase_payload)
     assert response.status_code == 201
     data = response.json()["data"]
     assert data["payment_plan"] is None
@@ -231,15 +231,15 @@ def test_legacy_create_and_read_without_plan(catalog, payment_settings, guest_pa
 
 
 @pytest.mark.django_db
-def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(
-    catalog, payment_settings, guest_payload
+def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(purchase_client, post_purchase,
+    catalog, payment_settings, purchase_payload, purchase_user
 ):
     plan = make_plan(catalog[1])
-    created = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk)})
+    created = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
     data = created.json()["data"]
-    confirmed = APIClient().post(
+    confirmed = purchase_client.post(
         f"{CREATE_URL}/{data['id']}/confirm-payment",
-        {"guest_confirmation_token": data["guest_confirmation_token"]},
+        {},
         format="json",
     )
     assert confirmed.status_code == 200
@@ -247,9 +247,9 @@ def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(
     assert confirmed.json()["data"]["initial_payment_amount"] == data["initial_payment_amount"]
     assert "guest_confirmation_token" not in confirmed.json()["data"]
 
-    tracked = APIClient().post(
+    tracked = purchase_client.post(
         "/api/v1/public/csa-contract-tracker/lookup",
-        {"reference_code": data["request_code"], "phone": guest_payload["phone"]},
+        {"reference_code": data["request_code"], "phone": purchase_user.login_phone_number},
         format="json",
     )
     assert tracked.status_code == 200
@@ -260,28 +260,28 @@ def test_confirm_and_tracker_return_plan_snapshot_without_guest_secret(
 
 
 @pytest.mark.django_db
-def test_active_plan_requires_explicit_selection(catalog, payment_settings, guest_payload):
+def test_active_plan_requires_explicit_selection(post_purchase, catalog, payment_settings, purchase_payload):
     make_plan(catalog[1])
-    response = post_purchase(guest_payload)
+    response = post_purchase(purchase_payload)
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_payment_plan_required"}]
     assert not CSAPurchaseRequest.objects.exists()
 
 
 @pytest.mark.django_db
-def test_nonexistent_or_unavailable_plan_is_rejected(catalog, payment_settings, guest_payload):
-    missing = post_purchase({**guest_payload, "payment_plan_id": str(uuid.uuid4())})
+def test_nonexistent_or_unavailable_plan_is_rejected(post_purchase, catalog, payment_settings, purchase_payload):
+    missing = post_purchase({**purchase_payload, "payment_plan_id": str(uuid.uuid4())})
     assert missing.status_code == 409
     assert missing.json()["errors"] == [{"code": "csa_purchase_payment_plan_unavailable"}]
     inactive = make_plan(catalog[1], active=False)
-    response = post_purchase({**guest_payload, "payment_plan_id": str(inactive.pk)})
+    response = post_purchase({**purchase_payload, "payment_plan_id": str(inactive.pk)})
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_payment_plan_unavailable"}]
     assert not CSAPurchaseRequest.objects.exists()
 
 
 @pytest.mark.django_db
-def test_plan_from_other_option_or_package_is_rejected(catalog, payment_settings, guest_payload):
+def test_plan_from_other_option_or_package_is_rejected(post_purchase, catalog, payment_settings, purchase_payload):
     package, _option = catalog
     other_option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=6, monthly_price_vnd=400_000
@@ -292,7 +292,7 @@ def test_plan_from_other_option_or_package_is_rejected(catalog, payment_settings
     )
     for option in (other_option, third_option):
         plan = make_plan(option)
-        response = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk)})
+        response = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
         assert response.status_code == 409
         assert response.json()["errors"] == [{"code": "csa_purchase_payment_plan_unavailable"}]
     assert not CSAPurchaseRequest.objects.exists()
@@ -300,8 +300,8 @@ def test_plan_from_other_option_or_package_is_rejected(catalog, payment_settings
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("corruption", ["missing", "amount", "cycles", "sequence"])
-def test_invalid_plan_config_is_never_snapshotted(
-    catalog, payment_settings, guest_payload, corruption
+def test_invalid_plan_config_is_never_snapshotted(post_purchase,
+    catalog, payment_settings, purchase_payload, corruption
 ):
     plan = make_plan(catalog[1], payment_type=MembershipPaymentType.INSTALLMENT)
     lines = list(plan.installments.all())
@@ -313,7 +313,7 @@ def test_invalid_plan_config_is_never_snapshotted(
         MembershipPaymentPlanInstallment.objects.filter(pk=lines[1].pk).update(cycle_count=3)
     else:
         MembershipPaymentPlanInstallment.objects.filter(pk=lines[1].pk).update(sequence=3)
-    response = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk)})
+    response = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_payment_plan_unavailable"}]
     assert not CSAPurchaseRequest.objects.exists()
@@ -330,8 +330,8 @@ def test_invalid_plan_config_is_never_snapshotted(
         "installments",
     ],
 )
-def test_client_cannot_supply_snapshot_fields(catalog, payment_settings, guest_payload, field):
-    response = post_purchase({**guest_payload, field: "fake"})
+def test_client_cannot_supply_snapshot_fields(post_purchase, catalog, payment_settings, purchase_payload, field):
+    response = post_purchase({**purchase_payload, field: "fake"})
     assert response.status_code == 400
     assert field in response.json()["errors"][0]["fields"]
     assert not CSAPurchaseRequest.objects.exists()
@@ -361,8 +361,6 @@ def test_authenticated_create_accepts_only_selected_plan_and_server_identity(
             "package_id": str(package.pk),
             "price_option_id": str(option.pk),
             "payment_plan_id": str(plan.pk),
-            "name": "Fake",
-            "phone": "0987654321",
             "terms_accepted": True,
             "terms_version": get_current_csa_terms("vi")["version"],
             "terms_hash": get_current_csa_terms("vi")["hash"],
@@ -405,11 +403,11 @@ def test_catalog_only_includes_active_valid_plans_in_order_without_n_plus_one(
 
 
 @pytest.mark.django_db
-def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(
-    catalog, payment_settings, guest_payload, active_user, access_token
+def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(purchase_client, post_purchase,
+    catalog, payment_settings, purchase_payload, active_user, access_token
 ):
     plan = make_plan(catalog[1], payment_type=MembershipPaymentType.INSTALLMENT)
-    created = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk)})
+    created = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
     assert created.status_code == 201
     data = created.json()["data"]
     item = CSAPurchaseRequest.objects.get(pk=data["id"])
@@ -427,9 +425,9 @@ def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(
     assert detail.json()["data"]["initial_payment_amount"] is None
     assert detail.json()["data"]["qr_payload"]["amount"] == ""
 
-    confirm = APIClient().post(
+    confirm = purchase_client.post(
         f"{CREATE_URL}/{item.pk}/confirm-payment",
-        {"guest_confirmation_token": data["guest_confirmation_token"]},
+        {},
         format="json",
     )
     assert confirm.status_code == 400
@@ -455,8 +453,8 @@ def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_plan_deactivation_cannot_create_request_with_stale_active_plan(
-    catalog, payment_settings, guest_payload
+def test_concurrent_plan_deactivation_cannot_create_request_with_stale_active_plan(post_purchase,
+    catalog, payment_settings, purchase_payload
 ):
     plan = make_plan(catalog[1])
     locked = threading.Event()
@@ -478,7 +476,7 @@ def test_concurrent_plan_deactivation_cannot_create_request_with_stale_active_pl
     def create():
         close_old_connections()
         try:
-            response = post_purchase({**guest_payload, "payment_plan_id": str(plan.pk)})
+            response = post_purchase({**purchase_payload, "payment_plan_id": str(plan.pk)})
             outcomes.append((response.status_code, response.json()))
         finally:
             close_old_connections()

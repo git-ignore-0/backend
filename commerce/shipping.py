@@ -61,9 +61,9 @@ class EffectiveShippingArea:
     shipping_fee_vnd: int
 
 
-def active_shipping_area(*, province_code, ward_code, lock=False):
-    rules = ShippingProvinceRule.objects.filter(province_code=province_code)
-    overrides = ShippingArea.objects.filter(
+def active_shipping_area(*, province_code, ward_code, lock=False, using="default"):
+    rules = ShippingProvinceRule.objects.using(using).filter(province_code=province_code)
+    overrides = ShippingArea.objects.using(using).filter(
         province_code=province_code,
         ward_code=ward_code,
     )

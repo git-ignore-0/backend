@@ -23,7 +23,6 @@ from memberships.models import (
     CSAContractTermsAcceptanceMethod,
     CSAContractVersion,
     CSACoupon,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchasePaymentStatus,
     CSAPurchaseRequestStatus,
@@ -37,6 +36,8 @@ from memberships.models import (
     Product,
     QuotaPolicy,
 )
+from tests.csa_user_helpers import make_csa_user
+
 from memberships.purchases import (
     PurchaseAdminWorkflowConflict,
     approve_csa_purchase_request,
@@ -131,15 +132,12 @@ def request_factory(package_and_option, payment_settings):
         terms_locale="vi",
         payment_plan_id=None,
     ):
-        item, _token = create_public_csa_purchase_request(
+        if user is None:
+            user = make_csa_user(phone=phone, name=name, province_code=province_code, ward_code=ward_code, address=address)
+        item = create_public_csa_purchase_request(
             package_id=package.pk,
             price_option_id=option.pk,
             payment_plan_id=payment_plan_id,
-            phone=phone,
-            name=name,
-            province_code=province_code,
-            ward_code=ward_code,
-            address=address,
             user=user,
             terms_locale=terms_locale,
         )
@@ -224,19 +222,6 @@ def confirmed_coupon_request(
     return item, coupon
 
 
-def customer_from_request(item, *, user=None, **overrides):
-    values = {
-        "name": item.name_snapshot,
-        "phone_e164": item.phone_e164,
-        "province_code": item.province_code_snapshot,
-        "ward_code": item.ward_code_snapshot,
-        "address": item.address_snapshot,
-        "user": user,
-    }
-    values.update(overrides)
-    return CSACustomer.objects.create(**values)
-
-
 def create_purchase_user(*, phone="0901234567"):
     user = User.objects.create_user(
         email=f"buyer-{phone}@example.com",
@@ -298,7 +283,6 @@ def test_admin_list_searches_filters_paginates_and_detail_hides_guest_hash(
     assert detail.json()["data"]["phone"] == confirmed.phone_e164
     assert "guest_token_hash" not in detail.json()["data"]
     assert "guest_confirmation_token" not in detail.json()["data"]
-    assert str(confirmed.guest_token_hash) not in detail.content.decode()
     newest_first = admin_api.get(LIST_URL).json()["data"]
     assert [row["id"] for row in newest_first[:2]] == [str(confirmed.pk), str(pending.pk)]
     for value in ("0902222222", "0902", "2222", "Khách mới"):
@@ -364,7 +348,6 @@ def test_admin_rejects_open_request_and_audits(
     assert item.rejected_by == active_user
     assert item.rejected_at is not None
     assert item.rejection_reason == "Không nhận được tiền"
-    assert item.customer is None
     assert item.membership is None
     log = AuditLog.objects.get(action="csa_purchase_request.rejected")
     assert log.user == active_user
@@ -430,14 +413,12 @@ def test_admin_cannot_approve_pending_request(admin_api, request_factory):
 
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_request_state_conflict"}]
-    assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("customer_state", ["new", "unmanaged"])
 def test_member_approval_locks_owner_before_purchase_request(
-    admin_api, active_user, request_factory, monkeypatch, customer_state
+    admin_api, active_user, request_factory, monkeypatch
 ):
     from django.db.models.query import QuerySet
 
@@ -445,8 +426,6 @@ def test_member_approval_locks_owner_before_purchase_request(
     from memberships.models import CSAPurchaseRequest
 
     item = request_factory(user=create_purchase_user())
-    if customer_state == "unmanaged":
-        customer_from_request(item)
     fetch = QuerySet._fetch_all
     locked = []
 
@@ -469,7 +448,7 @@ def test_member_approval_locks_owner_before_purchase_request(
         request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
     )
     assert response.status_code == 200, response.json()
-    # Serialize customer creation when two historical requests share an owner.
+    # Serialize concurrent approvals sharing the same owner.
     assert locked[:3] == [
         *(
             ("exclusive", User) if user_id == item.user_id else ("shared", user_id)
@@ -567,7 +546,7 @@ def test_approved_owner_recovery_offers_a_pdf_download_without_tracker_cookie(
 
 @pytest.mark.parametrize("inactive_target", ["package", "option"])
 @pytest.mark.django_db
-def test_approve_creates_customer_and_one_membership_from_purchase_snapshot(
+def test_approve_creates_one_membership_for_exact_original_user_from_purchase_snapshot(
     inactive_target, admin_api, active_user, request_factory, package_and_option
 ):
     package, option = package_and_option
@@ -587,13 +566,12 @@ def test_approve_creates_customer_and_one_membership_from_purchase_snapshot(
     assert response.status_code == 200
     item.refresh_from_db()
     membership = Membership.objects.get()
-    customer = CSACustomer.objects.get()
+    owner = item.user
     assert item.status == CSAPurchaseRequestStatus.APPROVED
-    assert item.customer == customer
     assert item.membership == membership
     assert item.approved_by == active_user
     assert item.approved_at is not None
-    assert membership.customer == customer
+    assert membership.user == owner
     assert membership.package_name_snapshot == "Gói CSA Online"
     assert membership.duration_months_snapshot == 3
     assert membership.monthly_price_vnd_snapshot == 400_000
@@ -644,7 +622,7 @@ def test_approve_creates_customer_and_one_membership_from_purchase_snapshot(
     assert log.user == active_user
     assert log.created_at is not None
     assert log.context["request_id"] == str(item.pk)
-    assert log.context["customer_id"] == str(customer.pk)
+    assert log.context["user_id"] == str(owner.pk)
     assert log.context["membership_id"] == str(membership.pk)
     assert log.context["contract_id"] == str(contract.pk)
     assert log.context["contract_reference_code"] == contract.reference_code
@@ -697,7 +675,6 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
         user=user,
     )
     identity_snapshot = (
-        item.guest_token_hash,
         item.name_snapshot,
         item.phone_e164,
         item.address_snapshot,
@@ -706,7 +683,6 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
     assert item.payment_plan_id is None
     assert item.payment_installments_snapshot is None
     assert item.amount_snapshot == 1_635_000
-    assert item.customer_payable_total_snapshot == Decimal("1471500")
     assert item.payments.get().amount_due == Decimal("1471500")
     coupon.refresh_from_db()
     assert coupon.used_count == 1
@@ -749,7 +725,6 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
         },
     }
     assert identity_snapshot == (
-        item.guest_token_hash,
         item.name_snapshot,
         item.phone_e164,
         item.address_snapshot,
@@ -823,7 +798,6 @@ def test_zero_payable_coupon_approves_versions_pdfs_and_replays(
     )
     payment = item.payments.get()
     assert item.amount_snapshot == 1_200_000
-    assert item.customer_payable_total_snapshot == 0
     assert payment.amount_due == 0
     assert payment.coupon_zero_amount is True
 
@@ -1143,22 +1117,6 @@ def test_coupon_snapshot_mismatch_is_rejected_without_partial_approval(
 
 
 @pytest.mark.django_db
-def test_approve_reuses_matching_customer_without_creating_second(admin_api, request_factory):
-    item = request_factory()
-    existing = customer_from_request(item)
-
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 200
-    item.refresh_from_db()
-    assert item.customer == existing
-    assert CSACustomer.objects.count() == 1
-    assert Membership.objects.get().customer == existing
-
-
-@pytest.mark.django_db
 def test_online_contract_keeps_exact_accepted_english_terms_and_same_version_vietnamese(
     admin_api, request_factory
 ):
@@ -1178,339 +1136,14 @@ def test_online_contract_keeps_exact_accepted_english_terms_and_same_version_vie
 
 
 @pytest.mark.django_db
-def test_customer_difference_requires_explicit_resolution(admin_api, request_factory):
-    item = request_factory()
-    existing = customer_from_request(item, name="Tên hiện tại", address="Địa chỉ hiện tại")
-
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 409
-    error = response.json()["errors"][0]
-    assert error["code"] == "csa_purchase_customer_resolution_required"
-    assert error["context"]["customer"]["id"] == str(existing.pk)
-    assert error["context"]["customer"]["name"] == "Tên hiện tại"
-    assert error["context"]["request"]["name"] == item.name_snapshot
-    item.refresh_from_db()
-    existing.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert existing.name == "Tên hiện tại"
-    assert not Membership.objects.exists()
-
-
-@pytest.mark.django_db
-def test_keep_existing_resolution_does_not_overwrite_customer(admin_api, request_factory):
-    item = request_factory()
-    existing = customer_from_request(item, name="Tên hiện tại", address="Địa chỉ hiện tại")
-
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {"start_date": str(timezone.localdate()), "customer_resolution": "keep_existing"},
-        format="json",
-    )
-
-    assert response.status_code == 200
-    existing.refresh_from_db()
-    assert existing.name == "Tên hiện tại"
-    assert existing.address == "Địa chỉ hiện tại"
-    assert CSACustomer.objects.count() == 1
-    log = AuditLog.objects.get(action="csa_purchase_request.conflict_resolved")
-    assert log.context["customer_resolution"] == "keep_existing"
-
-
-@pytest.mark.django_db
-def test_use_request_data_resolution_updates_customer_and_audits_old_and_new(
-    admin_api, request_factory
-):
-    item = request_factory()
-    existing = customer_from_request(
-        item,
-        name="Tên hiện tại",
-        province_code="01",
-        ward_code="00004",
-        address="Địa chỉ hiện tại",
-    )
-
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {"start_date": str(timezone.localdate()), "customer_resolution": "use_request_data"},
-        format="json",
-    )
-
-    assert response.status_code == 200
-    existing.refresh_from_db()
-    assert _customer_values(existing) == {
-        "name": item.name_snapshot,
-        "province_code": item.province_code_snapshot,
-        "ward_code": item.ward_code_snapshot,
-        "address": item.address_snapshot,
-    }
-    assert CSACustomer.objects.count() == 1
-    log = AuditLog.objects.get(action="csa_purchase_request.conflict_resolved")
-    assert log.context["customer_resolution"] == "use_request_data"
-    assert log.context["old_customer_data"]["name"] == "Tên hiện tại"
-    assert log.context["new_customer_data"]["name"] == item.name_snapshot
-
-
-def _customer_values(customer):
-    return {
-        "name": customer.name,
-        "province_code": customer.province_code,
-        "ward_code": customer.ward_code,
-        "address": customer.address,
-    }
-
-
-@pytest.mark.django_db
-def test_reject_conflict_resolution_uses_reject_flow(admin_api, request_factory):
-    item = request_factory()
-    customer_from_request(item, name="Tên hiện tại")
-    reason = "Thông tin người mua không khớp hồ sơ Customer."
-
-    initial_audit_ids = set(AuditLog.objects.values_list("pk", flat=True))
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {
-            "start_date": str(timezone.localdate()),
-            "customer_resolution": "reject_conflict",
-            "rejection_reason": reason,
-        },
-        format="json",
-    )
-
-    assert response.status_code == 200
-    item.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.REJECTED
-    assert item.rejection_reason == reason
-    assert item.membership is None
-    assert not Membership.objects.exists()
-    new_audits = AuditLog.objects.exclude(pk__in=initial_audit_ids)
-    assert new_audits.count() == 2
-    assert AuditLog.objects.count() == len(initial_audit_ids) + 2
-    assert set(new_audits.values_list("action", flat=True)) == {
-        "csa_purchase_request.conflict_resolved",
-        "csa_purchase_request.rejected",
-    }
-    assert (
-        AuditLog.objects.get(action="csa_purchase_request.rejected").context["rejection_reason"]
-        == reason
-    )
-
-
-@pytest.mark.django_db
-def test_reject_conflict_requires_reason_without_mutating_request(admin_api, request_factory):
-    item = request_factory()
-    customer_from_request(item, name="Tên hiện tại")
-
-    initial_audits = list(AuditLog.objects.order_by("pk").values())
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {"start_date": str(timezone.localdate()), "customer_resolution": "reject_conflict"},
-        format="json",
-    )
-
-    assert response.status_code == 400
-    assert "rejection_reason" in response.json()
-    item.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.rejection_reason == ""
-    assert not Membership.objects.exists()
-    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
-
-
-@pytest.mark.django_db
-def test_request_user_with_existing_customer_uses_that_customer(admin_api, request_factory):
-    user = create_purchase_user()
-    customer = CSACustomer.objects.create(
-        user=user,
-        name="Tên Customer",
-        phone_e164="+84909999999",
-        province_code="66",
-        ward_code="22015",
-        address="Địa chỉ Customer",
-    )
-    item = request_factory(user=user)
-
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 200
-    item.refresh_from_db()
-    assert item.customer == customer
-    assert CSACustomer.objects.count() == 1
-
-
-@pytest.mark.django_db
-def test_request_user_without_customer_creates_and_links_customer(admin_api, request_factory):
-    user = create_purchase_user()
-    item = request_factory(user=user)
-
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 200
-    item.refresh_from_db()
-    assert item.customer.user == user
-    assert item.membership.customer == item.customer
-    assert CSACustomer.objects.filter(user=user).count() == 1
-
-
-@pytest.mark.django_db
-def test_request_user_links_matching_unmanaged_phone_customer(admin_api, request_factory):
-    user = create_purchase_user()
-    item = request_factory(user=user)
-    existing = customer_from_request(item)
-
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 200
-    existing.refresh_from_db()
-    item.refresh_from_db()
-    assert existing.user == user
-    assert item.customer == existing
-    assert CSACustomer.objects.count() == 1
-
-
-@pytest.mark.django_db
-def test_request_user_link_reports_unavailable_shipping_address_without_mutating_customer(
-    admin_api, request_factory
-):
-    user = create_purchase_user()
-    item = request_factory(user=user)
-    existing = customer_from_request(item)
-    user.shipping_address.delete()
-
-    initial_audits = list(AuditLog.objects.order_by("pk").values())
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 400
-    assert response.json()["errors"] == [
-        {"code": "csa_purchase_customer_shipping_address_unavailable"}
-    ]
-    item.refresh_from_db()
-    existing.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.customer_id is None
-    assert existing.user_id is None
-    assert existing.address == item.address_snapshot
-    assert not Membership.objects.exists()
-    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
-
-
-@pytest.mark.django_db
-def test_linked_purchase_conflict_audit_uses_final_shipping_address(admin_api, request_factory):
-    ShippingArea.objects.create(
-        province_code="66",
-        ward_code="22045",
-        shipping_fee_vnd=30_000,
-        is_active=True,
-    )
-    user = create_purchase_user()
-    item = request_factory(user=user)
-    existing = customer_from_request(item, name="Tên hiện tại", address="Địa chỉ hiện tại")
-    shipping_address = user.shipping_address
-    shipping_address.ward_code = "22045"
-    shipping_address.address = "Địa chỉ giao hàng mới"
-    shipping_address.save(update_fields=["ward_code", "address", "updated_at"])
-
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {"start_date": str(timezone.localdate()), "customer_resolution": "use_request_data"},
-        format="json",
-    )
-
-    assert response.status_code == 200
-    existing.refresh_from_db()
-    assert existing.user_id == user.pk
-    assert existing.name == item.name_snapshot
-    assert existing.province_code == "66"
-    assert existing.ward_code == "22045"
-    assert existing.address == "Địa chỉ giao hàng mới"
-    log = AuditLog.objects.get(action="csa_purchase_request.conflict_resolved")
-    assert log.context["new_customer_data"] == {
-        "name": item.name_snapshot,
-        "province_code": "66",
-        "ward_code": "22045",
-        "address": "Địa chỉ giao hàng mới",
-    }
-
-
-@pytest.mark.django_db
-def test_request_user_with_incomplete_customer_is_completed_from_purchase_snapshot(
-    admin_api, request_factory
-):
-    user = create_purchase_user()
-    customer = CSACustomer.objects.create(
-        user=user,
-        name="Customer thiếu địa chỉ",
-        phone_e164="+84909999999",
-        province_code="",
-        ward_code="",
-        address="",
-    )
-    item = request_factory(user=user)
-
-    response = admin_api.post(
-        request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json"
-    )
-
-    assert response.status_code == 200
-    customer.refresh_from_db()
-    item.refresh_from_db()
-    assert customer.name == item.name_snapshot
-    assert customer.phone_e164 == item.phone_e164
-    assert customer.province_code == item.province_code_snapshot
-    assert customer.ward_code == item.ward_code_snapshot
-    assert customer.address == item.address_snapshot
-    assert item.customer == customer
-    assert Membership.objects.get().customer == customer
-
-
-@pytest.mark.django_db
-def test_user_link_conflict_is_rejected_without_moving_link(admin_api, request_factory):
-    user = create_purchase_user()
-    item = request_factory(user=user)
-    matching_phone = customer_from_request(item)
-    linked_elsewhere = CSACustomer.objects.create(
-        user=user,
-        name="Customer khác",
-        phone_e164="+84909999999",
-        province_code="66",
-        ward_code="22015",
-        address="Địa chỉ khác",
-    )
-
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {"start_date": str(timezone.localdate()), "customer_resolution": "keep_existing"},
-        format="json",
-    )
-
-    assert response.status_code == 409
-    assert response.json()["errors"] == [{"code": "csa_purchase_customer_conflict"}]
-    matching_phone.refresh_from_db()
-    linked_elsewhere.refresh_from_db()
-    assert matching_phone.user is None
-    assert linked_elsewhere.user == user
-    assert not Membership.objects.exists()
-
-
-@pytest.mark.django_db
 def test_approve_rejects_overlapping_start_date(
     admin_api, active_user, request_factory, package_and_option
 ):
     package, option = package_and_option
     item = request_factory()
-    customer = customer_from_request(item)
+    owner = item.user
     existing = assign_membership(
-        customer_id=customer.pk,
+        user_id=owner.pk,
         package_id=package.pk,
         price_option_id=option.pk,
         start_date=timezone.localdate(),
@@ -1530,14 +1163,14 @@ def test_approve_rejects_overlapping_start_date(
 
 
 @pytest.mark.django_db
-def test_approve_rejects_date_before_next_available_customer_date(
+def test_approve_rejects_date_before_next_available_user_date(
     admin_api, active_user, request_factory, package_and_option
 ):
     package, option = package_and_option
     item = request_factory()
-    customer = customer_from_request(item)
+    owner = item.user
     assign_membership(
-        customer_id=customer.pk,
+        user_id=owner.pk,
         package_id=package.pk,
         price_option_id=option.pk,
         start_date=timezone.localdate() + timedelta(days=240),
@@ -1566,12 +1199,11 @@ def test_approve_rejects_start_date_in_the_past(admin_api, request_factory):
 
     assert response.status_code == 400
     assert response.json()["errors"] == [{"code": "csa_purchase_start_date_before_next_available"}]
-    assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
 
 
 @pytest.mark.django_db
-def test_approve_rolls_back_new_customer_when_membership_creation_fails(
+def test_approve_rolls_back_when_membership_creation_fails(
     admin_api, request_factory, monkeypatch
 ):
     item = request_factory()
@@ -1589,42 +1221,7 @@ def test_approve_rolls_back_new_customer_when_membership_creation_fails(
     assert response.status_code == 409
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.customer is None
     assert item.membership is None
-    assert not CSACustomer.objects.exists()
-    assert not Membership.objects.exists()
-    assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
-
-
-@pytest.mark.django_db
-def test_approve_rolls_back_customer_update_when_membership_creation_fails(
-    admin_api, request_factory, monkeypatch
-):
-    item = request_factory()
-    customer = customer_from_request(item, name="Tên cũ", address="Địa chỉ cũ")
-
-    def fail_assignment(**_kwargs):
-        raise MembershipError("Simulated assignment failure")
-
-    monkeypatch.setattr("memberships.purchases.assign_membership", fail_assignment)
-    initial_audits = list(AuditLog.objects.order_by("pk").values())
-    response = admin_api.post(
-        request_url(item, "approve"),
-        {
-            "start_date": str(timezone.localdate()),
-            "customer_resolution": "use_request_data",
-        },
-        format="json",
-    )
-
-    assert response.status_code == 409
-    item.refresh_from_db()
-    customer.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.customer is None
-    assert item.membership is None
-    assert customer.name == "Tên cũ"
-    assert customer.address == "Địa chỉ cũ"
     assert not Membership.objects.exists()
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
 
@@ -1648,8 +1245,7 @@ def test_approve_rolls_back_when_contract_creation_fails(admin_api, request_fact
     assert response.json()["errors"] == [{"code": "csa_contract_snapshot_invalid"}]
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.customer_id is None and item.membership_id is None
-    assert not CSACustomer.objects.exists()
+    assert item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
@@ -1674,8 +1270,7 @@ def test_approve_rolls_back_when_pdf_generation_fails(admin_api, request_factory
     assert response.json()["errors"] == [{"code": "csa_contract_pdf_storage_error"}]
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.customer_id is None and item.membership_id is None
-    assert not CSACustomer.objects.exists()
+    assert item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
@@ -1702,7 +1297,7 @@ def test_legacy_request_without_terms_cannot_be_approved(admin_api, request_fact
     assert response.json()["errors"] == [{"code": "csa_contract_terms_snapshot_incomplete"}]
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
-    assert item.customer_id is None and item.membership_id is None
+    assert item.membership_id is None
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
     assert list(AuditLog.objects.order_by("pk").values()) == initial_audits
@@ -1807,3 +1402,68 @@ def test_concurrent_approve_and_reject_have_one_terminal_winner(active_user, req
         ).count()
         == 1
     )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["customer_resolution", "user_id", "customer_id"])
+def test_approval_rejects_client_owner_or_retired_resolution(admin_api, request_factory, field):
+    item = request_factory()
+    response = admin_api.post(request_url(item, "approve"), {"start_date": str(timezone.localdate()), field: "keep_existing"}, format="json")
+    assert response.status_code == 400
+    item.refresh_from_db()
+    assert item.membership_id is None
+
+
+@pytest.mark.django_db
+def test_approval_keeps_original_user_and_immutable_contract_identity(admin_api, request_factory):
+    item = request_factory()
+    owner = item.user
+    name_snapshot = item.name_snapshot
+    address_snapshot = item.address_snapshot
+    owner.name = "Changed canonical name"
+    owner.save(update_fields=["name"])
+    ShippingAddress.objects.filter(user=owner).update(address="Changed canonical location")
+    response = admin_api.post(request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json")
+    assert response.status_code == 200, response.json()
+    membership = Membership.objects.get()
+    assert membership.user_id == item.user_id
+    contract = CSAContract.objects.get(membership=membership)
+    assert contract.member_name_snapshot == name_snapshot
+    assert contract.address_snapshot == address_snapshot
+    owner.refresh_from_db()
+    assert owner.name == "Changed canonical name"
+
+
+@pytest.mark.django_db
+def test_approval_rejects_ineligible_original_purchaser(admin_api, request_factory):
+    item = request_factory()
+    User.objects.filter(pk=item.user_id).update(status=AccountStatus.SUSPENDED)
+    response = admin_api.post(request_url(item, "approve"), {"start_date": str(timezone.localdate())}, format="json")
+    assert response.status_code == 403
+    assert not Membership.objects.exists()
+
+
+@pytest.mark.django_db
+def test_admin_membership_user_filter_and_scheduling_metadata_cover_all_pages(admin_api, active_user, request_factory, package_and_option):
+    from memberships.services import add_months
+
+    package, option = package_and_option
+    owner = request_factory().user
+    other_owner = make_csa_user(phone="0987654321")
+    start = timezone.localdate()
+    for index in range(31):
+        membership = assign_membership(user_id=owner.pk, package_id=package.pk, price_option_id=option.pk, start_date=start, farmbrite_order_reference=f"USER-FILTER-{index}", actor=active_user)
+        start = add_months(start, 3)
+    assign_membership(user_id=other_owner.pk, package_id=package.pk, price_option_id=option.pk, start_date=timezone.localdate(), farmbrite_order_reference="OTHER-USER", actor=active_user)
+
+    response = admin_api.get("/api/v1/admin/memberships", {"user_id": str(owner.pk), "page": 2})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["meta"]["page_size"] == 30
+    assert body["meta"]["total"] == 31
+    assert len(body["data"]) == 1
+    assert all(row["user_id"] == str(owner.pk) for row in body["data"])
+    assert body["meta"]["next_available_start_date"] == membership.end_date.isoformat()
+    searched = admin_api.get("/api/v1/admin/memberships", {"user_id": str(owner.pk), "search": "not-present"})
+    assert searched.json()["meta"]["total"] == 0
+    assert searched.json()["meta"]["next_available_start_date"] == membership.end_date.isoformat()

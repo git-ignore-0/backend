@@ -1,6 +1,6 @@
 from allauth.account.models import EmailAddress
 from django.db import transaction
-from django.db.models import Case, F, IntegerField, Prefetch, Q, Sum, Value, When
+from django.db.models import Case, Exists, F, IntegerField, OuterRef, Prefetch, Q, Sum, Value, When
 from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.shortcuts import get_object_or_404
@@ -24,6 +24,7 @@ from identity.admin_services import (
     lock_admin_accounts,
 )
 from identity.models import AccountStatus, User
+from memberships.models import Membership
 from referrals.models import (
     PointDirection,
     PointTransaction,
@@ -441,7 +442,7 @@ def admin_user_csa_fields(user):
         "province_code": profile.province_code if profile else "",
         "ward_code": profile.ward_code if profile else "",
         "address": profile.address if profile else "",
-        "has_csa_customer": hasattr(user, "csa_customer"),
+        "has_csa_membership": user.has_csa_membership,
     }
 
 
@@ -454,8 +455,12 @@ class AdminUserListView(AdminAccountPasswordAPIView):
         query.is_valid(raise_exception=True)
         search = query.validated_data["search"].strip()
         queryset = (
-            User.objects.select_related("member_profile", "csa_customer")
-            .annotate(points_balance=balance_expression())
+            User.objects.select_related("member_profile")
+            .defer("note")
+            .annotate(
+                points_balance=balance_expression(),
+                has_csa_membership=Exists(Membership.objects.filter(user_id=OuterRef("pk"))),
+            )
             .prefetch_related(
                 Prefetch(
                     "emailaddress_set",
@@ -476,8 +481,8 @@ class AdminUserListView(AdminAccountPasswordAPIView):
             )
         if account_status := query.validated_data["status"]:
             queryset = queryset.filter(status=account_status)
-        if has_csa_customer := query.validated_data.get("has_csa_customer"):
-            queryset = queryset.filter(csa_customer__isnull=has_csa_customer == "false")
+        if has_csa_membership := query.validated_data.get("has_csa_membership"):
+            queryset = queryset.filter(has_csa_membership=has_csa_membership == "true")
         queryset = queryset.order_by("-date_joined", "-id")
         items, meta = paginate(queryset, query.validated_data["page"], page_size=ADMIN_PAGE_SIZE)
         return no_store(
@@ -531,6 +536,7 @@ def admin_user_payload(user, *, actor, invited_page: int = 1) -> tuple[dict, dic
             "account_actions": admin_account_actions(
                 user, actor=actor, email_verified=email_verified
             ),
+            "note": user.note,
             "can_edit_shipping_address": can_edit_address,
             "shipping_address": admin_shipping_address_payload(shipping_address)
             if shipping_address
@@ -564,7 +570,9 @@ class AdminUserDetailView(APIView):
         query = PageQuerySerializer(data={"page": request.query_params.get("invited_page", 1)})
         query.is_valid(raise_exception=True)
         user = get_object_or_404(
-            User.objects.select_related("member_profile", "csa_customer", "shipping_address"),
+            User.objects.select_related("member_profile", "shipping_address").annotate(
+                has_csa_membership=Exists(Membership.objects.filter(user_id=OuterRef("pk")))
+            ),
             pk=user_id,
         )
         data, invited_meta = admin_user_payload(

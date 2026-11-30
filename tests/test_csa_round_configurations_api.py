@@ -250,11 +250,14 @@ def test_deleting_a_draft_configuration_keeps_round_count(context, admin_client,
 
 
 @pytest.mark.django_db(transaction=True)
-def test_backfill_preserves_round_ids_selections_and_draft_companion_delivery(context):
+def test_backfill_preserves_round_ids_selections_and_draft_companion_delivery(
+    active_user, store_product, supported_area, empty_user_csa_schema_reverse, monkeypatch,
+):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 
     from memberships.models import CSARoundConfiguration, CSASelection
+    from tests.historical_csa_helpers import legacy_membership
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
@@ -262,11 +265,15 @@ def test_backfill_preserves_round_ids_selections_and_draft_companion_delivery(co
     backfilled = [("memberships", "0041_csa_round_configuration_backfill")]
     try:
         executor.migrate(legacy)
-        apps = executor.loader.project_state(legacy).apps
+        apps = MigrationExecutor(connection)._create_project_state(
+            with_applied_migrations=True
+        ).apps
+        membership, _ = legacy_membership(apps, user=active_user, product=store_product)
         OldRound = apps.get_model("memberships", "CSARound")
         OldSchedule = apps.get_model("memberships", "CSARoundRecurrence")
         OldSelection = apps.get_model("memberships", "CSASelection")
-        now = context[4]
+        now = timezone.now().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        monkeypatch.setattr(timezone, "now", lambda: now)
         dates = {
             "opens_at": now,
             "closes_at": now + timedelta(hours=2),
@@ -299,7 +306,7 @@ def test_backfill_preserves_round_ids_selections_and_draft_companion_delivery(co
             **dates,
         )
         selection = OldSelection.objects.create(
-            round=first, membership_id=context[2].pk, state="selecting"
+            round=first, membership_id=membership.pk, state="selecting"
         )
 
         MigrationExecutor(connection).migrate(backfilled)

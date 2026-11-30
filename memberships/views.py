@@ -1,7 +1,7 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import F, Prefetch, Q, Sum
+from django.db.models import F, Max, Prefetch, Q, Sum
 from django.db.models.deletion import ProtectedError
 from django.db.models.functions import Round
 from django.http import FileResponse
@@ -53,7 +53,6 @@ from memberships.expiry import expire_open_csa_purchase_requests_for_user
 from memberships.models import (
     CSAContract,
     CSACoupon,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
@@ -104,10 +103,6 @@ from memberships.purchases import (
     PurchaseAdminNotFound,
     PurchaseAdminWorkflowConflict,
     PurchaseConfirmationDenied,
-    PurchaseCustomerConflict,
-    PurchaseCustomerIncomplete,
-    PurchaseCustomerResolutionRequired,
-    PurchaseCustomerShippingAddressUnavailable,
     PurchasePackageUnavailable,
     PurchasePaymentPlanRequired,
     PurchasePaymentPlanUnavailable,
@@ -133,7 +128,6 @@ from memberships.serializers import (
     AdminCouponPreviewSerializer,
     AdminCouponQuerySerializer,
     AdminCouponWriteSerializer,
-    AdminCSACustomerQuerySerializer,
     AdminCSAPurchaseRequestQuerySerializer,
     AdminCSATermsCloneSerializer,
     AdminCSATermsPublishSerializer,
@@ -146,17 +140,10 @@ from memberships.serializers import (
     AuthenticatedCSAPaymentQuoteCreateSerializer,
     AuthenticatedCSAPurchaseRequestCreateSerializer,
     CSAContractVerificationSerializer,
-    CSACustomerCreateSerializer,
-    CSACustomerFromUserSerializer,
-    CSACustomerLinkUserSerializer,
-    CSACustomerLookupSerializer,
     CSAPaymentConfirmSerializer,
-    CSAPaymentQuoteConfirmSerializer,
-    CSAPaymentQuoteCreateSerializer,
     CSAPaymentRejectSerializer,
     CSAPurchasePaymentConfirmSerializer,
     CSAPurchaseRequestApproveSerializer,
-    CSAPurchaseRequestCreateSerializer,
     CSAPurchaseRequestRefundSerializer,
     CSAPurchaseRequestRejectSerializer,
     CSATrackerLookupSerializer,
@@ -174,18 +161,13 @@ from memberships.serializers import (
     UsageUndoSerializer,
 )
 from memberships.services import (
-    CSACustomerError,
     MembershipError,
     MembershipNotRevocable,
     PriceOptionConflict,
     PriceOptionTotalInvalid,
     assign_membership_with_contract,
-    create_admin_csa_customer_from_user,
-    create_supported_managed_csa_customer,
     create_usage_order,
     ensure_due_cycles,
-    link_csa_customer_to_user,
-    lookup_admin_csa_customer,
     quota_availability_rows,
     refresh_membership_statuses,
     revoke_membership,
@@ -250,29 +232,7 @@ def paginate(queryset, page, page_size=PAGE_SIZE):
 def membership_error(error):
     http_status = (
         status.HTTP_400_BAD_REQUEST
-        if error.code in {"csa_customer_incomplete", "csa_customer_required_for_membership"}
-        else status.HTTP_409_CONFLICT
-    )
-    return no_store(Response({"errors": [{"code": error.code}]}, status=http_status))
-
-
-def csa_customer_error(error):
-    http_status = (
-        status.HTTP_400_BAD_REQUEST
-        if error.code
-        in {
-            "invalid_csa_customer",
-            "invalid_csa_customer_phone",
-            "csa_customer_phone_required",
-            "csa_customer_name_required",
-            "csa_customer_province_required",
-            "csa_customer_ward_required",
-            "csa_customer_address_required",
-            "csa_customer_shipping_address_unavailable",
-            "csa_customer_shipping_area_unsupported",
-            "csa_customer_incomplete",
-            "invalid_csa_customer_address",
-        }
+        if error.code in {"membership_user_required", "membership_shipping_address_unavailable"}
         else status.HTTP_409_CONFLICT
     )
     return no_store(Response({"errors": [{"code": error.code}]}, status=http_status))
@@ -298,8 +258,6 @@ def csa_purchase_error(error):
         error,
         (
             PurchaseAdminWorkflowConflict,
-            PurchaseCustomerConflict,
-            PurchaseCustomerResolutionRequired,
             PurchaseRequestConflict,
             PurchaseRequestExpired,
             PaymentQuoteExpired,
@@ -317,8 +275,6 @@ def csa_purchase_error(error):
     elif isinstance(
         error,
         (
-            PurchaseCustomerIncomplete,
-            PurchaseCustomerShippingAddressUnavailable,
             PurchaseStartDateInvalid,
         ),
     ):
@@ -435,70 +391,7 @@ def membership_payment_settings_payload(item=None):
     }
 
 
-def customer_payload(item, *, include_memberships=False, include_note=False):
-    user = item.user
-    today = timezone.localdate()
-    memberships = list(item.memberships.all())
-    current = next(
-        (
-            membership
-            for membership in memberships
-            if membership.status == MembershipStatus.ACTIVE
-            and membership.start_date <= today < membership.end_date
-        ),
-        None,
-    )
-    scheduled = next(
-        (
-            membership
-            for membership in sorted(memberships, key=lambda value: (value.start_date, value.pk))
-            if membership.status == MembershipStatus.SCHEDULED and membership.start_date > today
-        ),
-        None,
-    )
-    data = {
-        "id": str(item.pk),
-        "name": item.name,
-        "phone": item.phone_e164,
-        "province_code": item.province_code,
-        "ward_code": item.ward_code,
-        "address": item.address,
-        "user": ({"id": str(user.pk), "name": user.name, "email": user.email} if user else None),
-        "created_at": item.created_at.isoformat(),
-        "updated_at": item.updated_at.isoformat(),
-    }
-    if include_note:
-        data["note"] = item.note
-    data["current_membership"] = (
-        {"id": str(current.pk), "status": current.status} if current else None
-    )
-    data["next_scheduled_membership"] = (
-        {
-            "id": str(scheduled.pk),
-            "status": scheduled.status,
-            "start_date": scheduled.start_date.isoformat(),
-        }
-        if scheduled
-        else None
-    )
-    data["status"] = (
-        "active"
-        if current
-        else "scheduled"
-        if scheduled
-        else "history_only"
-        if memberships
-        else "new"
-    )
-    if include_memberships:
-        data["memberships"] = [
-            membership_payload(membership, include_user=False, admin=True)
-            for membership in memberships
-        ]
-    return data
-
-
-def csa_purchase_payload(item: CSAPurchaseRequest, *, guest_confirmation_token=None):
+def csa_purchase_payload(item: CSAPurchaseRequest):
     amount = str(item.amount_snapshot)
     initial_amount = initial_payment_amount_snapshot(item)
     data = {
@@ -548,8 +441,6 @@ def csa_purchase_payload(item: CSAPurchaseRequest, *, guest_confirmation_token=N
         }
         data["customer_payable_total"] = coupon["customer_payable_total"]
         data["contract_total_before_discount"] = coupon["contract_total_before_discount"]
-    if guest_confirmation_token is not None:
-        data["guest_confirmation_token"] = guest_confirmation_token
     return data
 
 
@@ -570,7 +461,6 @@ def admin_csa_purchase_payload(item: CSAPurchaseRequest):
             if item.user_id
             else None
         ),
-        "customer_id": str(item.customer_id) if item.customer_id else None,
         "membership_id": str(item.membership_id) if item.membership_id else None,
         "contract": contract_summary(contract),
         "name": item.name_snapshot,
@@ -614,7 +504,6 @@ def csa_purchase_admin_queryset():
     return (
         CSAPurchaseRequest.objects.select_related(
             "user",
-            "customer",
             "membership",
             "csa_contract",
             "package",
@@ -857,8 +746,7 @@ def membership_payload(
     )
     data = {
         "id": str(item.pk),
-        "customer_id": str(item.customer_id),
-        "user_id": str(item.customer.user_id) if item.customer.user_id else None,
+        "user_id": str(item.user_id),
         "package_id": str(item.package_id),
         "price_option_id": str(item.price_option_id),
         "status": item.status,
@@ -901,14 +789,11 @@ def membership_payload(
     if include_quota:
         data["quota"] = quota_payload(item, locale=locale, admin=admin)
     if include_user:
-        user = item.customer.user
-        data["customer"] = {
-            "id": str(item.customer_id),
-            "name": item.customer.name,
-            "phone": item.customer.phone_e164,
-            "user": (
-                {"id": str(user.pk), "name": user.name, "email": user.email} if user else None
-            ),
+        data["user"] = {
+            "id": str(item.user_id),
+            "name": item.user.name,
+            "phone": item.user.login_phone_number,
+            "email": item.user.email,
         }
     if admin:
         try:
@@ -1143,8 +1028,7 @@ def public_package_queryset():
 
 def membership_queryset():
     return Membership.objects.select_related(
-        "customer",
-        "customer__user",
+        "user",
         "package",
         "price_option",
         "revoked_by",
@@ -1154,19 +1038,8 @@ def membership_queryset():
 
 def usage_queryset():
     return MembershipUsageOrder.objects.select_related(
-        "membership", "customer", "customer__user", "reversal", "csa_selection"
+        "membership", "membership__user", "reversal", "csa_selection"
     ).prefetch_related("lines__product_snapshot", "lines__allocations__cycle_quota__cycle")
-
-
-def customer_queryset():
-    return CSACustomer.objects.select_related("user").prefetch_related(
-        "memberships__customer",
-        "memberships__customer__user",
-        "memberships__package",
-        "memberships__price_option",
-        "memberships__revoked_by",
-        "memberships__csa_contract",
-    )
 
 
 class PublicPackageListView(APIView):
@@ -1227,23 +1100,12 @@ class CSAVoucherPreviewView(APIView):
 
 
 class PublicCSAPaymentQuoteView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [HasMembershipSelfScopes]
     throttle_classes = [CSAPaymentQuoteCreateThrottle]
 
     def post(self, request):
-        user = request.user if request.user and request.user.is_authenticated else None
-        if user is not None and not HasMembershipSelfScopes().has_permission(request, self):
-            response = no_store(Response({"errors": [{"code": "insufficient_scope"}]}, status=403))
-            response["WWW-Authenticate"] = (
-                'Bearer error="insufficient_scope", scope="profile email"'
-            )
-            return response
-        serializer_class = (
-            AuthenticatedCSAPaymentQuoteCreateSerializer
-            if user is not None
-            else CSAPaymentQuoteCreateSerializer
-        )
-        serializer = serializer_class(data=request.data)
+        user = request.user
+        serializer = AuthenticatedCSAPaymentQuoteCreateSerializer(data=request.data)
         if not serializer.is_valid():
             return csa_purchase_validation_error(
                 code=(
@@ -1264,7 +1126,6 @@ class PublicCSAPaymentQuoteView(APIView):
                 terms_version=data.get("terms_version"),
                 terms_hash=data.get("terms_hash"),
                 user=user,
-                guest_identity=data.get("guest_identity"),
             )
         except (CSAPurchaseError, CouponError) as error:
             return csa_purchase_error(error)
@@ -1272,59 +1133,41 @@ class PublicCSAPaymentQuoteView(APIView):
 
 
 class PublicCSAPaymentQuoteConfirmView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [HasMembershipSelfScopes]
     throttle_classes = [CSAPaymentQuoteConfirmThrottle]
 
     def post(self, request):
-        user = request.user if request.user and request.user.is_authenticated else None
-        if user is not None and not HasMembershipSelfScopes().has_permission(request, self):
-            response = no_store(Response({"errors": [{"code": "insufficient_scope"}]}, status=403))
-            response["WWW-Authenticate"] = (
-                'Bearer error="insufficient_scope", scope="profile email"'
-            )
-            return response
-        serializer_class = (
-            AuthenticatedCSAPaymentQuoteConfirmSerializer
-            if user is not None
-            else CSAPaymentQuoteConfirmSerializer
-        )
-        serializer = serializer_class(data=request.data)
+        user = request.user
+        serializer = AuthenticatedCSAPaymentQuoteConfirmSerializer(data=request.data)
         if not serializer.is_valid():
             return csa_purchase_validation_error(
                 code="invalid_csa_purchase_confirmation",
                 fields=serializer.errors,
             )
         try:
-            item, guest_token = confirm_csa_payment_quote(
+            item, _ = confirm_csa_payment_quote(
                 quote_token=serializer.validated_data["quote_token"],
                 user=user,
-                guest_identity=serializer.validated_data.get("guest_identity"),
             )
         except (CSAPurchaseError, CouponError) as error:
             return csa_purchase_error(error)
-        data = csa_purchase_payload(item, guest_confirmation_token=guest_token)
-        if user is not None:
-            data["recipient_phone"] = item.phone_e164
+        data = csa_purchase_payload(item)
+        data["recipient_phone"] = item.phone_e164
         return no_store(
             Response(
                 {"data": data},
-                status=status.HTTP_201_CREATED if guest_token is not None else status.HTTP_200_OK,
+                status=status.HTTP_200_OK,
             )
         )
 
 
 class PublicCSAPurchaseRequestCreateView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [HasMembershipSelfScopes]
     throttle_classes = [CSAPurchaseCreateThrottle]
 
     def post(self, request):
-        user = request.user if request.user and request.user.is_authenticated else None
-        serializer_class = (
-            AuthenticatedCSAPurchaseRequestCreateSerializer
-            if user is not None
-            else CSAPurchaseRequestCreateSerializer
-        )
-        serializer = serializer_class(data=request.data)
+        user = request.user
+        serializer = AuthenticatedCSAPurchaseRequestCreateSerializer(data=request.data)
         if not serializer.is_valid():
             return csa_purchase_validation_error(
                 code=(
@@ -1346,28 +1189,20 @@ class PublicCSAPurchaseRequestCreateView(APIView):
             "terms_acceptance_ip": request.META.get("REMOTE_ADDR") or None,
             "terms_acceptance_user_agent": request.META.get("HTTP_USER_AGENT") or None,
         }
-        if user is None:
-            purchase_data.update(
-                {
-                    field: data[field]
-                    for field in ("name", "phone", "province_code", "ward_code", "address")
-                }
-            )
-            purchase_data["email"] = data.get("email")
         try:
-            item, guest_token = create_public_csa_purchase_request(user=user, **purchase_data)
+            item = create_public_csa_purchase_request(user=user, **purchase_data)
         except CSAPurchaseError as error:
             return csa_purchase_error(error)
         return no_store(
             Response(
-                {"data": csa_purchase_payload(item, guest_confirmation_token=guest_token)},
+                {"data": csa_purchase_payload(item)},
                 status=status.HTTP_201_CREATED,
             )
         )
 
 
 class PublicCSAPurchasePaymentConfirmView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [HasMembershipSelfScopes]
     throttle_classes = [CSAPurchaseConfirmThrottle]
 
     def post(self, request, request_id):
@@ -1377,12 +1212,11 @@ class PublicCSAPurchasePaymentConfirmView(APIView):
                 code="invalid_csa_purchase_confirmation",
                 fields=serializer.errors,
             )
-        user = request.user if request.user and request.user.is_authenticated else None
+        user = request.user
         try:
             item = confirm_csa_purchase_payment(
                 request_id=request_id,
                 user=user,
-                guest_confirmation_token=serializer.validated_data.get("guest_confirmation_token"),
             )
         except CSAPurchaseError as error:
             return csa_purchase_error(error)
@@ -1499,10 +1333,9 @@ class SelfMembershipView(APIView):
         refresh_membership_statuses(user=request.user)
         today = timezone.localdate()
         item = (
-            membership_queryset()
-            .select_for_update()
+            Membership.objects.select_for_update()
             .filter(
-                customer__user=request.user,
+                user=request.user,
                 status=MembershipStatus.ACTIVE,
                 start_date__lte=today,
                 end_date__gt=today,
@@ -1512,7 +1345,7 @@ class SelfMembershipView(APIView):
         if not item:
             return no_store(Response({"data": None}))
         ensure_due_cycles(item)
-        item.refresh_from_db()
+        item = membership_queryset().get(pk=item.pk)
         if item.status != MembershipStatus.ACTIVE:
             return no_store(Response({"data": None}))
         return no_store(Response({"data": membership_payload(item, locale=locale)}))
@@ -1527,7 +1360,7 @@ class SelfMembershipOverviewView(APIView):
         refresh_membership_statuses(user=request.user)
         expire_open_csa_purchase_requests_for_user(user_id=request.user.pk)
         today = timezone.localdate()
-        memberships = membership_queryset().filter(customer__user=request.user)
+        memberships = membership_queryset().filter(user=request.user)
         active = memberships.filter(
             status=MembershipStatus.ACTIVE,
             start_date__lte=today,
@@ -1581,7 +1414,7 @@ class SelfMembershipContractView(APIView):
             contract_queryset()
             .filter(
                 membership_id=membership_id,
-                membership__customer__user_id=request.user.pk,
+                membership__user_id=request.user.pk,
             )
             .first()
         )
@@ -1602,7 +1435,7 @@ class SelfMembershipContractPDFView(APIView):
             contract_queryset()
             .filter(
                 membership_id=membership_id,
-                membership__customer__user_id=request.user.pk,
+                membership__user_id=request.user.pk,
             )
             .first()
         )
@@ -1628,10 +1461,9 @@ class SelfQuotaView(APIView):
         refresh_membership_statuses(user=request.user)
         today = timezone.localdate()
         item = (
-            membership_queryset()
-            .select_for_update()
+            Membership.objects.select_for_update()
             .filter(
-                customer__user=request.user,
+                user=request.user,
                 status=MembershipStatus.ACTIVE,
                 start_date__lte=today,
                 end_date__gt=today,
@@ -1641,7 +1473,7 @@ class SelfQuotaView(APIView):
         if not item:
             return no_store(Response({"data": None}))
         ensure_due_cycles(item)
-        item.refresh_from_db()
+        item = membership_queryset().get(pk=item.pk)
         if item.status != MembershipStatus.ACTIVE:
             return no_store(Response({"data": None}))
         return no_store(
@@ -1669,7 +1501,7 @@ class SelfUsageHistoryView(APIView):
         query = LocalePageQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
         items, meta = paginate(
-            usage_queryset().filter(customer__user=request.user),
+            usage_queryset().filter(membership__user=request.user),
             query.validated_data["page"],
         )
         return no_store(
@@ -2476,8 +2308,6 @@ class AdminCSAPurchaseRequestViewSet(viewsets.ViewSet):
             item, _membership = approve_csa_purchase_request(
                 request_id=pk,
                 start_date=serializer.validated_data["start_date"],
-                customer_resolution=serializer.validated_data.get("customer_resolution"),
-                rejection_reason=serializer.validated_data.get("rejection_reason"),
                 actor=request.user,
             )
         except (CSAPurchaseError, CSAPaymentError) as error:
@@ -2561,121 +2391,6 @@ class AdminCSAPaymentRejectView(APIView):
         return no_store(Response({"data": admin_csa_purchase_payload(item)}))
 
 
-class AdminCSACustomerViewSet(viewsets.ViewSet):
-    permission_classes = [IsWebsiteAdmin]
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        return no_store(super().finalize_response(request, response, *args, **kwargs))
-
-    def list(self, request):
-        query = AdminCSACustomerQuerySerializer(data=request.query_params)
-        query.is_valid(raise_exception=True)
-        refresh_membership_statuses()
-        queryset = customer_queryset().order_by("name", "id")
-        data = query.validated_data
-        if search := data["search"].strip():
-            matches = Q(name__icontains=search) | phone_search(search, "phone_e164")
-            queryset = queryset.filter(matches)
-        if data["linked"] == "linked":
-            queryset = queryset.filter(user__isnull=False)
-        elif data["linked"] == "managed":
-            queryset = queryset.filter(user__isnull=True)
-        if membership_status := data.get("membership_status"):
-            queryset = queryset.filter(memberships__status=membership_status).distinct()
-        items, meta = paginate(queryset, data["page"], data["page_size"])
-        return no_store(
-            Response({"data": [customer_payload(item) for item in items], "meta": meta})
-        )
-
-    def create(self, request):
-        serializer = CSACustomerCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-        try:
-            item = create_supported_managed_csa_customer(
-                name=data.get("name"),
-                phone=data.get("phone"),
-                province_code=data.get("province_code", ""),
-                ward_code=data.get("ward_code", ""),
-                address=data.get("address", ""),
-                note=data["note"],
-            )
-        except CSACustomerError as error:
-            return csa_customer_error(error)
-        return self._created_response(item)
-
-    @action(detail=False, methods=["post"])
-    def lookup(self, request):
-        serializer = CSACustomerLookupSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            phone, customer, user = lookup_admin_csa_customer(serializer.validated_data["phone"])
-        except CSACustomerError as error:
-            return csa_customer_error(error)
-        data = {"phone": phone, "status": "available"}
-        if customer is not None:
-            data["status"] = "customer_exists"
-            data["customer"] = {"id": str(customer.pk), "is_linked": customer.user_id is not None}
-        elif user is not None:
-            data["status"] = "account_found"
-            data["user"] = {"id": str(user.pk), "name": user.name}
-        return Response({"data": data})
-
-    @action(detail=False, methods=["post"], url_path="from-user")
-    def from_user(self, request):
-        serializer = CSACustomerFromUserSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            item = create_admin_csa_customer_from_user(**serializer.validated_data)
-        except User.DoesNotExist:
-            return Response(
-                {"errors": [{"code": "csa_customer_user_not_found"}]},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-        except CSACustomerError as error:
-            return csa_customer_error(error)
-        return self._created_response(item)
-
-    def _created_response(self, item):
-        return no_store(
-            Response(
-                {"data": customer_payload(customer_queryset().get(pk=item.pk), include_note=True)},
-                status=status.HTTP_201_CREATED,
-            )
-        )
-
-    def retrieve(self, request, pk=None):
-        refresh_membership_statuses()
-        item = get_object_or_404(customer_queryset(), pk=pk)
-        return no_store(
-            Response({"data": customer_payload(item, include_memberships=True, include_note=True)})
-        )
-
-    @action(detail=True, methods=["post"], url_path="link-user")
-    def link_user(self, request, pk=None):
-        serializer = CSACustomerLinkUserSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        customer = get_object_or_404(CSACustomer, pk=pk)
-        try:
-            user = User.objects.get(pk=serializer.validated_data["user_id"])
-            customer = link_csa_customer_to_user(
-                customer=customer,
-                user=user,
-                actor=request.user,
-                require_visible_shipping_address=True,
-                expected_shipping_address_updated_at=serializer.validated_data.get(
-                    "expected_shipping_address_updated_at"
-                ),
-            )
-        except User.DoesNotExist:
-            return Response(status=status.HTTP_404_NOT_FOUND)
-        except CSACustomerError as error:
-            return csa_customer_error(error)
-        return no_store(
-            Response({"data": customer_payload(customer_queryset().get(pk=customer.pk))})
-        )
-
-
 class AdminMembershipViewSet(viewsets.ViewSet):
     permission_classes = [IsWebsiteAdmin]
 
@@ -2684,14 +2399,27 @@ class AdminMembershipViewSet(viewsets.ViewSet):
         query.is_valid(raise_exception=True)
         refresh_membership_statuses()
         queryset = membership_queryset()
+        user_id = query.validated_data.get("user_id")
+        if user_id is not None:
+            queryset = queryset.filter(user_id=user_id)
         if search := query.validated_data["search"].strip():
             queryset = queryset.filter(
-                Q(customer__user__email__icontains=search)
-                | Q(customer__name__icontains=search)
-                | phone_search(search, "customer__phone_e164")
+                Q(user__email__icontains=search)
+                | Q(user__name__icontains=search)
+                | phone_search(search, "user__login_phone_number")
                 | Q(farmbrite_order_reference__icontains=search)
             )
+        next_available_start_date = None
+        if user_id is not None:
+            latest_end = Membership.objects.filter(user_id=user_id).exclude(
+                status=MembershipStatus.REVOKED
+            ).aggregate(
+                latest_end=Max("end_date")
+            )["latest_end"]
+            next_available_start_date = max(timezone.localdate(), latest_end or timezone.localdate())
         items, meta = paginate(queryset, query.validated_data["page"])
+        if next_available_start_date is not None:
+            meta["next_available_start_date"] = next_available_start_date.isoformat()
         return no_store(
             Response(
                 {
@@ -2715,13 +2443,11 @@ class AdminMembershipViewSet(viewsets.ViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             item = assign_membership_with_contract(actor=request.user, **serializer.validated_data)
-        except (User.DoesNotExist, CSACustomer.DoesNotExist):
+        except User.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
         except PriceOptionTotalInvalid as error:
             raise ValidationError({"price_option_id": str(error)}) from error
         except MembershipError as error:
-            return membership_error(error)
-        except CSACustomerError as error:
             return membership_error(error)
         except (CSAContractError, CSAContractPDFError) as error:
             return csa_contract_error(error)

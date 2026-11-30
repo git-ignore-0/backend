@@ -4,7 +4,6 @@ import threading
 import uuid
 
 import pytest
-from django.contrib.auth.hashers import check_password
 from django.core.cache import cache
 from django.db import close_old_connections, connection
 from rest_framework.test import APIClient
@@ -15,7 +14,6 @@ from members.models import MemberProfile
 from memberships.banks import BankDirectoryUnavailable
 from memberships.models import (
     CSAContract,
-    CSACustomer,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
     CSATermsClause,
@@ -25,6 +23,8 @@ from memberships.models import (
     MembershipPackagePriceOption,
     QuotaPolicy,
 )
+from tests.csa_user_helpers import purchase_client, purchase_user  # noqa: F401
+
 from memberships.purchases import (
     PurchaseRequestConflict,
     create_public_csa_purchase_request,
@@ -53,7 +53,6 @@ def public_purchase_test_isolation(monkeypatch, default_supported_shipping_area)
     cache.clear()
     monkeypatch.setattr("memberships.banks.get_transfer_banks", lambda: [TEST_BANK])
     yield
-    assert CSACustomer.objects.count() == 0
     assert Membership.objects.count() == 0
     assert CSAContract.objects.count() == 0
     cache.clear()
@@ -113,11 +112,6 @@ def valid_payload(package_and_option):
     return {
         "package_id": str(package.pk),
         "price_option_id": str(option.pk),
-        "name": "Nguyễn Văn An",
-        "phone": "0912345678",
-        "province_code": "66",
-        "ward_code": "22015",
-        "address": "Số 12, ngõ 5",
         "terms_accepted": True,
         "terms_version": terms["version"],
         "terms_hash": terms["hash"],
@@ -130,14 +124,14 @@ def terms_acceptance(locale="vi"):
 
 
 @pytest.mark.django_db
-def test_direct_purchase_requires_terms_version_and_hash(valid_payload, payment_settings):
+def test_direct_purchase_requires_terms_version_and_hash(purchase_client, valid_payload, payment_settings):
     payload = {
         key: value
         for key, value in valid_payload.items()
         if key not in {"terms_version", "terms_hash"}
     }
 
-    response = APIClient().post(CREATE_URL, payload, format="json")
+    response = purchase_client.post(CREATE_URL, payload, format="json")
 
     assert response.status_code == 400
     assert set(response.json()["errors"][0]["fields"]) == {"terms_hash", "terms_version"}
@@ -231,39 +225,9 @@ def test_v1_purchase_terms_remain_valid_after_v2_becomes_current(valid_payload, 
     )
 
 
-@pytest.mark.django_db
-def test_guest_creates_request_and_receives_one_time_confirmation_token(
-    valid_payload, payment_settings
-):
-    response = APIClient().post(CREATE_URL, valid_payload, format="json")
-
-    assert response.status_code == 201
-    data = response.json()["data"]
-    purchase = CSAPurchaseRequest.objects.get(pk=data["id"])
-    token = data["guest_confirmation_token"]
-    assert purchase.user is None
-    assert purchase.phone_e164 == "+84912345678"
-    assert purchase.guest_token_hash != token
-    assert check_password(token, purchase.guest_token_hash)
-    assert purchase.terms_version == "CSA_TERMS_V2"
-    assert purchase.terms_locale == "vi"
-    assert purchase.terms_accepted_at is not None
-    assert purchase.terms_acceptance_method == "online"
-    assert purchase.terms_hash == canonical_csa_terms_hash(purchase.terms_snapshot)
-    assert data["terms_version"] == purchase.terms_version
-    assert data["terms_locale"] == "vi"
-    assert data["terms_accepted_at"] == purchase.terms_accepted_at.isoformat()
-    assert "terms_snapshot" not in data
-    assert "terms_hash" not in data
-    assert "terms_acceptance_ip" not in data
-    assert "terms_acceptance_user_agent" not in data
-    assert "guest_token_hash" not in data
-    assert response.headers["Cache-Control"] == "private, no-store"
-
-
 @pytest.mark.parametrize("terms_accepted", [None, False, "true", 1])
 @pytest.mark.django_db
-def test_guest_requires_strict_boolean_terms_acceptance(
+def test_purchase_requires_strict_boolean_terms_acceptance(purchase_client,
     terms_accepted, valid_payload, payment_settings
 ):
     payload = {**valid_payload}
@@ -272,7 +236,7 @@ def test_guest_requires_strict_boolean_terms_acceptance(
     else:
         payload["terms_accepted"] = terms_accepted
 
-    response = APIClient().post(CREATE_URL, payload, format="json")
+    response = purchase_client.post(CREATE_URL, payload, format="json")
 
     assert response.status_code == 400
     assert response.json()["errors"][0]["code"] == "csa_purchase_terms_required"
@@ -299,50 +263,12 @@ def test_authenticated_user_must_accept_terms(
     assert not CSAPurchaseRequest.objects.exists()
 
 
-@pytest.mark.django_db
-def test_guest_optional_contact_fields_are_validated_and_snapshotted(
-    valid_payload, payment_settings
-):
-    response = APIClient().post(
-        CREATE_URL,
-        {
-            **valid_payload,
-            "email": "buyer@example.com",
-            "zalo_whatsapp": " +84 912 345 678 ",
-        },
-        format="json",
-        REMOTE_ADDR="203.0.113.20",
-        HTTP_USER_AGENT="CSA test agent",
-    )
-
-    assert response.status_code == 201
-    purchase = CSAPurchaseRequest.objects.get(pk=response.json()["data"]["id"])
-    assert purchase.email_snapshot == "buyer@example.com"
-    assert purchase.zalo_whatsapp_snapshot == "+84 912 345 678"
-    assert purchase.terms_acceptance_ip == "203.0.113.20"
-    assert purchase.terms_acceptance_user_agent == "CSA test agent"
-
-
-@pytest.mark.django_db
-def test_guest_rejects_invalid_optional_email(valid_payload, payment_settings):
-    response = APIClient().post(
-        CREATE_URL,
-        {**valid_payload, "email": "not-an-email"},
-        format="json",
-    )
-
-    assert response.status_code == 400
-    assert response.json()["errors"][0]["code"] == "invalid_csa_purchase_request"
-    assert "email" in response.json()["errors"][0]["fields"]
-    assert not CSAPurchaseRequest.objects.exists()
-
-
 @pytest.mark.parametrize("locale", ["vi", "en"])
 @pytest.mark.django_db
-def test_purchase_snapshots_the_server_terms_for_supported_locale(
+def test_purchase_snapshots_the_server_terms_for_supported_locale(purchase_client,
     locale, valid_payload, payment_settings
 ):
-    response = APIClient().post(
+    response = purchase_client.post(
         CREATE_URL,
         {**valid_payload, "terms_locale": locale, **terms_acceptance(locale)},
         format="json",
@@ -358,8 +284,8 @@ def test_purchase_snapshots_the_server_terms_for_supported_locale(
 
 
 @pytest.mark.django_db
-def test_purchase_rejects_unknown_terms_locale(valid_payload, payment_settings):
-    response = APIClient().post(
+def test_purchase_rejects_unknown_terms_locale(purchase_client, valid_payload, payment_settings):
+    response = purchase_client.post(
         CREATE_URL,
         {**valid_payload, "terms_locale": "fr"},
         format="json",
@@ -371,8 +297,8 @@ def test_purchase_rejects_unknown_terms_locale(valid_payload, payment_settings):
 
 
 @pytest.mark.django_db
-def test_purchase_never_trusts_client_terms_content(valid_payload, payment_settings):
-    response = APIClient().post(
+def test_purchase_never_trusts_client_terms_content(purchase_client, valid_payload, payment_settings):
+    response = purchase_client.post(
         CREATE_URL,
         {**valid_payload, "terms_content": "client-controlled"},
         format="json",
@@ -385,10 +311,10 @@ def test_purchase_never_trusts_client_terms_content(valid_payload, payment_setti
 
 
 @pytest.mark.django_db
-def test_purchase_terms_snapshot_does_not_follow_a_new_current_version(
+def test_purchase_terms_snapshot_does_not_follow_a_new_current_version(purchase_client,
     valid_payload, payment_settings
 ):
-    created = APIClient().post(CREATE_URL, valid_payload, format="json")
+    created = purchase_client.post(CREATE_URL, valid_payload, format="json")
     purchase = CSAPurchaseRequest.objects.get(pk=created.json()["data"]["id"])
     original_content = purchase.terms_snapshot
     original_hash = purchase.terms_hash
@@ -413,7 +339,7 @@ def test_purchase_terms_snapshot_does_not_follow_a_new_current_version(
 
 
 @pytest.mark.django_db
-def test_direct_purchase_rejects_terms_that_changed_before_submit(valid_payload, payment_settings):
+def test_direct_purchase_rejects_terms_that_changed_before_submit(purchase_client, valid_payload, payment_settings):
     accepted = get_current_csa_terms("vi")
     next_terms = CSATermsDocument.objects.create(
         version="CSA_TERMS_NEXT", title_vi="Điều khoản mới", title_en="New terms"
@@ -428,7 +354,7 @@ def test_direct_purchase_rejects_terms_that_changed_before_submit(valid_payload,
     )
     publish_csa_terms(next_terms, actor=None, expected_revision=1)
 
-    response = APIClient().post(
+    response = purchase_client.post(
         CREATE_URL,
         {
             **valid_payload,
@@ -481,7 +407,6 @@ def test_authenticated_user_creates_only_their_own_request(
     assert purchase.ward_code_snapshot == complete_member_profile.ward_code
     assert purchase.address_snapshot == complete_member_profile.address
     assert purchase.email_snapshot == active_user.email
-    assert purchase.guest_token_hash == ""
     assert "guest_confirmation_token" not in data
     assert not mailoutbox
 
@@ -553,38 +478,56 @@ def test_authenticated_request_snapshots_without_updating_auth_or_live_data(
 
 
 @pytest.mark.django_db
-def test_authenticated_identity_payload_is_ignored_in_favor_of_locked_profile(
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", "Tên giả"),
+        ("phone", "0988888888"),
+        ("province_code", "01"),
+        ("ward_code", "00004"),
+        ("address", "Địa chỉ giả"),
+        ("email", "fake@example.com"),
+    ],
+)
+def test_authenticated_purchase_rejects_retired_identity_fields(
     valid_payload,
     payment_settings,
     active_user,
     complete_member_profile,
     access_token,
+    field,
+    value,
 ):
+    identity_before = (active_user.name, active_user.login_phone_number, active_user.email)
+    address_before = (
+        complete_member_profile.province_code,
+        complete_member_profile.ward_code,
+        complete_member_profile.address,
+        complete_member_profile.updated_at,
+    )
     response = bearer_client(access_token).post(
         CREATE_URL,
         {
             **valid_payload,
-            "name": "Tên giả",
-            "phone": "0988888888",
-            "province_code": "01",
-            "ward_code": "00004",
-            "address": "Địa chỉ giả",
-            "email": "fake@example.com",
+            field: value,
             "zalo_whatsapp": "zalo-contact",
-            "terms_accepted": True,
         },
         format="json",
     )
 
-    assert response.status_code == 201
-    purchase = CSAPurchaseRequest.objects.get(pk=response.json()["data"]["id"])
-    assert purchase.name_snapshot == active_user.name
-    assert purchase.phone_e164 == "+84901234567"
-    assert purchase.province_code_snapshot == "66"
-    assert purchase.ward_code_snapshot == "22015"
-    assert purchase.address_snapshot == "Địa chỉ giao hàng"
-    assert purchase.email_snapshot == active_user.email
-    assert purchase.zalo_whatsapp_snapshot == "zalo-contact"
+    assert response.status_code == 400
+    assert response.json()["errors"][0]["code"] == "invalid_csa_purchase_request"
+    assert field in response.json()["errors"][0]["fields"]
+    assert not CSAPurchaseRequest.objects.exists()
+    active_user.refresh_from_db()
+    complete_member_profile.refresh_from_db()
+    assert (active_user.name, active_user.login_phone_number, active_user.email) == identity_before
+    assert (
+        complete_member_profile.province_code,
+        complete_member_profile.ward_code,
+        complete_member_profile.address,
+        complete_member_profile.updated_at,
+    ) == address_before
 
 
 @pytest.mark.parametrize(
@@ -689,10 +632,13 @@ def test_authenticated_user_cannot_use_another_users_phone(
         format="json",
     )
 
-    assert response.status_code == 201
-    purchase = CSAPurchaseRequest.objects.get(pk=response.json()["data"]["id"])
-    assert purchase.phone_e164 == "+84901234567"
-    assert purchase.phone_e164 != "+84988888888"
+    assert response.status_code == 400
+    assert set(response.json()["errors"][0]["fields"]) == {
+        "phone", "name", "province_code", "ward_code", "address"
+    }
+    assert not CSAPurchaseRequest.objects.exists()
+    complete_member_profile.refresh_from_db()
+    assert complete_member_profile.phone_number == "+84901234567"
 
 
 @pytest.mark.django_db
@@ -710,65 +656,9 @@ def test_authenticated_user_cannot_submit_another_user_id(
     assert CSAPurchaseRequest.objects.count() == 0
 
 
-@pytest.mark.parametrize(
-    "missing_field",
-    [
-        "package_id",
-        "price_option_id",
-        "name",
-        "phone",
-        "province_code",
-        "ward_code",
-        "address",
-    ],
-)
-@pytest.mark.django_db
-def test_create_requires_every_public_field(missing_field, valid_payload, payment_settings):
-    payload = {key: value for key, value in valid_payload.items() if key != missing_field}
-
-    response = APIClient().post(CREATE_URL, payload, format="json")
-
-    assert response.status_code == 400
-    error = response.json()["errors"][0]
-    assert error["code"] == "invalid_csa_purchase_request"
-    assert missing_field in error["fields"]
-    assert CSAPurchaseRequest.objects.count() == 0
-
-
-@pytest.mark.django_db
-def test_create_rejects_invalid_phone(valid_payload, payment_settings):
-    response = APIClient().post(
-        CREATE_URL, {**valid_payload, "phone": "not-a-phone"}, format="json"
-    )
-
-    assert response.status_code == 400
-    error = response.json()["errors"][0]
-    assert error["code"] == "invalid_csa_purchase_request"
-    assert "phone" in error["fields"]
-
-
-@pytest.mark.parametrize(
-    ("overrides", "error_field"),
-    [
-        ({"province_code": "00"}, "province_code"),
-        ({"province_code": "01", "ward_code": "22015"}, "ward_code"),
-    ],
-)
-@pytest.mark.django_db
-def test_create_rejects_invalid_province_or_ward(
-    overrides, error_field, valid_payload, payment_settings
-):
-    response = APIClient().post(CREATE_URL, {**valid_payload, **overrides}, format="json")
-
-    assert response.status_code == 400
-    error = response.json()["errors"][0]
-    assert error["code"] == "invalid_csa_purchase_request"
-    assert error_field in error["fields"]
-
-
 @pytest.mark.parametrize("inactive_target", ["package", "option"])
 @pytest.mark.django_db
-def test_create_rejects_inactive_package_or_option(
+def test_create_rejects_inactive_package_or_option(purchase_client,
     inactive_target, valid_payload, payment_settings, package_and_option
 ):
     package, option = package_and_option
@@ -776,14 +666,14 @@ def test_create_rejects_inactive_package_or_option(
     target.is_active = False
     target.save(update_fields=["is_active", "updated_at"])
 
-    response = APIClient().post(CREATE_URL, valid_payload, format="json")
+    response = purchase_client.post(CREATE_URL, valid_payload, format="json")
 
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "csa_purchase_package_unavailable"}]
 
 
 @pytest.mark.django_db
-def test_create_rejects_option_from_another_package(valid_payload, payment_settings):
+def test_create_rejects_option_from_another_package(purchase_client, valid_payload, payment_settings):
     other_package = MembershipPackage.objects.create(
         name="Gói khác",
         quota_policy=QuotaPolicy.EXPIRE,
@@ -794,7 +684,7 @@ def test_create_rejects_option_from_another_package(valid_payload, payment_setti
         monthly_price_vnd=300_000,
     )
 
-    response = APIClient().post(
+    response = purchase_client.post(
         CREATE_URL,
         {**valid_payload, "price_option_id": str(other_option.pk)},
         format="json",
@@ -805,11 +695,11 @@ def test_create_rejects_option_from_another_package(valid_payload, payment_setti
 
 
 @pytest.mark.django_db
-def test_client_amount_is_ignored_and_payment_snapshot_is_returned(
+def test_client_amount_is_ignored_and_payment_snapshot_is_returned(purchase_client,
     valid_payload, payment_settings, package_and_option
 ):
     package, option = package_and_option
-    response = APIClient().post(CREATE_URL, {**valid_payload, "amount": 1}, format="json")
+    response = purchase_client.post(CREATE_URL, {**valid_payload, "amount": 1}, format="json")
 
     assert response.status_code == 201
     data = response.json()["data"]
@@ -838,11 +728,11 @@ def test_client_amount_is_ignored_and_payment_snapshot_is_returned(
 
 
 @pytest.mark.django_db
-def test_duplicate_open_request_is_rejected_after_phone_normalization(
+def test_duplicate_open_request_is_rejected_for_the_canonical_owner(purchase_client,
     valid_payload, payment_settings
 ):
-    first = APIClient().post(CREATE_URL, valid_payload, format="json")
-    second = APIClient().post(CREATE_URL, {**valid_payload, "phone": "+84912345678"}, format="json")
+    first = purchase_client.post(CREATE_URL, valid_payload, format="json")
+    second = purchase_client.post(CREATE_URL, valid_payload, format="json")
 
     assert first.status_code == 201
     assert second.status_code == 409
@@ -851,8 +741,8 @@ def test_duplicate_open_request_is_rejected_after_phone_normalization(
 
 
 @pytest.mark.django_db
-def test_missing_payment_settings_returns_stable_business_error(valid_payload):
-    response = APIClient().post(CREATE_URL, valid_payload, format="json")
+def test_missing_payment_settings_returns_stable_business_error(purchase_client, valid_payload):
+    response = purchase_client.post(CREATE_URL, valid_payload, format="json")
 
     assert response.status_code == 503
     assert response.json()["errors"] == [{"code": "csa_purchase_payment_unavailable"}]
@@ -860,11 +750,11 @@ def test_missing_payment_settings_returns_stable_business_error(valid_payload):
 
 
 @pytest.mark.django_db
-def test_disabled_direct_transfer_returns_stable_business_error(valid_payload, payment_settings):
+def test_disabled_direct_transfer_returns_stable_business_error(purchase_client, valid_payload, payment_settings):
     payment_settings.direct_transfer_enabled = False
     payment_settings.save(update_fields=["direct_transfer_enabled", "updated_at"])
 
-    response = APIClient().post(CREATE_URL, valid_payload, format="json")
+    response = purchase_client.post(CREATE_URL, valid_payload, format="json")
 
     assert response.status_code == 503
     assert response.json()["errors"] == [{"code": "csa_purchase_payment_unavailable"}]
@@ -872,7 +762,7 @@ def test_disabled_direct_transfer_returns_stable_business_error(valid_payload, p
 
 
 @pytest.mark.django_db
-def test_unavailable_bank_directory_returns_stable_business_error(
+def test_unavailable_bank_directory_returns_stable_business_error(purchase_client,
     valid_payload, payment_settings, monkeypatch
 ):
     def unavailable():
@@ -880,19 +770,19 @@ def test_unavailable_bank_directory_returns_stable_business_error(
 
     monkeypatch.setattr("memberships.banks.get_transfer_banks", unavailable)
 
-    response = APIClient().post(CREATE_URL, valid_payload, format="json")
+    response = purchase_client.post(CREATE_URL, valid_payload, format="json")
 
     assert response.status_code == 503
     assert response.json()["errors"] == [{"code": "csa_purchase_payment_unavailable"}]
 
 
 @pytest.mark.django_db
-def test_guest_confirms_payment_with_the_one_time_token(valid_payload, payment_settings):
-    created = APIClient().post(CREATE_URL, valid_payload, format="json").json()["data"]
+def test_user_confirms_payment_without_guest_credential(purchase_client, valid_payload, payment_settings):
+    created = purchase_client.post(CREATE_URL, valid_payload, format="json").json()["data"]
 
-    response = APIClient().post(
+    response = purchase_client.post(
         confirm_url(created["id"]),
-        {"guest_confirmation_token": created["guest_confirmation_token"]},
+        {},
         format="json",
     )
 
@@ -906,11 +796,11 @@ def test_guest_confirms_payment_with_the_one_time_token(valid_payload, payment_s
 
 
 @pytest.mark.django_db
-def test_confirm_response_keeps_original_package_price_and_payment_snapshots(
+def test_confirm_response_keeps_original_package_price_and_payment_snapshots(purchase_client,
     valid_payload, payment_settings, package_and_option
 ):
     package, option = package_and_option
-    created = APIClient().post(CREATE_URL, valid_payload, format="json").json()["data"]
+    created = purchase_client.post(CREATE_URL, valid_payload, format="json").json()["data"]
     package.name = "Tên gói đã đổi"
     package.save(update_fields=["name", "updated_at"])
     option.monthly_price_vnd = 900_000
@@ -923,9 +813,9 @@ def test_confirm_response_keeps_original_package_price_and_payment_snapshots(
         direct_transfer_enabled=True,
     )
 
-    response = APIClient().post(
+    response = purchase_client.post(
         confirm_url(created["id"]),
-        {"guest_confirmation_token": created["guest_confirmation_token"]},
+        {},
         format="json",
     )
 
@@ -950,32 +840,6 @@ def test_authenticated_user_confirms_their_request_without_guest_token(
     assert response.json()["data"]["status"] == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
 
 
-@pytest.mark.django_db
-def test_guest_wrong_or_missing_token_cannot_confirm_and_matches_unknown_request(
-    valid_payload, payment_settings
-):
-    created = APIClient().post(CREATE_URL, valid_payload, format="json").json()["data"]
-
-    wrong = APIClient().post(
-        confirm_url(created["id"]),
-        {"guest_confirmation_token": "wrong-token"},
-        format="json",
-    )
-    missing = APIClient().post(confirm_url(created["id"]), {}, format="json")
-    unknown = APIClient().post(
-        confirm_url(uuid.uuid4()),
-        {"guest_confirmation_token": "wrong-token"},
-        format="json",
-    )
-
-    assert wrong.status_code == missing.status_code == unknown.status_code == 404
-    assert wrong.json() == missing.json() == unknown.json()
-    assert wrong.json()["errors"] == [{"code": "csa_purchase_request_not_found"}]
-    assert CSAPurchaseRequest.objects.get(pk=created["id"]).status == (
-        CSAPurchaseRequestStatus.PENDING
-    )
-
-
 @pytest.mark.parametrize(
     "blocked_status",
     [
@@ -985,17 +849,17 @@ def test_guest_wrong_or_missing_token_cannot_confirm_and_matches_unknown_request
     ],
 )
 @pytest.mark.django_db
-def test_guest_cannot_confirm_non_pending_request_again(
+def test_user_cannot_confirm_non_pending_request_again(purchase_client,
     blocked_status, valid_payload, payment_settings
 ):
-    created = APIClient().post(CREATE_URL, valid_payload, format="json").json()["data"]
+    created = purchase_client.post(CREATE_URL, valid_payload, format="json").json()["data"]
     purchase = CSAPurchaseRequest.objects.get(pk=created["id"])
     purchase.status = blocked_status
     purchase.save(update_fields=["status", "updated_at"])
 
-    response = APIClient().post(
+    response = purchase_client.post(
         confirm_url(purchase.pk),
-        {"guest_confirmation_token": created["guest_confirmation_token"]},
+        {},
         format="json",
     )
 
@@ -1003,24 +867,12 @@ def test_guest_cannot_confirm_non_pending_request_again(
     assert response.json()["errors"] == [{"code": "csa_purchase_request_not_pending"}]
 
 
-@pytest.mark.django_db
-def test_create_endpoint_is_throttled(valid_payload, payment_settings):
-    client = APIClient()
-    responses = [
-        client.post(CREATE_URL, {**valid_payload, "phone": "invalid"}, format="json")
-        for _attempt in range(6)
-    ]
-
-    assert [response.status_code for response in responses[:5]] == [400] * 5
-    assert responses[5].status_code == 429
-
-
 @pytest.mark.skipif(
     not connection.features.has_select_for_update,
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_create_cannot_create_two_open_requests(package_and_option, payment_settings):
+def test_concurrent_create_cannot_create_two_open_requests(purchase_user, package_and_option, payment_settings):
     package, option = package_and_option
     barrier = threading.Barrier(3)
     outcomes = []
@@ -1030,13 +882,9 @@ def test_concurrent_create_cannot_create_two_open_requests(package_and_option, p
         try:
             barrier.wait()
             create_public_csa_purchase_request(
+                user=purchase_user,
                 package_id=package.pk,
                 price_option_id=option.pk,
-                phone="0912345678",
-                name="Nguyễn Văn An",
-                province_code="66",
-                ward_code="22015",
-                address="Số 12, ngõ 5",
             )
             outcomes.append("created")
         except PurchaseRequestConflict:
@@ -1053,3 +901,14 @@ def test_concurrent_create_cannot_create_two_open_requests(package_and_option, p
 
     assert sorted(outcomes) == ["conflict", "created"]
     assert CSAPurchaseRequest.objects.filter(phone_e164="+84912345678", open_slot=True).count() == 1
+
+
+@pytest.mark.django_db
+def test_authenticated_direct_purchase_creation_is_throttled(purchase_client):
+    cache.clear()
+    try:
+        responses = [purchase_client.post(CREATE_URL, {}, format="json") for _ in range(6)]
+        assert [response.status_code for response in responses[:5]] == [400] * 5
+        assert responses[-1].status_code == 429
+    finally:
+        cache.clear()

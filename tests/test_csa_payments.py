@@ -25,7 +25,6 @@ from memberships.models import (
     CSAContractVersion,
     CSAContractVersionReason,
     CSACoupon,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchasePaymentStatus,
     CSAPurchaseRequestStatus,
@@ -65,6 +64,7 @@ from memberships.services import (
     revoke_membership,
 )
 from memberships.tracker import tracker_contract_payload
+from tests.csa_helpers import create_csa_user
 
 BANK = {"bin": "970436", "name": "Vietcombank"}
 
@@ -115,24 +115,20 @@ def catalog():
 
 
 @pytest.fixture
-def request_and_token(catalog):
+def purchase_request(catalog):
     package, option, plan = catalog
     return create_public_csa_purchase_request(
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=plan.pk,
-        phone="0912345678",
-        name="Buyer",
-        province_code="66",
-        ward_code="22015",
-        address="12 Main Street",
+        user=create_csa_user(name="Buyer", phone="0912345678", address="12 Main Street"),
     )
 
 
 @pytest.fixture
-def reported_request(request_and_token):
-    item, token = request_and_token
-    confirm_csa_purchase_payment(request_id=item.pk, guest_confirmation_token=token)
+def reported_request(purchase_request):
+    item = purchase_request
+    confirm_csa_purchase_payment(request_id=item.pk, user=item.user)
     item.refresh_from_db()
     return item
 
@@ -146,8 +142,8 @@ def approved_request(reported_request, active_user):
 
 
 @pytest.mark.django_db
-def test_schedule_uses_snapshot_and_is_idempotent(request_and_token, catalog):
-    item, _token = request_and_token
+def test_schedule_uses_snapshot_and_is_idempotent(purchase_request, catalog):
+    item = purchase_request
     _package, _option, plan = catalog
     payments = ensure_csa_payment_schedule(request_id=item.pk)
     assert [(p.installment_sequence, p.amount_due, p.cycle_count) for p in payments] == [
@@ -172,7 +168,8 @@ def test_report_only_marks_first_payment_and_creates_no_membership(reported_requ
         CSAPurchasePaymentStatus.PENDING,
     ]
     assert not Membership.objects.exists()
-    assert not CSACustomer.objects.exists()
+    assert reported_request.user.name == "Buyer"
+    assert reported_request.user.memberships.count() == 0
 
 
 @pytest.mark.django_db
@@ -180,17 +177,13 @@ def test_legacy_request_materializes_one_payment_only_when_confirmed(catalog, ac
     package, option, plan = catalog
     plan.is_active = False
     plan.save(update_fields=["is_active"])
-    item, token = create_public_csa_purchase_request(
+    item = create_public_csa_purchase_request(
         package_id=package.pk,
         price_option_id=option.pk,
-        phone="0912345678",
-        name="Buyer",
-        province_code="66",
-        ward_code="22015",
-        address="12 Main Street",
+        user=create_csa_user(name="Buyer", phone="0912345678", address="12 Main Street"),
     )
     assert not item.payments.exists()
-    confirm_csa_purchase_payment(request_id=item.pk, guest_confirmation_token=token)
+    confirm_csa_purchase_payment(request_id=item.pk, user=item.user)
     assert item.payments.count() == 1
     approved, membership = approve_csa_purchase_request(
         request_id=item.pk, start_date=timezone.localdate(), actor=active_user
@@ -219,17 +212,13 @@ def test_full_plan_approval_confirms_single_payment(catalog, active_user):
         amount=Decimal("5700000"),
         cycle_count=6,
     )
-    item, token = create_public_csa_purchase_request(
+    item = create_public_csa_purchase_request(
         package_id=package.pk,
         price_option_id=option.pk,
         payment_plan_id=full_plan.pk,
-        phone="0912345678",
-        name="Buyer",
-        province_code="66",
-        ward_code="22015",
-        address="12 Main Street",
+        user=create_csa_user(name="Buyer", phone="0912345678", address="12 Main Street"),
     )
-    confirm_csa_purchase_payment(request_id=item.pk, guest_confirmation_token=token)
+    confirm_csa_purchase_payment(request_id=item.pk, user=item.user)
     approved, membership = approve_csa_purchase_request(
         request_id=item.pk, start_date=timezone.localdate(), actor=active_user
     )
@@ -295,7 +284,7 @@ def test_existing_installment_coupon_request_approves_and_versions_snapshot(cata
         coupon_code=coupon.code,
         user=user,
     )
-    item, _guest_token = confirm_csa_payment_quote(
+    item, _unused = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )
@@ -417,7 +406,7 @@ def test_installment_coupon_snapshot_total_or_cycles_mismatch_blocks_approval(
         coupon_code=coupon.code,
         user=user,
     )
-    item, _guest_token = confirm_csa_payment_quote(
+    item, _unused = confirm_csa_payment_quote(
         quote_token=quote_token,
         user=user,
     )
@@ -446,8 +435,8 @@ def test_installment_coupon_snapshot_total_or_cycles_mismatch_blocks_approval(
 
 
 @pytest.mark.django_db
-def test_no_coupon_installment_rejects_coupon_metadata_keyset(request_and_token):
-    item, _token = request_and_token
+def test_no_coupon_installment_rejects_coupon_metadata_keyset(purchase_request):
+    item = purchase_request
     broken = copy.deepcopy(item.payment_installments_snapshot)
     for row in broken:
         row.update(
@@ -467,7 +456,7 @@ def test_contract_user_and_guest_schedule_is_snapshot_based_and_safe(approved_re
     item, membership = approved_request
     contract = (
         CSAContract.objects.select_related(
-            "membership__customer", "purchase_request", "current_version"
+            "membership__user", "purchase_request", "current_version"
         )
         .prefetch_related("versions", "purchase_request__payments")
         .get(membership=membership)
@@ -896,9 +885,7 @@ def test_approval_rolls_back_payment_membership_and_audit_on_pdf_failure(
 @pytest.mark.django_db
 def test_manual_assignment_gets_one_confirmed_payment(catalog, active_user):
     package, option, _plan = catalog
-    from memberships.services import create_managed_csa_customer
-
-    customer = create_managed_csa_customer(
+    user = create_csa_user(
         name="Walk-in",
         phone="0901234567",
         province_code="66",
@@ -906,7 +893,7 @@ def test_manual_assignment_gets_one_confirmed_payment(catalog, active_user):
         address="Store",
     )
     membership = assign_membership_with_contract(
-        customer_id=customer.pk,
+        user_id=user.pk,
         package_id=package.pk,
         price_option_id=option.pk,
         start_date=timezone.localdate(),
@@ -928,8 +915,8 @@ def test_manual_assignment_gets_one_confirmed_payment(catalog, active_user):
 
 
 @pytest.mark.django_db
-def test_model_rejects_invalid_state_and_duplicate_sequence(request_and_token, active_user):
-    item, _token = request_and_token
+def test_model_rejects_invalid_state_and_duplicate_sequence(purchase_request, active_user):
+    item = purchase_request
     first = item.payments.get(installment_sequence=1)
     with pytest.raises(IntegrityError), transaction.atomic():
         CSAPurchasePayment.objects.create(
@@ -972,8 +959,8 @@ def test_model_rejects_invalid_state_and_duplicate_sequence(request_and_token, a
         {"status": CSAPurchasePaymentStatus.CONFIRMED},
     ],
 )
-def test_payment_database_constraints_reject_invalid_rows(request_and_token, changes):
-    item, _token = request_and_token
+def test_payment_database_constraints_reject_invalid_rows(purchase_request, changes):
+    item = purchase_request
     payment = CSAPurchasePayment(
         purchase_request=item,
         installment_sequence=3,
@@ -1017,7 +1004,15 @@ def test_admin_endpoint_permission_payload_and_public_amount_guard(
 
     # The public confirmation endpoint does not accept a client-chosen paid amount.
     public_path = f"/api/v1/public/csa-purchase-requests/{item.pk}/confirm-payment"
-    public = APIClient().post(public_path, {"amount_paid": "3000001"}, format="json")
+    from oauth2_provider.models import AccessToken
+
+    buyer_token = AccessToken.objects.create(
+        user=item.user, application=access_token.application, token=uuid.uuid4().hex,
+        expires=access_token.expires, scope="profile email",
+    )
+    buyer = APIClient()
+    buyer.credentials(HTTP_AUTHORIZATION=f"Bearer {buyer_token.token}")
+    public = buyer.post(public_path, {"amount_paid": "3000001"}, format="json")
     assert public.status_code == 400
     assert item.payments.filter(status=CSAPurchasePaymentStatus.CONFIRMED).count() == 2
 

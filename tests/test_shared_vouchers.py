@@ -52,7 +52,9 @@ def test_store_discount_uses_cash_subtotal_and_shared_uuid_limit(voucher, active
     assert snapshot["subtotal_vnd"] == 320_000
     assert snapshot["discount_value"] == "30000"
     check_coupon_customer(coupon=voucher, user=active_user)
-    with pytest.raises(CouponError, match="coupon_authentication_required"):
+    from memberships.purchases import AuthAccountInactive
+
+    with pytest.raises(AuthAccountInactive):
         check_coupon_customer(coupon=voucher, user=None)
 
 
@@ -83,7 +85,9 @@ def test_store_only_rejects_csa_specific_conditions_in_model(voucher):
 def test_csa_guest_cannot_request_coupon(db):
     from memberships.purchases import create_csa_payment_quote
 
-    with pytest.raises(CouponError, match="coupon_authentication_required"):
+    from memberships.purchases import AuthAccountInactive
+
+    with pytest.raises(AuthAccountInactive):
         create_csa_payment_quote(package_id=None, price_option_id=None, coupon_code="ANY")
 
 

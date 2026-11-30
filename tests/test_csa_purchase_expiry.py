@@ -19,7 +19,6 @@ from memberships.expiry import (
 )
 from memberships.models import (
     CSAContract,
-    CSACustomer,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
     Membership,
@@ -28,6 +27,8 @@ from memberships.models import (
     MembershipPaymentSettings,
     QuotaPolicy,
 )
+from tests.csa_user_helpers import make_csa_user, purchase_client, purchase_user  # noqa: F401
+
 from memberships.purchases import (
     PurchaseRequestExpired,
     approve_csa_purchase_request,
@@ -83,20 +84,17 @@ def request_factory(package_and_option, payment_settings):
     package, option = package_and_option
 
     def create(*, phone="0912345678", status=CSAPurchaseRequestStatus.PENDING):
-        item, token = create_public_csa_purchase_request(
+        owner = make_csa_user(phone=phone, name="Expiry customer", address="12 Orchard Road")
+        item = create_public_csa_purchase_request(
+            user=owner,
             package_id=package.pk,
             price_option_id=option.pk,
-            name="Expiry customer",
-            phone=phone,
-            province_code="66",
-            ward_code="22015",
-            address="12 Orchard Road",
         )
         if status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED:
             item.status = status
             item.payment_confirmed_at = timezone.now()
             item.save(update_fields=["status", "payment_confirmed_at", "updated_at"])
-        return item, token
+        return item, owner
 
     return create
 
@@ -133,7 +131,7 @@ def test_runtime_expiry_setting_is_bounded(settings, configured, expected):
 
 @override_settings(CSA_PURCHASE_REQUEST_EXPIRY_SECONDS=3600)
 @pytest.mark.django_db
-def test_public_create_rejects_client_expiry_and_returns_server_expiry(
+def test_public_create_rejects_client_expiry_and_returns_server_expiry(purchase_client,
     package_and_option, payment_settings
 ):
     package, option = package_and_option
@@ -141,21 +139,16 @@ def test_public_create_rejects_client_expiry_and_returns_server_expiry(
     payload = {
         "package_id": str(package.pk),
         "price_option_id": str(option.pk),
-        "name": "Expiry customer",
-        "phone": "0912345678",
-        "province_code": "66",
-        "ward_code": "22015",
-        "address": "12 Orchard Road",
         "terms_accepted": True,
         "terms_version": terms["version"],
         "terms_hash": terms["hash"],
     }
-    rejected = APIClient().post(
+    rejected = purchase_client.post(
         CREATE_URL,
         {**payload, "expires_at": "2099-01-01T00:00:00Z"},
         format="json",
     )
-    response = APIClient().post(CREATE_URL, payload, format="json")
+    response = purchase_client.post(CREATE_URL, payload, format="json")
 
     assert rejected.status_code == 400
     assert response.status_code == 201
@@ -181,7 +174,6 @@ def test_overdue_open_request_expires_once(initial_status, request_factory):
     assert item.open_slot is None
     assert item.expired_at == now
     assert item.expired_reason == EXPIRED_REASON
-    assert item.customer_id is None
     assert item.membership_id is None
     logs = AuditLog.objects.filter(action="csa_purchase_request.expired")
     assert logs.count() == 1
@@ -224,7 +216,7 @@ def test_expired_request_cannot_confirm_approve_or_reject(request_factory, activ
     with pytest.raises(PurchaseRequestExpired):
         confirm_csa_purchase_payment(
             request_id=item.pk,
-            guest_confirmation_token=token,
+            user=token,
         )
     with pytest.raises(PurchaseRequestExpired):
         approve_csa_purchase_request(
@@ -247,19 +239,18 @@ def test_expired_request_cannot_confirm_approve_or_reject(request_factory, activ
 
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.EXPIRED
-    assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()
 
 
 @pytest.mark.django_db
-def test_confirm_endpoint_returns_stable_expired_error(request_factory):
+def test_confirm_endpoint_returns_stable_expired_error(purchase_client, request_factory):
     item, token = request_factory()
     make_due(item)
 
-    response = APIClient().post(
+    response = purchase_client.post(
         f"{CREATE_URL}/{item.pk}/confirm-payment",
-        {"guest_confirmation_token": token},
+        {},
         format="json",
     )
 
@@ -307,7 +298,7 @@ def test_tracker_auto_expires_request_and_denies_contract_and_pdf(request_factor
 
 
 @pytest.mark.django_db
-def test_admin_payload_exposes_expiry_state_without_guest_secret(request_factory):
+def test_admin_payload_exposes_expiry_state_without_guest_fields(request_factory):
     item, token = request_factory()
     now = make_due(item)
     expire_csa_purchase_requests(now=now)
@@ -319,8 +310,6 @@ def test_admin_payload_exposes_expiry_state_without_guest_secret(request_factory
     assert data["expires_at"] == item.expires_at.isoformat()
     assert data["expired_at"] == now.isoformat()
     assert data["expired_reason"] == EXPIRED_REASON
-    assert token not in str(data)
-    assert item.guest_token_hash not in str(data)
 
 
 @pytest.mark.django_db
@@ -331,7 +320,7 @@ def test_legacy_request_without_expiry_remains_readable_and_confirmable(request_
     assert expire_csa_purchase_requests() == 0
     confirmed = confirm_csa_purchase_payment(
         request_id=item.pk,
-        guest_confirmation_token=token,
+        user=token,
     )
 
     assert confirmed.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
@@ -397,7 +386,7 @@ def test_concurrent_expire_and_confirm_have_one_terminal_winner(request_factory)
             barrier.wait()
             confirm_csa_purchase_payment(
                 request_id=item.pk,
-                guest_confirmation_token=token,
+                user=token,
             )
             outcomes.append("confirmed")
         except PurchaseRequestExpired:
@@ -463,6 +452,5 @@ def test_concurrent_expire_and_approve_create_no_domain_objects(request_factory,
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.EXPIRED
     assert "approved" not in outcomes
-    assert not CSACustomer.objects.exists()
     assert not Membership.objects.exists()
     assert not CSAContract.objects.exists()

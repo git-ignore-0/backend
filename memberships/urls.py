@@ -18,7 +18,6 @@ router.register(
     basename="admin-csa-purchase-request",
 )
 router.register("admin/memberships", views.AdminMembershipViewSet, basename="admin-membership")
-router.register("admin/csa-customers", views.AdminCSACustomerViewSet, basename="admin-csa-customer")
 router.register(
     "admin/membership-usage", views.AdminUsageViewSet, basename="admin-membership-usage"
 )

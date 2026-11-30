@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from identity.models import AuditLog, IdentityEvent, User
-from memberships.models import CSACustomer
+from memberships.models import Membership, MembershipPackage, MembershipPackagePriceOption
 
 pytestmark = pytest.mark.django_db
 USERS = "/api/v1/admin/users"
@@ -252,32 +252,52 @@ def test_list_filters_status_before_pagination_and_combines_search(cms):
     assert cms.get(USERS, {"status": "invalid"}).status_code == 400
 
 
-def test_admin_users_filters_csa_customer_before_pagination(cms):
+def test_admin_users_filters_csa_membership_history_before_pagination(cms):
     User.objects.bulk_create(
         [User(email=f"csa-{index}@example.com", name="CSA Garden") for index in range(31)]
     )
     linked = User.objects.create_user(
         "csa-linked@example.com", name="CSA Garden linked", login_phone_number="0912345678"
     )
-    CSACustomer.objects.create(name="Linked", user=linked)
+    package = MembershipPackage.objects.create(name="Historical", quota_policy="expire")
+    option = MembershipPackagePriceOption.objects.create(
+        package=package, duration_months=1, monthly_price_vnd=100_000
+    )
+    Membership.objects.create(
+        user=linked,
+        package=package,
+        price_option=option,
+        package_name_snapshot=package.name,
+        monthly_price_vnd_snapshot=100_000,
+        total_price_vnd_snapshot=100_000,
+        duration_months_snapshot=1,
+        quota_policy_snapshot="expire",
+        farmbrite_order_reference="HISTORY-INDICATOR",
+        farmbrite_order_reference_key="history-indicator",
+        start_date="2020-01-01",
+        end_date="2020-02-01",
+        status="ended",
+        current_slot=None,
+    )
 
     for page, size in ((1, 30), (2, 1)):
         response = cms.get(
-            USERS, {"search": "CSA Garden", "has_csa_customer": "false", "page": page}
+            USERS, {"search": "CSA Garden", "has_csa_membership": "false", "page": page}
         )
         assert response.status_code == 200
         data = response.json()
         assert data["meta"] == {"page": page, "page_size": 30, "total": 31}
         assert len(data["data"]) == size
-        assert all(row["has_csa_customer"] is False for row in data["data"])
+        assert all(row["has_csa_membership"] is False for row in data["data"])
 
     for search in ("CSA Garden", "csa-linked@example.com", "0912345678"):
-        response = cms.get(USERS, {"search": search, "has_csa_customer": "true"})
+        response = cms.get(USERS, {"search": search, "has_csa_membership": "true"})
         assert response.status_code == 200
         assert [row["id"] for row in response.json()["data"]] == [str(linked.pk)]
 
     assert cms.get(USERS, {"search": "CSA Garden"}).json()["meta"]["total"] == 32
-    assert cms.get(USERS, {"has_csa_customer": "invalid"}).status_code == 400
+    assert cms.get(USERS, {"has_csa_membership": "invalid"}).status_code == 400
+    assert cms.get(f"{USERS}/{linked.pk}").json()["data"]["has_csa_membership"] is True
 
 
 def test_projection_search_and_batch_verification(cms, django_assert_max_num_queries):
@@ -291,7 +311,7 @@ def test_projection_search_and_batch_verification(cms, django_assert_max_num_que
         row = next(item for item in result["data"] if item["id"] == str(user.pk))
         assert row["phone"] == row["login_phone_number"] == "+84912345678"
         assert row["email_verified"] is True
-        assert "points_balance" in row and "has_csa_customer" in row
+        assert "points_balance" in row and "has_csa_membership" in row
     details = cms.get(f"{USERS}/{user.pk}").json()["data"]
     assert details["login_phone_number"] == "+84912345678" and details["email_verified"]
     assert details["phone"] == details["login_phone_number"] and "referral_code" in details
@@ -911,3 +931,60 @@ def test_legacy_suspended_credentials_are_revoked_before_reactivation(
         == before_repeat_events
     )
     assert list(AuditLog.objects.filter(user=user).order_by("pk").values()) == before_repeat_audits
+
+
+@pytest.mark.parametrize("note", ["", "Internal delivery instructions", "x" * 1000])
+def test_admin_create_note_is_private_to_authorized_detail(cms, active_user, note):
+    response = cms.post(USERS, payload(note=note), format="json")
+    assert response.status_code == 201
+    user = User.objects.get(pk=response.json()["data"]["id"])
+    assert user.note == note
+    assert "note" not in response.json()["data"]
+    assert cms.get(f"{USERS}/{user.pk}").json()["data"]["note"] == note
+    row = next(row for row in cms.get(USERS).json()["data"] if row["id"] == str(user.pk))
+    assert "note" not in row
+    audit = AuditLog.objects.get(user=user, action="user.created")
+    assert audit.context == {"actor_user_id": str(active_user.pk)}
+    suspended = cms.post(f"{USERS}/{user.pk}/suspend", {}, format="json")
+    assert suspended.status_code == 200 and "note" not in suspended.json()["data"]
+
+
+def test_admin_create_without_note_uses_empty_default(cms):
+    response = cms.post(USERS, payload(), format="json")
+    assert response.status_code == 201
+    assert User.objects.get(pk=response.json()["data"]["id"]).note == ""
+
+
+@pytest.mark.parametrize("note", ["x" * 1001, None, 123])
+def test_admin_create_invalid_note_cannot_leave_partial_user(cms, note):
+    before = User.objects.count()
+    response = cms.post(USERS, payload(note=note), format="json")
+    assert response.status_code == 400
+    assert User.objects.count() == before
+
+
+@pytest.mark.parametrize("action", ["suspend", "reactivate", "reset-password"])
+def test_account_actions_reject_unexpected_note(cms, action):
+    user = target()
+    fields = {"note": "Do not update"}
+    if action == "reset-password":
+        fields.update(password1=PASSWORD, password2=PASSWORD)
+    response = cms.post(f"{USERS}/{user.pk}/{action}", fields, format="json")
+    assert response.status_code == 400
+    user.refresh_from_db()
+    assert user.note == ""
+
+
+def test_admin_create_preserves_existing_browser_session(cms, active_user):
+    cms.force_login(active_user)
+    response = cms.post(USERS, payload(note="Internal"), format="json")
+    assert response.status_code == 201
+    assert cms.session["_auth_user_id"] == str(active_user.pk)
+    assert cms.session["_auth_user_id"] != response.json()["data"]["id"]
+
+
+def test_user_note_is_unavailable_to_unauthorized_detail(client):
+    user = target(note="Private administrative information")
+    response = client.get(f"{USERS}/{user.pk}")
+    assert response.status_code in {401, 403}
+    assert b"Private administrative information" not in response.content

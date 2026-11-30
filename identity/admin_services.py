@@ -71,8 +71,14 @@ def _validate_password(password, user):
         raise ValidationError({"password1": error.messages}) from error
 
 
-def create_account(*, actor, name, login_phone_number, password, email=None, locale=None):
-    fields = {"name": name, "login_phone_number": login_phone_number, "email": email}
+def create_account(*, actor, name, login_phone_number, password, email=None, locale=None, note=""):
+    note = User._meta.get_field("note").clean(note, None)
+    fields = {
+        "name": name,
+        "login_phone_number": login_phone_number,
+        "email": email,
+        "note": note,
+    }
     if locale is not None:
         fields["locale"] = locale
 

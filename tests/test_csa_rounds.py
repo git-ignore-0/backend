@@ -101,8 +101,8 @@ def overlapping_reservation_case(context, request):
             login_phone_number="0987654321",
             status=AccountStatus.ACTIVE,
         )
-        membership.customer.phone_e164 = "+84909876543"
-        membership.customer.save(update_fields=["phone_e164"])
+        membership.user.login_phone_number = "+84909876543"
+        membership.user.save(update_fields=["login_phone_number"])
         attach_active_membership(second_buyer, product)
         membership.product_snapshots.update(product=product.csa_quota_group)
         product.csa_quota_cost = Decimal("1")

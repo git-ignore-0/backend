@@ -19,6 +19,7 @@ from commerce.models import (
 from commerce.product_descriptions import prepare_product_translations
 from content.models import MediaAsset
 from content.services import audit, delete_orphan_media_asset, request_frontend_revalidation
+from identity.locks import lock_user_for_shared_read
 from memberships.models import Product as MembershipProduct
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
@@ -509,6 +510,10 @@ def update_product(*, actor, product, payload, version=None):
 def transition_product(*, actor, product_id, expected_status, target_status, version=None):
     _lock_category_tree()
     product = Product.objects.select_for_update().get(pk=product_id)
+    # Preserve the catalog/product prefix, then take the audit actor reader
+    # before the legacy quota-group mutex used by User-owned assignments.
+    if actor is not None:
+        lock_user_for_shared_read(actor.pk)
     _check_product_version(product, version)
     if product.status != expected_status:
         raise CatalogConflict("product_status_changed")

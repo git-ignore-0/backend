@@ -7,6 +7,7 @@ class HasMembershipSelfScopes(BasePermission):
         return bool(
             request.user
             and request.user.is_authenticated
+            and request.user.can_access_core()
             and token
             and {"profile", "email"}.issubset(set(token.scope.split()))
         )

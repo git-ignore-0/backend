@@ -23,6 +23,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     email_verification_attempted_at = models.DateTimeField(null=True, blank=True, editable=False)
     login_phone_number = models.CharField(max_length=16, unique=True, null=True, blank=True)
     name = models.CharField(max_length=150)
+    note = models.CharField(max_length=1000, blank=True, default="")
     status = models.CharField(
         max_length=32,
         choices=AccountStatus.choices,

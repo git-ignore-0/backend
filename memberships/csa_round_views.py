@@ -246,7 +246,7 @@ class AdminRoundSelections(PrivateView):
             )
         rows = (
             all_rows.filter(pk__in=page_ids)
-            .select_related("membership__customer")
+            .select_related("membership__user")
             .prefetch_related("lines")
             .order_by("created_at", "id")
         )
@@ -282,7 +282,7 @@ class AdminReopen(PrivateView):
 
 def member_rounds(user):
     has_selection = Exists(
-        CSASelection.objects.filter(round_id=OuterRef("pk"), membership__customer__user=user)
+        CSASelection.objects.filter(round_id=OuterRef("pk"), membership__user=user)
     )
     return CSARound.objects.filter(published_at__isnull=False).filter(
         Q(delivery_date__gte=timezone.now().astimezone(domain.VIETNAM).date()) | has_selection
@@ -291,7 +291,7 @@ def member_rounds(user):
 
 def member_selection(user, round_id):
     return (
-        CSASelection.objects.filter(round_id=round_id, membership__customer__user=user)
+        CSASelection.objects.filter(round_id=round_id, membership__user=user)
         .prefetch_related("lines")
         .first()
     )
@@ -345,7 +345,7 @@ class MemberConfirm(PrivateView):
 
     def post(self, request, selection_id):
         own = get_object_or_404(
-            CSASelection, pk=selection_id, membership__customer__user=request.user
+            CSASelection, pk=selection_id, membership__user=request.user
         )
         domain.process_round(own.round_id, user=request.user)
         row = domain.confirm_selection(
@@ -363,14 +363,14 @@ class MemberProducts(PrivateView):
         )
         domain.process_round(round_id, user=request.user)
         existing = CSASelection.objects.filter(
-            round=round_, membership__customer__user=request.user
+            round=round_, membership__user=request.user
         ).first()
         today = timezone.now().astimezone(domain.VIETNAM).date()
         member = (
             existing.membership
             if existing
             else Membership.objects.filter(
-                customer__user=request.user,
+                user=request.user,
                 start_date__lte=today,
                 end_date__gt=today,
                 status__in=["active", "scheduled"],

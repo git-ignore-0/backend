@@ -71,6 +71,27 @@ def empty_identity_schema_reverse(monkeypatch):
 
 
 @pytest.fixture
+def empty_user_csa_schema_reverse(monkeypatch):
+    """Permit historical test setup on empty CSA tables, never reverse real data."""
+    from importlib import import_module
+
+    def reverse_empty_csa_database(apps, schema_editor):
+        alias = schema_editor.connection.alias
+        for name in ("Membership", "CSAPurchaseRequest", "CSACustomer"):
+            try:
+                model = apps.get_model("memberships", name)
+            except LookupError:
+                continue
+            assert not model.objects.using(alias).exists()
+
+    for name in ("0047_user_csa_backfill", "0048_user_csa_finalize"):
+        migration = import_module(f"memberships.migrations.{name}")
+        monkeypatch.setattr(
+            migration.Migration.operations[0], "reverse_code", reverse_empty_csa_database
+        )
+
+
+@pytest.fixture
 def isolated_auth_rate_limits():
     from django.core.cache import cache
 

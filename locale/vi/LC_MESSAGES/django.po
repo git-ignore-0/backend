@@ -709,6 +709,9 @@ msgid ""
 msgstr ""
 "Nếu chưa có email đã xác minh, hãy liên hệ quản trị viên để được hỗ trợ."
 
+msgid "Your account has been created. You are now signed in."
+msgstr "Tài khoản đã được tạo. Bạn đã đăng nhập."
+
 msgid "You can sign in to continue."
 msgstr "Bạn có thể đăng nhập để tiếp tục."
 

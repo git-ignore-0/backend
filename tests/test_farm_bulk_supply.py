@@ -556,7 +556,7 @@ def test_phone_not_in_public_projections(farm_admin_api, sources):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_contact_phone_and_receipt_migrations_preserve_old_rows():
+def test_contact_phone_and_receipt_migrations_preserve_old_rows(empty_user_csa_schema_reverse):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 

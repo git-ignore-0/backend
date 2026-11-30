@@ -1,6 +1,8 @@
+from copy import copy
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.conf import settings
+from django.http import QueryDict
 from django.urls import reverse
 
 PUBLIC_RETURN_TO_SESSION_KEY = "nfv_public_return_to"
@@ -64,6 +66,60 @@ def safe_oauth_signup_next(value: str | None) -> str | None:
         return None
     query = parse_qs(parsed.query)
     if query.get("screen_hint", [""])[0] != "signup":
+        return None
+    return next_url
+
+
+def validated_public_signup_next(request, value: str | None) -> str | None:
+    """Limit signup login to a native-validated, dedicated Public OAuth client."""
+    from oauth2_provider.exceptions import OAuthToolkitError
+    from oauth2_provider.models import get_application_model
+    from oauth2_provider.views.mixins import OAuthLibMixin
+
+    from identity.oauth import REQUIRED_ME_SCOPES, is_forum_application
+
+    next_url = safe_oauth_signup_next(value)
+    if not next_url:
+        return None
+    parsed = urlsplit(next_url)
+    # Validate the actual continuation as an authorization GET, never the signup POST.
+    authorization = copy(request)
+    authorization.method = "GET"
+    authorization.path = parsed.path
+    authorization.path_info = parsed.path
+    authorization.META = request.META.copy()
+    authorization.META["QUERY_STRING"] = parsed.query
+    authorization.GET = QueryDict(parsed.query)
+    authorization.POST = QueryDict()
+    try:
+        scopes, credentials = OAuthLibMixin().validate_authorization_request(authorization)
+    except (OAuthToolkitError, ValueError):
+        return None
+    if (
+        set(scopes) != REQUIRED_ME_SCOPES
+        or credentials.get("response_type") != "code"
+        or credentials.get("code_challenge_method") != "S256"
+        or not credentials.get("code_challenge")
+    ):
+        return None
+    application = (
+        get_application_model().objects.filter(client_id=credentials.get("client_id")).first()
+    )
+    callback = credentials.get("redirect_uri")
+    if (
+        application is None
+        or application.client_type != application.CLIENT_CONFIDENTIAL
+        or application.authorization_grant_type != application.GRANT_AUTHORIZATION_CODE
+        or is_forum_application(application)
+        or not callback
+        or not application.redirect_uri_allowed(callback)
+        or not safe_public_return_to(callback)
+    ):
+        return None
+    # Public, Admin and Forum use separate registered applications. Fail closed for
+    # a mixed application, even when this particular request chooses a Public URI.
+    callbacks = application.redirect_uris.split()
+    if not callbacks or any(not safe_public_return_to(uri) for uri in callbacks):
         return None
     return next_url
 

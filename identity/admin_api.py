@@ -67,6 +67,7 @@ def create_admin_user(request):
         email=fields.get("email"),
         password=fields["password1"],
         locale=fields.get("locale"),
+        note=fields.get("note", ""),
     )
     return Response({"data": AccountSummarySerializer(user).data}, status=status.HTTP_201_CREATED)
 

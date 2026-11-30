@@ -7,7 +7,6 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
-from django.contrib.auth.hashers import check_password, make_password
 from django.core import signing
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -48,7 +47,6 @@ from memberships.models import (
     CSAContract,
     CSAContractVersionReason,
     CSACoupon,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchasePaymentStatus,
     CSAPurchaseRefundStatus,
@@ -73,18 +71,8 @@ from memberships.payments import (
     ensure_csa_payment_schedule,
     set_csa_payment_due_dates,
 )
-from memberships.services import (
-    CSACustomerError,
-    CSACustomerShippingAddressUnavailable,
-    MembershipOverlap,
-    add_months,
-    assign_membership,
-    create_csa_customer_for_user,
-    create_managed_csa_customer,
-    ensure_csa_customer_complete,
-    link_csa_customer_to_user,
-    update_csa_customer,
-)
+from memberships.services import MembershipOverlap, add_months, assign_membership
+
 from memberships.terms import InvalidCSATerms, get_csa_terms, get_current_csa_terms
 from memberships.voucher_usage import consume_coupon, release_coupon
 
@@ -172,26 +160,6 @@ class PurchaseAdminWorkflowConflict(CSAPurchaseError):
     code = "csa_purchase_request_state_conflict"
 
 
-class PurchaseCustomerResolutionRequired(CSAPurchaseError):
-    code = "csa_purchase_customer_resolution_required"
-
-    def __init__(self, message, *, context=None):
-        super().__init__(message)
-        self.context = context
-
-
-class PurchaseCustomerConflict(CSAPurchaseError):
-    code = "csa_purchase_customer_conflict"
-
-
-class PurchaseCustomerShippingAddressUnavailable(CSAPurchaseError):
-    code = "csa_purchase_customer_shipping_address_unavailable"
-
-
-class PurchaseCustomerIncomplete(CSAPurchaseError):
-    code = "csa_purchase_customer_incomplete"
-
-
 class PurchaseStartDateInvalid(CSAPurchaseError):
     code = "csa_purchase_start_date_before_next_available"
 
@@ -200,8 +168,6 @@ class PurchaseRefundConflict(CSAPurchaseError):
     code = "csa_purchase_refund_state_conflict"
 
 
-DUMMY_GUEST_TOKEN_HASH = make_password(secrets.token_urlsafe(32))
-CUSTOMER_RESOLUTIONS = {"keep_existing", "use_request_data", "reject_conflict"}
 PAYMENT_QUOTE_TTL = timedelta(minutes=5)
 PAYMENT_QUOTE_SALT = "memberships.csa-payment-quote.v1"
 LEGACY_PAYMENT_QUOTE_VERSION = 1
@@ -239,7 +205,13 @@ def _validated_address(*, province_code, ward_code, address) -> tuple[str, str, 
     return province_code, ward_code, address
 
 
+def _require_authenticated_user(user):
+    if user is None or not user.is_authenticated:
+        raise AuthAccountInactive("An authenticated account is required")
+
+
 def _locked_authenticated_identity(user) -> dict:
+    _require_authenticated_user(user)
     locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
     return _purchase_identity_from_locked_user(locked_user)
 
@@ -301,6 +273,10 @@ def update_membership_payment_settings(
     direct_transfer_enabled,
     actor=None,
 ) -> MembershipPaymentSettings:
+    # Assignment/quotes hold owner identity before this singleton. Acquire the
+    # actor FK reader first too, avoiding Settings -> User versus User -> Settings.
+    if actor is not None:
+        lock_user_for_shared_read(actor.pk)
     values = {
         "bank_bin": str(bank_bin or "").strip(),
         "bank_name": str(bank_name or "").strip(),
@@ -350,7 +326,7 @@ def _require_available_purchase_slot(*, user, phone_e164, now, coupon_id=None):
     requests = _matching_purchase_requests(user=user, phone_e164=phone_e164)
     expire_due_csa_purchase_requests(requests, now=now, additional_coupon_ids=(coupon_id,))
     if requests.filter(open_slot=True).exists():
-        raise PurchaseRequestConflict("Customer already has an open CSA purchase request")
+        raise PurchaseRequestConflict("User already has an open CSA purchase request")
 
 
 @transaction.atomic
@@ -359,12 +335,6 @@ def _create_csa_purchase_request(
     package_id,
     price_option_id,
     payment_plan_id=None,
-    phone=None,
-    name=None,
-    province_code=None,
-    ward_code=None,
-    address=None,
-    email=None,
     zalo_whatsapp=None,
     terms_locale="vi",
     terms_version=None,
@@ -372,29 +342,15 @@ def _create_csa_purchase_request(
     terms_acceptance_ip=None,
     terms_acceptance_user_agent=None,
     user=None,
-    guest_token_hash="",
 ) -> CSAPurchaseRequest:
-    if user is not None:
-        identity = _locked_authenticated_identity(user)
-        user = identity["user"]
-        name = identity["name"]
-        normalized_phone = identity["phone"]
-        province_code = identity["province_code"]
-        ward_code = identity["ward_code"]
-        address = identity["address"]
-        email = identity["email"]
-    else:
-        try:
-            normalized_phone = normalize_vietnam_phone(str(phone or ""))
-        except InvalidPhoneNumber as error:
-            raise CSAPurchaseError(str(error)) from error
-        name = _required_snapshot(name, "Name")
-        province_code, ward_code, address = _validated_address(
-            province_code=province_code,
-            ward_code=ward_code,
-            address=address,
-        )
-        email = str(email or "").strip() or None
+    identity = _locked_authenticated_identity(user)
+    user = identity["user"]
+    name = identity["name"]
+    normalized_phone = identity["phone"]
+    province_code = identity["province_code"]
+    ward_code = identity["ward_code"]
+    address = identity["address"]
+    email = identity["email"]
     zalo_whatsapp = str(zalo_whatsapp or "").strip() or None
     terms = get_current_csa_terms(terms_locale)
     if terms_version is not None and (
@@ -480,7 +436,6 @@ def _create_csa_purchase_request(
         account_number_snapshot=payment.account_number,
         account_name_snapshot=payment.account_name,
         transfer_content=request_code,
-        guest_token_hash=guest_token_hash,
         payment_config_version=payment.version,
         terms_version=terms["version"],
         terms_locale=terms["locale"],
@@ -496,7 +451,7 @@ def _create_csa_purchase_request(
         with transaction.atomic():
             item.save(force_insert=True)
     except IntegrityError as error:
-        if CSAPurchaseRequest.objects.filter(phone_e164=normalized_phone, open_slot=True).exists():
+        if _matching_purchase_requests(user=user, phone_e164=normalized_phone).filter(open_slot=True).exists():
             raise PurchaseRequestConflict(
                 "Phone already has an open CSA purchase request"
             ) from error
@@ -509,52 +464,15 @@ def _create_csa_purchase_request(
     return item
 
 
-def _guest_confirmation_credentials() -> tuple[str, str]:
-    raw_token = secrets.token_urlsafe(32)
-    return raw_token, make_password(raw_token)
-
-
 def create_csa_purchase_request(**kwargs) -> CSAPurchaseRequest:
-    user = kwargs.get("user")
-    guest_token_hash = ""
-    if user is None:
-        _raw_token, guest_token_hash = _guest_confirmation_credentials()
-    return _create_csa_purchase_request(**kwargs, guest_token_hash=guest_token_hash)
+    return _create_csa_purchase_request(**kwargs)
 
 
-def create_public_csa_purchase_request(**kwargs) -> tuple[CSAPurchaseRequest, str | None]:
-    user = kwargs.get("user")
-    raw_token = None
-    guest_token_hash = ""
-    if user is None:
-        raw_token, guest_token_hash = _guest_confirmation_credentials()
-    item = _create_csa_purchase_request(**kwargs, guest_token_hash=guest_token_hash)
-    return item, raw_token
+def create_public_csa_purchase_request(**kwargs) -> CSAPurchaseRequest:
+    return _create_csa_purchase_request(**kwargs)
 
 
-def _guest_identity(*, identity, require_supported_area=True) -> dict:
-    try:
-        phone = normalize_vietnam_phone(str(identity.get("phone") or ""))
-    except (AttributeError, InvalidPhoneNumber) as error:
-        raise PurchaseAddressInvalid("Guest identity is invalid") from error
-    address_validator = _validated_address if require_supported_area else _normalized_address
-    province_code, ward_code, address = address_validator(
-        province_code=identity.get("province_code"),
-        ward_code=identity.get("ward_code"),
-        address=identity.get("address"),
-    )
-    return {
-        "name": _required_snapshot(identity.get("name"), "Name"),
-        "phone": phone,
-        "province_code": province_code,
-        "ward_code": ward_code,
-        "address": address,
-        "email": None,
-        "user": None,
-    }
-
-
-def _guest_identity_fingerprint(identity: dict) -> str:
+def _purchase_identity_fingerprint(identity: dict) -> str:
     canonical = json.dumps(
         {
             "address": identity["address"],
@@ -669,10 +587,6 @@ def _validate_payment_quote(quote: dict, *, now) -> dict:
             and bool(subject["user_id"])
             and isinstance(subject.get("fingerprint"), str)
             and len(subject["fingerprint"]) == 64
-        )
-    elif subject.get("kind") == "guest":
-        valid_subject = (
-            isinstance(subject.get("fingerprint"), str) and len(subject["fingerprint"]) == 64
         )
     else:
         valid_subject = False
@@ -861,6 +775,9 @@ def _coupon_payment_payload(plan, coupon=None):
 
 @transaction.atomic
 def preview_csa_voucher(*, user, package_id, price_option_id, coupon_code, payment_plan_id=None):
+    _require_authenticated_user(user)
+    if not user.can_access_core():
+        raise AuthAccountInactive("The account cannot access Core")
     package, option, plan = _selected_quote_plan(
         package_id=package_id, price_option_id=price_option_id, payment_plan_id=payment_plan_id
     )
@@ -887,23 +804,17 @@ def create_csa_payment_quote(
     terms_version=None,
     terms_hash=None,
     user=None,
-    guest_identity=None,
     now=None,
 ) -> tuple[str, dict]:
-    if coupon_code is not None and (user is None or not user.is_authenticated):
-        raise CouponError("coupon_authentication_required")
-    if user is not None:
-        identity = _locked_authenticated_identity(user)
-        subject = {
-            "kind": "user",
-            "user_id": str(identity["user"].pk),
-            "fingerprint": _guest_identity_fingerprint(identity),
-            "shipping_address_updated_at": identity["shipping_address_updated_at"],
-            "shipping_address_version": identity["shipping_address_version"],
-        }
-    else:
-        identity = _guest_identity(identity=guest_identity or {})
-        subject = {"kind": "guest", "fingerprint": _guest_identity_fingerprint(identity)}
+    identity = _locked_authenticated_identity(user)
+    user = identity["user"]
+    subject = {
+        "kind": "user",
+        "user_id": str(user.pk),
+        "fingerprint": _purchase_identity_fingerprint(identity),
+        "shipping_address_updated_at": identity["shipping_address_updated_at"],
+        "shipping_address_version": identity["shipping_address_version"],
+    }
     package, option, plan = _selected_quote_plan(
         package_id=package_id, price_option_id=price_option_id, payment_plan_id=payment_plan_id
     )
@@ -931,7 +842,7 @@ def create_csa_payment_quote(
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now), open_slot=True)
         .exists()
     ):
-        raise PurchaseRequestConflict("Customer already has an open CSA purchase request")
+        raise PurchaseRequestConflict("User already has an open CSA purchase request")
     expires_at = now + PAYMENT_QUOTE_TTL
     request_code = generate_csa_purchase_request_code()
     quote = {
@@ -1008,49 +919,31 @@ def csa_payment_quote_payload(quote_token: str, quote: dict) -> dict:
 
 
 @transaction.atomic
-def confirm_csa_payment_quote(*, quote_token, user=None, guest_identity=None, now=None):
+def confirm_csa_payment_quote(*, quote_token, user=None, now=None):
+    _require_authenticated_user(user)
+    supplied_now = now
     now = now or timezone.now()
     quote = _load_payment_quote(quote_token=quote_token, now=now)
     subject = quote["subject"]
+    if subject.get("kind") != "user" or str(user.pk) != subject.get("user_id"):
+        raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
+    # User is the serialization boundary; never lock a request before its owner.
+    locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
+    if locked_user is None or not locked_user.can_access_core():
+        raise AuthAccountInactive("The account cannot access Core")
     existing = (
         CSAPurchaseRequest.objects.select_for_update().filter(quote_nonce=quote["nonce"]).first()
     )
-    if subject.get("kind") == "user":
-        if user is None or str(user.pk) != str(subject.get("user_id")):
+    if existing is not None:
+        if existing.user_id != locked_user.pk:
             raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-        if existing is not None:
-            if existing.user_id != user.pk:
-                raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-            return existing, None
-        locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
-        # A concurrent confirm may have committed while we waited for User.
-        # Replay before checking the eligibility and shipping data for a new request.
-        existing = CSAPurchaseRequest.objects.filter(quote_nonce=quote["nonce"]).first()
-        if existing is not None:
-            if existing.user_id != user.pk:
-                raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-            return existing, None
-        identity = _purchase_identity_from_locked_user(locked_user, quote_version=quote["v"])
-        if not hmac.compare_digest(
-            str(subject.get("fingerprint") or ""), _guest_identity_fingerprint(identity)
-        ):
-            raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-    elif subject.get("kind") == "guest":
-        if user is not None:
-            raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-        identity = _guest_identity(
-            identity=guest_identity or {}, require_supported_area=existing is None
-        )
-        if not hmac.compare_digest(
-            str(subject.get("fingerprint") or ""), _guest_identity_fingerprint(identity)
-        ):
-            raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-        if existing is not None:
-            if existing.user_id is not None:
-                raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
-            return existing, None
-    else:
-        raise PaymentQuoteUnavailable("Payment quote is unavailable")
+        return existing, None
+    identity = _purchase_identity_from_locked_user(locked_user, quote_version=quote["v"])
+    user = locked_user
+    if not hmac.compare_digest(
+        str(subject.get("fingerprint") or ""), _purchase_identity_fingerprint(identity)
+    ):
+        raise PaymentQuoteIdentityMismatch("Payment quote is unavailable")
 
     selection = quote["selection"]
     plan_data = selection.get("plan")
@@ -1103,10 +996,11 @@ def confirm_csa_payment_quote(*, quote_token, user=None, guest_identity=None, no
             raise CouponError("coupon_scope_mismatch")
         check_coupon_customer(coupon=coupon, user=user)
 
-    raw_token = None
-    guest_token_hash = ""
-    if identity["user"] is None:
-        raw_token, guest_token_hash = _guest_confirmation_credentials()
+    # User, address, catalog and coupon locks may have waited past the TTL.
+    # Revalidate before writing a new financial record; supplied clocks are for
+    # deterministic callers/tests, production always uses the current time.
+    now = supplied_now or timezone.now()
+    _load_payment_quote(quote_token=quote_token, now=now)
     installments = plan_data.get("installments")
     if not isinstance(installments, list) or not installments:
         raise PaymentQuoteUnavailable("Payment quote is unavailable")
@@ -1150,7 +1044,6 @@ def confirm_csa_payment_quote(*, quote_token, user=None, guest_identity=None, no
         account_number_snapshot=payment["account_number"],
         account_name_snapshot=payment["account_name"],
         transfer_content=payment["transfer_content"],
-        guest_token_hash=guest_token_hash,
         payment_config_version=payment["payment_config_version"],
         terms_version=terms["version"],
         terms_locale=terms["locale"],
@@ -1172,8 +1065,10 @@ def confirm_csa_payment_quote(*, quote_token, user=None, guest_identity=None, no
             .first()
         )
         if existing is not None:
+            if existing.user_id != user.pk:
+                raise PaymentQuoteIdentityMismatch("Payment quote is unavailable") from error
             return existing, None
-        if CSAPurchaseRequest.objects.filter(phone_e164=identity["phone"], open_slot=True).exists():
+        if _matching_purchase_requests(user=user, phone_e164=identity["phone"]).filter(open_slot=True).exists():
             raise PurchaseRequestConflict(
                 "Phone already has an open CSA purchase request"
             ) from error
@@ -1189,29 +1084,23 @@ def confirm_csa_payment_quote(*, quote_token, user=None, guest_identity=None, no
         raise CSAPurchaseError("Purchase payment schedule is invalid") from error
     if coupon is not None:
         consume_coupon(coupon=coupon, user=user, purchase_request=item)
-    return item, raw_token
+    return item, None
 
 
-def confirm_csa_purchase_payment(
-    *, request_id, user=None, guest_confirmation_token=None
-) -> CSAPurchaseRequest:
-    expire_csa_purchase_request_if_due(request_id=request_id)
+def confirm_csa_purchase_payment(*, request_id, user=None) -> CSAPurchaseRequest:
+    _require_authenticated_user(user)
     with transaction.atomic():
+        locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
+        if locked_user is None or not locked_user.can_access_core():
+            raise AuthAccountInactive("The account cannot access Core")
         try:
             item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
         except CSAPurchaseRequest.DoesNotExist as error:
-            check_password(str(guest_confirmation_token or ""), DUMMY_GUEST_TOKEN_HASH)
             raise PurchaseConfirmationDenied("Purchase request is unavailable") from error
-
-        if user is not None:
-            if item.user_id != user.pk:
-                raise PurchaseConfirmationDenied("Purchase request is unavailable")
-        else:
-            token_hash = item.guest_token_hash or DUMMY_GUEST_TOKEN_HASH
-            token_valid = check_password(str(guest_confirmation_token or ""), token_hash)
-            if not item.guest_token_hash or not token_valid:
-                raise PurchaseConfirmationDenied("Purchase request is unavailable")
-
+        if item.user_id != locked_user.pk:
+            raise PurchaseConfirmationDenied("Purchase request is unavailable")
+        expire_csa_purchase_request_if_due(request_id=item.pk)
+        item.refresh_from_db()
         if item.status == CSAPurchaseRequestStatus.EXPIRED:
             raise PurchaseRequestExpired("Purchase request has expired")
         if item.status != CSAPurchaseRequestStatus.PENDING:
@@ -1242,7 +1131,7 @@ def _audit_purchase_request(*, item, actor, action, **context):
     )
 
 
-def _reject_locked_purchase_request(*, item, actor, reason, customer_resolution=None):
+def _reject_locked_purchase_request(*, item, actor, reason):
     refund_status = (
         CSAPurchaseRefundStatus.PENDING
         if item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
@@ -1268,8 +1157,6 @@ def _reject_locked_purchase_request(*, item, actor, reason, customer_resolution=
         actor=actor,
         action="rejected",
         rejection_reason=item.rejection_reason,
-        customer_resolution=customer_resolution,
-        customer_id=str(item.customer_id) if item.customer_id else None,
         membership_id=None,
         refund_status=item.refund_status,
     )
@@ -1356,209 +1243,8 @@ def mark_csa_purchase_request_refunded(*, request_id, actor, note="") -> CSAPurc
     return _mark_csa_purchase_request_refunded(request_id=request_id, actor=actor, note=note)
 
 
-def _customer_details(customer) -> dict:
-    return {
-        "name": customer.name,
-        "province_code": customer.province_code,
-        "ward_code": customer.ward_code,
-        "address": customer.address,
-    }
-
-
-def _customer_matches_request(customer, item) -> bool:
-    return _customer_details(customer) == {
-        "name": item.name_snapshot,
-        "province_code": item.province_code_snapshot,
-        "ward_code": item.ward_code_snapshot,
-        "address": item.address_snapshot,
-    }
-
-
-def _customer_resolution_context(customer, item):
-    memberships = Membership.objects.filter(customer=customer).order_by("-start_date", "-id")
-    return {
-        "customer": {
-            "id": str(customer.pk),
-            "phone": customer.phone_e164,
-            **_customer_details(customer),
-            "memberships": [
-                {
-                    "id": str(membership.pk),
-                    "package_name": membership.package_name_snapshot,
-                    "status": membership.status,
-                    "start_date": membership.start_date.isoformat(),
-                    "end_date": membership.end_date.isoformat(),
-                }
-                for membership in memberships
-            ],
-        },
-        "request": {
-            "name": item.name_snapshot,
-            "phone": item.phone_e164,
-            "province_code": item.province_code_snapshot,
-            "ward_code": item.ward_code_snapshot,
-            "address": item.address_snapshot,
-        },
-    }
-
-
-def _audit_conflict_resolution(*, item, actor, customer, resolution, old_data, new_data):
-    context = {
-        "request_id": str(item.pk),
-        "customer_id": str(customer.pk),
-        "membership_id": None,
-        "customer_resolution": resolution,
-    }
-    if resolution == "use_request_data":
-        context.update({"old_customer_data": old_data, "new_customer_data": new_data})
-    AuditLog.objects.create(
-        user=actor,
-        action="csa_purchase_request.conflict_resolved",
-        context=context,
-    )
-
-
-def _resolve_purchase_customer(
-    *, item, locked_user, actor, customer_resolution, rejection_reason=None
-):
-    query = Q(phone_e164=item.phone_e164)
-    if item.user_id:
-        if locked_user is None or locked_user.pk != item.user_id:
-            raise PurchaseCustomerConflict("Purchase request user no longer exists")
-        query |= Q(user=locked_user)
-    else:
-        locked_user = None
-
-    customers = list(CSACustomer.objects.select_for_update().filter(query).order_by("id"))
-    user_customer = next(
-        (customer for customer in customers if customer.user_id == item.user_id), None
-    )
-    phone_customer = next(
-        (customer for customer in customers if customer.phone_e164 == item.phone_e164), None
-    )
-    if (
-        locked_user is not None
-        and user_customer is not None
-        and phone_customer is not None
-        and user_customer.pk != phone_customer.pk
-    ):
-        raise PurchaseCustomerConflict("User is linked to a different CSA customer")
-    if locked_user is not None and user_customer is not None:
-        try:
-            ensure_csa_customer_complete(user_customer)
-        except CSACustomerError:
-            try:
-                user_customer = update_csa_customer(
-                    customer=user_customer,
-                    name=item.name_snapshot,
-                    phone=item.phone_e164,
-                    province_code=item.province_code_snapshot,
-                    ward_code=item.ward_code_snapshot,
-                    address=item.address_snapshot,
-                )
-            except CSACustomerError as error:
-                raise PurchaseCustomerIncomplete("Linked CSA customer is incomplete") from error
-        return user_customer, False
-
-    if phone_customer is None:
-        try:
-            if locked_user is not None:
-                customer = create_csa_customer_for_user(
-                    user=locked_user,
-                    name=item.name_snapshot,
-                    phone=item.phone_e164,
-                    province_code=item.province_code_snapshot,
-                    ward_code=item.ward_code_snapshot,
-                    address=item.address_snapshot,
-                )
-            else:
-                customer = create_managed_csa_customer(
-                    name=item.name_snapshot,
-                    phone=item.phone_e164,
-                    province_code=item.province_code_snapshot,
-                    ward_code=item.ward_code_snapshot,
-                    address=item.address_snapshot,
-                )
-        except CSACustomerError as error:
-            raise PurchaseCustomerConflict("CSA customer could not be created") from error
-        return customer, False
-
-    if locked_user is not None and phone_customer.user_id not in {None, locked_user.pk}:
-        raise PurchaseCustomerConflict("Phone belongs to another linked CSA customer")
-
-    resolution_audit = None
-    details_match = _customer_matches_request(phone_customer, item)
-    if not details_match:
-        if customer_resolution not in CUSTOMER_RESOLUTIONS:
-            raise PurchaseCustomerResolutionRequired(
-                "Customer information differs from the purchase request",
-                context=_customer_resolution_context(phone_customer, item),
-            )
-        old_data = _customer_details(phone_customer)
-        request_data = {
-            "name": item.name_snapshot,
-            "province_code": item.province_code_snapshot,
-            "ward_code": item.ward_code_snapshot,
-            "address": item.address_snapshot,
-        }
-        if customer_resolution == "reject_conflict":
-            reason = str(rejection_reason or "").strip()
-            if not reason:
-                raise CSAPurchaseError("Rejection reason is required for conflict rejection")
-            item.customer = phone_customer
-            item.save(update_fields=["customer", "updated_at"])
-            _audit_conflict_resolution(
-                item=item,
-                actor=actor,
-                customer=phone_customer,
-                resolution=customer_resolution,
-                old_data=old_data,
-                new_data=old_data,
-            )
-            _reject_locked_purchase_request(
-                item=item,
-                actor=actor,
-                reason=reason,
-                customer_resolution=customer_resolution,
-            )
-            return phone_customer, True
-        if customer_resolution == "use_request_data":
-            try:
-                phone_customer = update_csa_customer(customer=phone_customer, **request_data)
-            except CSACustomerError as error:
-                raise PurchaseCustomerConflict("CSA customer could not be updated") from error
-        resolution_audit = (customer_resolution, old_data)
-
-    if locked_user is not None and phone_customer.user_id is None:
-        try:
-            phone_customer = link_csa_customer_to_user(
-                customer=phone_customer, user=locked_user, actor=actor
-            )
-        except CSACustomerShippingAddressUnavailable as error:
-            raise PurchaseCustomerShippingAddressUnavailable(
-                "User does not have a supported shipping address"
-            ) from error
-        except CSACustomerError as error:
-            raise PurchaseCustomerConflict("User is already linked to another customer") from error
-    if resolution_audit is not None:
-        resolution, old_data = resolution_audit
-        _audit_conflict_resolution(
-            item=item,
-            actor=actor,
-            customer=phone_customer,
-            resolution=resolution,
-            old_data=old_data,
-            new_data=_customer_details(phone_customer),
-        )
-    try:
-        ensure_csa_customer_complete(phone_customer)
-    except CSACustomerError as error:
-        raise PurchaseCustomerIncomplete("CSA customer is incomplete") from error
-    return phone_customer, False
-
-
 def approve_csa_purchase_request(
-    *, request_id, start_date: date, actor, customer_resolution=None, rejection_reason=None
+    *, request_id, start_date: date, actor
 ) -> tuple[CSAPurchaseRequest, Membership | None]:
     expire_csa_purchase_request_if_due(request_id=request_id)
     storage = get_contract_pdf_storage()
@@ -1586,6 +1272,10 @@ def approve_csa_purchase_request(
                 item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
             except CSAPurchaseRequest.DoesNotExist as error:
                 raise PurchaseAdminNotFound("Purchase request does not exist") from error
+            if item.user_id != owner_id or locked_user is None:
+                raise PurchaseAdminWorkflowConflict("Original purchaser ownership is unavailable")
+            if not locked_user.can_access_core():
+                raise AuthAccountInactive("The account cannot access Core")
             if item.status == CSAPurchaseRequestStatus.APPROVED and item.membership_id:
                 contract = (
                     CSAContract.objects.select_for_update()
@@ -1615,19 +1305,9 @@ def approve_csa_purchase_request(
                     "Only a payment-confirmed request can be approved"
                 )
 
-            customer, rejected = _resolve_purchase_customer(
-                item=item,
-                locked_user=locked_user,
-                actor=actor,
-                customer_resolution=customer_resolution,
-                rejection_reason=rejection_reason,
-            )
-            if rejected:
-                return item, None
-
             existing_memberships = list(
                 Membership.objects.select_for_update()
-                .filter(customer=customer)
+                .filter(user=locked_user)
                 .exclude(status=MembershipStatus.REVOKED)
                 .order_by("start_date", "id")
             )
@@ -1650,13 +1330,13 @@ def approve_csa_purchase_request(
             )
             if start_date < next_valid_start:
                 raise PurchaseStartDateInvalid(
-                    "Start date is before the next available customer date"
+                    "Start date is before the next available user date"
                 )
 
             ensure_csa_payment_schedule(request_id=item.pk)
 
             membership = assign_membership(
-                customer_id=customer.pk,
+                user_id=locked_user.pk,
                 package_id=item.package_id,
                 price_option_id=item.price_option_id,
                 start_date=start_date,
@@ -1664,14 +1344,12 @@ def approve_csa_purchase_request(
                 actor=actor,
                 purchase_request=item,
             )
-            item.customer = customer
             item.membership = membership
             item.status = CSAPurchaseRequestStatus.APPROVED
             item.approved_by = actor
             item.approved_at = timezone.now()
             item.save(
                 update_fields=[
-                    "customer",
                     "membership",
                     "status",
                     "approved_by",
@@ -1700,12 +1378,11 @@ def approve_csa_purchase_request(
                 item=item,
                 actor=actor,
                 action="approved",
-                customer_id=str(customer.pk),
+                user_id=str(locked_user.pk),
                 membership_id=str(membership.pk),
                 contract_id=str(contract.pk),
                 contract_reference_code=contract.reference_code,
                 start_date=start_date.isoformat(),
-                customer_resolution=customer_resolution,
             )
             _version, documents = issue_contract_version(
                 contract_id=contract.pk,

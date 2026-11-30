@@ -165,9 +165,9 @@ def _active_membership_for_user(user, *, lock=False):
     if lock:
         rows = rows.select_for_update()
     membership = (
-        rows.select_related("customer")
+        rows
         .filter(
-            customer__user=user,
+            user=user,
             current_slot=True,
             start_date__lte=today,
             end_date__gt=today,
@@ -179,7 +179,7 @@ def _active_membership_for_user(user, *, lock=False):
         # Dates also cover an expired active row before the status worker runs.
         frozen = (
             rows.filter(
-                customer__user=user,
+                user=user,
                 end_date__lte=today,
                 extension_end_date__gte=today,
             )
@@ -1417,7 +1417,7 @@ def _consume_reserved_quota(order, actor):
     reservations = list(
         StoreQuotaReservation.objects.select_for_update()
         .filter(line__order=order, released_at__isnull=True, consumed_at__isnull=True)
-        .select_related("cycle_quota__cycle__membership__customer", "cycle_quota__product_snapshot")
+        .select_related("cycle_quota__cycle__membership", "cycle_quota__product_snapshot")
         .order_by("cycle_quota__cycle__sequence", "cycle_quota_id")
     )
     if not reservations:
@@ -1426,7 +1426,6 @@ def _consume_reserved_quota(order, actor):
     usage = MembershipUsageOrder.objects.create(
         store_order=order,
         membership=membership,
-        customer=membership.customer,
         idempotency_key=uuid.uuid4(),
         note=f"Store order {order.reference_code}",
         created_by=actor,
