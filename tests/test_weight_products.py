@@ -959,6 +959,67 @@ def test_sale_mode_historical_batch_allows_conversion_without_restoring_stock(
         }
 
 
+@pytest.mark.parametrize(
+    "unit_patch",
+    [
+        {"unit_size": "0.750"},
+        {"unit_label_vi": "goi"},
+        {"unit_label_en": "pack"},
+        {},
+    ],
+    ids=["size", "vi-label", "en-label", "compatible"],
+)
+def test_unit_round_trip_checks_legacy_batch_configuration(
+    admin_api, convertible_product, active_user, unit_patch
+):
+    product = convertible_product
+    original = {"unit_size": "0.500", "unit_label_vi": "gói", "unit_label_en": "Pack"}
+    for field, value in original.items():
+        setattr(product, field, value)
+    product.save()
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    historic = source.stock_batches.create(**values(10, days=-7))
+    source = farm_services.remove_farm_product(**intent(source, active_user), contract_version=2)
+
+    product_url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    weight = admin_api.patch(product_url, conversion_payload("weight"), format="json", **V2)
+    assert weight.status_code == 200, weight.data
+    current_unit = {**original, **unit_patch}
+    unit = admin_api.patch(
+        product_url, {**conversion_payload("unit", version=2), **current_unit}, format="json", **V2
+    )
+    assert unit.status_code == 200, unit.data
+    source.refresh_from_db()
+    farm_services.readd_farm_product(
+        **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
+    )
+    source.refresh_from_db()
+    current = farm_services.create_stock_batch(
+        **intent(source, active_user), data={**values(3), "sale_mode": "unit"}, contract_version=2
+    )
+
+    batch_url = f"{source_url(source)}/batches"
+    response = admin_api.get(batch_url, **V2)
+    assert response.status_code == 200, response.data
+    rows = {row["id"]: row for row in response.data["data"]}
+    for batch, config in [(historic, original), (current, current_unit)]:
+        row = rows[str(batch.pk)]
+        assert row["sale_mode"] == "unit"
+        assert {key: row[key] for key in config} == config
+
+    for query in ["", "?scope=history", "?page=2"]:
+        legacy = admin_api.get(f"{batch_url}{query}")
+        if unit_patch:
+            assert legacy.status_code == 409, legacy.data
+            assert legacy.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        else:
+            assert legacy.status_code == 200, legacy.data
+    for query in ["?scope=current", "?status=active"]:
+        legacy = admin_api.get(f"{batch_url}{query}")
+        assert legacy.status_code == 200, legacy.data
+        assert [row["id"] for row in legacy.data["data"]] == [str(current.pk)]
+
+
 @pytest.mark.parametrize("current_state", ["active", "expired", "cancelled", "farm_inactive"])
 def test_sale_mode_current_generation_blocks_even_with_an_earlier_historical_batch(
     admin_api, convertible_product, current_state

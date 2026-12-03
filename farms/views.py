@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q, Subquery
+from django.db.models import Exists, Func, OuterRef, Q, Subquery
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -648,8 +648,22 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
             rows = rows.exclude(supply_generation=relation.supply_generation)
         if requested_status := serializer.validated_data.get("status"):
             rows = rows.filter(stock_batch_status_q(requested_status, today=today))
-        if self.contract_version == 1 and rows.filter(sale_mode_snapshot=SaleMode.WEIGHT).exists():
-            require_weight_contract(SaleMode.WEIGHT, self.contract_version)
+        if self.contract_version == 1:
+            product = relation.product
+            # Compare exact label bytes even when MySQL ignores case and accents.
+            incompatible = rows.alias(
+                unit_label_vi_hex=Func("unit_label_vi_snapshot", function="HEX"),
+                unit_label_en_hex=Func("unit_label_en_snapshot", function="HEX"),
+            ).filter(
+                Q(sale_mode_snapshot=SaleMode.WEIGHT)
+                | ~Q(
+                    unit_size_snapshot=product.unit_size,
+                    unit_label_vi_hex=product.unit_label_vi.encode("utf-8").hex().upper(),
+                    unit_label_en_hex=product.unit_label_en.encode("utf-8").hex().upper(),
+                )
+            )
+            if incompatible.exists():
+                require_weight_contract(SaleMode.WEIGHT, self.contract_version)
         page = serializer.validated_data["page"]
         page_size = 20
         total = rows.count()
