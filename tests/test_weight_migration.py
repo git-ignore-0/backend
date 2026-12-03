@@ -31,6 +31,7 @@ from tests.test_store_workflow_api import admin as admin
 
 LEGACY = ("commerce", "0018_admin_store_order_creation")
 EXPANDED = ("commerce", "0019_product_sale_mode")
+FARMS_BEFORE_SNAPSHOTS = ("farms", "0009_farmer_supply_requests")
 CHECKOUT = "/api/v1/public/store-checkouts"
 ADMIN_ORDERS = "/api/v1/admin/store-orders"
 CONTRACT_V2 = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
@@ -152,8 +153,6 @@ def test_sale_mode_migration_preserves_legacy_quantity_money_and_action_identity
     settings.COMMERCE_WEIGHT_ENABLED = False
     CatalogTreeLock.objects.get_or_create(pk=1)
     _, product, _, first_round, now = context
-    product.unit_size = Decimal("0.500")
-    product.save(update_fields=["unit_size"])
     batch = FarmProductStockBatch.objects.get(farm_product__product=product)
     batch.quantity_units = 8
     batch.save(update_fields=["quantity_units"])
@@ -199,14 +198,15 @@ def test_sale_mode_migration_preserves_legacy_quantity_money_and_action_identity
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    prior = [target for target in latest if target[0] != "commerce"] + [LEGACY]
-    migration = [target for target in latest if target[0] != "commerce"] + [EXPANDED]
+    other_targets = [target for target in latest if target[0] not in {"commerce", "farms"}]
+    prior = [*other_targets, FARMS_BEFORE_SNAPSHOTS, LEGACY]
+    migration = [*other_targets, FARMS_BEFORE_SNAPSHOTS, EXPANDED]
     try:
         executor.migrate(prior)
         old_apps = executor.loader.project_state(prior).apps
         fields = historical_fields(old_apps)
         before = ledger(old_apps, fields)
-        assert before[("commerce", "Product")][0]["unit_size"] == Decimal("0.500")
+        assert before[("commerce", "Product")][0]["unit_size"] == Decimal("1.000")
         assert before[("farms", "FarmProductStockBatch")][0]["quantity_units"] == 8
         assert len(before[("commerce", "StoreOrder")]) == 5
         assert len(before[("memberships", "CouponUsage")]) == 1
@@ -280,6 +280,9 @@ def test_sale_mode_migration_blocks_rollback_with_weight_data(
     store_product.save(
         update_fields=["sale_mode", "min_order_quantity", "unit_label_en", "unit_label_vi"]
     )
+    if weight_record == "product":
+        # This case isolates the Commerce rollback guard without a stock ledger.
+        store_product.farm_offers.get().stock_batches.all().delete()
     if weight_record == "order_line":
         store_product.farm_offers.get().stock_batches.update(quantity_units=3000)
         payload = guest_payload(store_product, quantity=2235, expected_available=3000)
@@ -295,7 +298,8 @@ def test_sale_mode_migration_blocks_rollback_with_weight_data(
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    prior = [target for target in latest if target[0] != "commerce"] + [LEGACY]
+    prior = [target for target in latest if target[0] not in {"commerce", "farms"}]
+    prior += [FARMS_BEFORE_SNAPSHOTS, LEGACY]
     try:
         with pytest.raises(RuntimeError, match="WEIGHT data"):
             executor.migrate(prior)

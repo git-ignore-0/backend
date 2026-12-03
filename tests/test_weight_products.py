@@ -862,7 +862,10 @@ def test_sale_mode_historical_batch_allows_conversion_without_restoring_stock(
     product = convertible_product
     if initial_mode == "weight":
         product.sale_mode, product.min_order_quantity = "weight", 100
-        product.save()
+    else:
+        product.unit_size = Decimal("0.500")
+        product.unit_label_vi, product.unit_label_en = "gói", "pack"
+    product.save()
     source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
     batch = source.stock_batches.create(**values(1000))
     before_batch = FarmProductStockBatch.objects.values().get(pk=batch.pk)
@@ -914,17 +917,46 @@ def test_sale_mode_historical_batch_allows_conversion_without_restoring_stock(
     historic = history.json()["data"][0]
     assert historic["quantity_units"] == 1000 and historic["available_quantity"] == 0
     assert historic["is_historical"] is True
+    assert tuple(
+        historic[key] for key in ("sale_mode", "unit_size", "unit_label_vi", "unit_label_en")
+    ) == (
+        ("unit", "0.500", "gói", "pack")
+        if initial_mode == "unit"
+        else ("weight", "1.000", "kg", "kg")
+    )
     if source.removed_at is not None:
         farm_services.readd_farm_product(
             **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
         )
         source.refresh_from_db()
     assert active_product_stock_totals([product.pk]).get(product.pk, 0) == 0
-    farm_services.create_stock_batch(
+    new_batch = farm_services.create_stock_batch(
         **intent(source, active_user), data={**values(3), "sale_mode": target}, contract_version=2
     )
     assert active_product_stock_totals([product.pk]) == {product.pk: 3}
     assert FarmProductStockBatch.objects.values().get(pk=batch.pk) == before_batch
+    batch_url = f"{source_url(source)}/batches"
+    mixed = admin_api.get(batch_url, **V2).json()["data"]
+    by_id = {row["id"]: row for row in mixed}
+    assert by_id[str(batch.pk)]["sale_mode"] == initial_mode
+    new = by_id[str(new_batch.pk)]
+    assert (new["sale_mode"], new["unit_size"], new["unit_label_vi"], new["unit_label_en"]) == (
+        ("weight", "1.000", "kg", "kg") if target == "weight" else ("unit", "500.000", "g", "g")
+    )
+    assert new["supply_generation"] == source.supply_generation
+    assert new["available_quantity"] == 3 and new["is_historical"] is False
+    if target == "unit":
+        legacy = admin_api.get(f"{batch_url}?page=2")
+        assert legacy.status_code == 409
+        assert legacy.json()["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        current = admin_api.get(f"{batch_url}?scope=current")
+        assert current.status_code == 200
+        assert set(current.json()["data"][0]) == set(new) - {
+            "sale_mode",
+            "unit_size",
+            "unit_label_vi",
+            "unit_label_en",
+        }
 
 
 @pytest.mark.parametrize("current_state", ["active", "expired", "cancelled", "farm_inactive"])

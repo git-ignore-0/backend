@@ -474,6 +474,7 @@ def _validate_stock_batch_values(*, start_date, end_date, quantity_units, today=
 
 
 def _batch_created(*, source, actor, data, revalidate=True):
+    # The model snapshots the locked Product already attached to this source.
     batch = FarmProductStockBatch.objects.create(
         farm_product=source, supply_generation=source.supply_generation, **data
     )
@@ -1132,10 +1133,11 @@ def update_stock_batch(
         "end_date": batch.end_date.isoformat(),
         "quantity_units": batch.quantity_units,
     }
-    for field, value in values.items():
-        setattr(batch, field, value)
+    batch.start_date = start_date
+    batch.end_date = end_date
+    batch.quantity_units = quantity_units
     batch.version += 1
-    batch.save()
+    batch.save(update_fields=["start_date", "end_date", "quantity_units", "version", "updated_at"])
     audit(
         actor=actor,
         action="farm.stock_batch.update",

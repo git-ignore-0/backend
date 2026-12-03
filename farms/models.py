@@ -4,6 +4,8 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+from commerce.sale_quantity import SaleMode
+
 
 class Farm(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -135,6 +137,10 @@ class FarmProductStockBatch(models.Model):
     start_date = models.DateField()
     end_date = models.DateField()
     quantity_units = models.PositiveIntegerField()
+    sale_mode_snapshot = models.CharField(max_length=6, choices=SaleMode.choices, editable=False)
+    unit_size_snapshot = models.DecimalField(max_digits=10, decimal_places=3, editable=False)
+    unit_label_vi_snapshot = models.CharField(max_length=40, editable=False)
+    unit_label_en_snapshot = models.CharField(max_length=40, editable=False)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_by = models.ForeignKey(
         "identity.User",
@@ -170,6 +176,15 @@ class FarmProductStockBatch(models.Model):
 
     def __str__(self):
         return f"{self.farm_product_id}:{self.start_date}:{self.end_date}"
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            product = self.farm_product.product
+            self.sale_mode_snapshot = product.sale_mode
+            self.unit_size_snapshot = product.unit_size
+            self.unit_label_vi_snapshot = product.unit_label_vi
+            self.unit_label_en_snapshot = product.unit_label_en
+        return super().save(*args, **kwargs)
 
 
 class FarmFarmerLink(models.Model):

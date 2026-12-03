@@ -14,6 +14,7 @@ from rest_framework.views import APIView
 from commerce.contract import commerce_contract, require_weight_contract
 from commerce.inventory import inventory_wire_quantity
 from commerce.models import Product, ProductStatus, ProductTranslation
+from commerce.sale_quantity import SaleMode
 from config.phones import (
     InvalidPhoneNumber,
     format_vietnam_phone,
@@ -181,7 +182,16 @@ def stock_batch_payload(batch, *, contract_version, today=None):
         "start_date": batch.start_date.isoformat(),
         "end_date": batch.end_date.isoformat(),
         "quantity_units": batch.quantity_units,
-        **sale_mode_fields(batch.farm_product.product.sale_mode, contract_version),
+        **sale_mode_fields(batch.sale_mode_snapshot, contract_version),
+        **(
+            {
+                "unit_size": str(batch.unit_size_snapshot),
+                "unit_label_vi": batch.unit_label_vi_snapshot,
+                "unit_label_en": batch.unit_label_en_snapshot,
+            }
+            if contract_version == 2
+            else {}
+        ),
         "net_sold_quantity": batch.net_sold_quantity,
         "remaining_quantity": remaining,
         "available_quantity": available,
@@ -638,6 +648,8 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
             rows = rows.exclude(supply_generation=relation.supply_generation)
         if requested_status := serializer.validated_data.get("status"):
             rows = rows.filter(stock_batch_status_q(requested_status, today=today))
+        if self.contract_version == 1 and rows.filter(sale_mode_snapshot=SaleMode.WEIGHT).exists():
+            require_weight_contract(SaleMode.WEIGHT, self.contract_version)
         page = serializer.validated_data["page"]
         page_size = 20
         total = rows.count()

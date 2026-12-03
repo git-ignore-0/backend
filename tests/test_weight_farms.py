@@ -16,6 +16,12 @@ pytestmark = pytest.mark.django_db
 
 V2 = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
 V1_HEADERS = ({}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "1"})
+WEIGHT_UNIT = {
+    "sale_mode": "weight",
+    "unit_size": "1.000",
+    "unit_label_vi": "kg",
+    "unit_label_en": "kg",
+}
 
 
 @pytest.fixture
@@ -57,6 +63,12 @@ def assert_upgrade(response):
     assert response.status_code == 409, response.content
     assert response.json()["errors"][0]["code"] == "commerce_contract_upgrade_required"
     assert response["Cache-Control"] == "private, no-store"
+
+
+def assert_weight_snapshot(batch):
+    assert batch.sale_mode_snapshot == "weight"
+    assert str(batch.unit_size_snapshot) == "1.000"
+    assert batch.unit_label_vi_snapshot == batch.unit_label_en_snapshot == "kg"
 
 
 def test_unit_source_projection_preserves_v1_and_declares_mode_in_v2(farm_admin_api):
@@ -146,7 +158,8 @@ def test_weight_batch_create_patch_cancel_and_v1_gate(farm_admin_api, weight_sou
     created = farm_admin_api.post(url, intent, format="json", **V2)
     assert created.status_code == 201, created.content
     batch = created.json()["data"]
-    assert batch["sale_mode"] == "weight"
+    assert {key: batch[key] for key in WEIGHT_UNIT} == WEIGHT_UNIT
+    assert_weight_snapshot(weight_source.stock_batches.get())
     assert batch["quantity_units"] == 12500
     assert weight_source.stock_batches.get().quantity_units == 12500
     assert_upgrade(farm_admin_api.get(url))
@@ -162,11 +175,12 @@ def test_weight_batch_create_patch_cancel_and_v1_gate(farm_admin_api, weight_sou
     )
     assert amended.status_code == 200, amended.content
     assert amended.json()["data"]["quantity_units"] == 50
-    assert amended.json()["data"]["sale_mode"] == "weight"
+    assert {key: amended.json()["data"][key] for key in WEIGHT_UNIT} == WEIGHT_UNIT
     assert_upgrade(farm_admin_api.post(f"{batch_url}/cancel", {"version": 2}, format="json"))
     cancelled = farm_admin_api.post(f"{batch_url}/cancel", {"version": 2}, format="json", **V2)
     assert cancelled.status_code == 200, cancelled.content
-    assert cancelled.json()["data"]["sale_mode"] == "weight"
+    assert {key: cancelled.json()["data"][key] for key in WEIGHT_UNIT} == WEIGHT_UNIT
+    assert_weight_snapshot(weight_source.stock_batches.get())
 
     weight_source.refresh_from_db()
     small_lot = farm_admin_api.post(
@@ -211,6 +225,7 @@ def test_weight_bulk_batch_replays_only_under_v2(farm_admin_api, weight_source):
     payload["items"][0]["sale_mode"] = "weight"
     created = farm_admin_api.post(url, payload, format="json", **V2)
     assert created.status_code == 201, created.content
+    assert_weight_snapshot(weight_source.stock_batches.get())
     assert weight_source.stock_batches.get().quantity_units == 12500
     query = {"creation_key": payload["idempotency_key"]}
     assert_upgrade(farm_admin_api.get(url, query))
@@ -272,6 +287,7 @@ def test_weight_farmer_identity_history_replays_and_approval(farm_admin_api, wei
     assert not weight_source.stock_batches.exists()
     approved = farm_admin_api.post(approve_url, decision, format="json", **V2)
     assert approved.status_code == 200, approved.content
+    assert_weight_snapshot(FarmSupplyRequestItem.objects.get().approved_batch)
     assert approved.json()["data"]["items"][0]["quantity_units"] == 12500
     assert weight_source.stock_batches.get().quantity_units == 12500
     replay = farmer.post(url, intent, format="json", **V2)
