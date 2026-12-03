@@ -6,11 +6,13 @@ from rest_framework import serializers
 from commerce.inventory import MAX_INVENTORY_WIRE_QUANTITY
 from commerce.models import (
     MAX_STORE_ORDER_AMOUNT_VND,
+    PUBLIC_STORE_MAX_PRICE_VND,
     STORE_CHECKOUT_MAX_LINES,
     STORE_CHECKOUT_MAX_QUANTITY,
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     ProductStatus,
 )
+from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from members.administrative_units import province_exists, ward_choices
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
@@ -35,6 +37,13 @@ class StrictSerializer(serializers.Serializer):
                 raise serializers.ValidationError(
                     {field: "This field is not allowed." for field in unknown}
                 )
+        return super().to_internal_value(data)
+
+
+class StoreOrderQuantityField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if type(data) is not int:
+            self.fail("invalid")
         return super().to_internal_value(data)
 
 
@@ -194,6 +203,15 @@ class ProductWriteSerializer(StrictSerializer):
     is_published = serializers.BooleanField(required=False)
     translations = ProductTranslationSerializer(many=True, required=False)
 
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get("commerce_contract") == 2:
+            fields["sale_mode"] = serializers.ChoiceField(choices=SaleMode.values, required=False)
+            fields["min_order_quantity"] = StoreOrderQuantityField(
+                min_value=1, max_value=MAX_BASE_QUANTITY, required=False
+            )
+        return fields
+
     def validate_sku(self, value):
         if not slugify(value.replace("đ", "d").replace("Đ", "D")):
             raise serializers.ValidationError("SKU must contain letters or numbers.")
@@ -269,8 +287,6 @@ class PublicStoreProductQuerySerializer(PublicStoreLocaleSerializer):
     )
     category_id = serializers.UUIDField(required=False)
     csa_eligible = StrictBooleanField(required=False)
-    price_min = serializers.IntegerField(min_value=0, max_value=1_000_000_000, required=False)
-    price_max = serializers.IntegerField(min_value=0, max_value=1_000_000_000, required=False)
     sort = serializers.ChoiceField(
         choices=["default", "price_asc", "price_desc", "name"],
         required=False,
@@ -279,9 +295,22 @@ class PublicStoreProductQuerySerializer(PublicStoreLocaleSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10_000, required=False, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=48, required=False, default=12)
 
+    def get_fields(self):
+        fields = super().get_fields()
+        upper_bound = (
+            MAX_STORE_ORDER_AMOUNT_VND
+            if self.context.get("commerce_contract") == 2
+            else PUBLIC_STORE_MAX_PRICE_VND
+        )
+        for name in ("price_min", "price_max"):
+            fields[name] = serializers.IntegerField(
+                min_value=0, max_value=upper_bound, required=False
+            )
+        return fields
+
     def validate(self, attrs):
         attrs = super().validate(attrs)
-        if attrs.get("price_min", 0) > attrs.get("price_max", 1_000_000_000):
+        if "price_max" in attrs and attrs.get("price_min", 0) > attrs["price_max"]:
             raise serializers.ValidationError(
                 {"price_max": "Must be greater than or equal to price_min."}
             )
@@ -298,9 +327,19 @@ class StoreExpectedAvailabilityField(serializers.IntegerField):
         return quantity
 
 
-class StoreCheckoutLineSerializer(StrictSerializer):
+class StoreSaleLineSerializer(StrictSerializer):
     product_id = serializers.UUIDField()
     quantity = serializers.IntegerField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
+
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get("commerce_contract") == 2:
+            fields["sale_mode"] = serializers.ChoiceField(choices=SaleMode.choices)
+            fields["quantity"] = StoreOrderQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
+        return fields
+
+
+class StoreCheckoutLineSerializer(StoreSaleLineSerializer):
     use_quota = serializers.BooleanField()
     expected_unit_price_vnd = serializers.IntegerField(
         min_value=1, max_value=MAX_POSITIVE_BIG_INTEGER
@@ -315,9 +354,7 @@ class StoreGuestAddressSerializer(ShippingAddressSerializer):
     pass
 
 
-class StoreVoucherLineSerializer(StrictSerializer):
-    product_id = serializers.UUIDField()
-    quantity = serializers.IntegerField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
+class StoreVoucherLineSerializer(StoreSaleLineSerializer):
     use_quota = serializers.BooleanField()
 
 
@@ -355,13 +392,6 @@ class StoreCheckoutSerializer(StrictSerializer):
     )
 
 
-class StoreOrderQuantityField(serializers.IntegerField):
-    def to_internal_value(self, data):
-        if type(data) is not int:
-            self.fail("invalid")
-        return super().to_internal_value(data)
-
-
 class StoreOrderMoneyField(serializers.IntegerField):
     def to_internal_value(self, data):
         if type(data) is not int and not (
@@ -371,8 +401,7 @@ class StoreOrderMoneyField(serializers.IntegerField):
         return super().to_internal_value(data)
 
 
-class AdminStoreOrderLineSerializer(StrictSerializer):
-    product_id = serializers.UUIDField()
+class AdminStoreOrderLineSerializer(StoreSaleLineSerializer):
     quantity = StoreOrderQuantityField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
     unit_price_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
@@ -542,7 +571,13 @@ class StoreRefundSerializer(StoreActionSerializer):
 
 class StoreRestockAllocationSerializer(StrictSerializer):
     allocation_id = serializers.UUIDField()
-    quantity = serializers.IntegerField(min_value=1, max_value=999999)
+    quantity = serializers.IntegerField(min_value=1, max_value=STORE_LEGACY_ALLOCATION_MAX_QUANTITY)
+
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get("commerce_contract") == 2:
+            fields["quantity"] = StoreOrderQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
+        return fields
 
 
 class StoreRestockSerializer(StoreActionSerializer):

@@ -4,7 +4,9 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
-STORE_CHECKOUT_MAX_QUANTITY = 999
+from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
+from commerce.sale_quantity import STORE_CHECKOUT_MAX_QUANTITY as STORE_CHECKOUT_MAX_QUANTITY
+
 STORE_CHECKOUT_MAX_LINES = 50
 STORE_LEGACY_ALLOCATION_MAX_QUANTITY = 999_999
 PUBLIC_STORE_MAX_PRICE_VND = 1_000_000_000
@@ -140,6 +142,10 @@ class Product(models.Model):
     )
     sku = models.CharField(max_length=80, unique=True)
     slug = models.SlugField(max_length=180, unique=True)
+    sale_mode = models.CharField(
+        max_length=6, choices=SaleMode.choices, default=SaleMode.UNIT, db_default="unit"
+    )
+    min_order_quantity = models.PositiveIntegerField(null=True, blank=True)
     unit_size = models.DecimalField(max_digits=10, decimal_places=3)
     unit_label_vi = models.CharField(max_length=40)
     unit_label_en = models.CharField(max_length=40)
@@ -163,6 +169,23 @@ class Product(models.Model):
     class Meta:
         ordering = ["-updated_at", "id"]
         constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(sale_mode=SaleMode.UNIT, min_order_quantity__isnull=True)
+                    | Q(
+                        sale_mode=SaleMode.WEIGHT,
+                        min_order_quantity__isnull=False,
+                        min_order_quantity__gte=1,
+                        min_order_quantity__lte=MAX_BASE_QUANTITY,
+                        csa_quota_group__isnull=True,
+                        csa_quota_cost=0,
+                        unit_size=1,
+                        unit_label_vi="kg",
+                        unit_label_en="kg",
+                    )
+                ),
+                name="commerce_product_sale_quantity",
+            ),
             models.CheckConstraint(
                 condition=Q(unit_size__gt=0), name="commerce_product_unit_positive"
             ),
@@ -440,6 +463,9 @@ class StoreOrderLine(models.Model):
     position = models.PositiveSmallIntegerField()
     sku_snapshot = models.CharField(max_length=80)
     name_snapshot = models.CharField(max_length=200)
+    sale_mode_snapshot = models.CharField(
+        max_length=6, choices=SaleMode.choices, default=SaleMode.UNIT, db_default="unit"
+    )
     unit_size_snapshot = models.DecimalField(max_digits=10, decimal_places=3)
     unit_label_snapshot = models.CharField(max_length=40)
     unit_price_vnd_snapshot = models.PositiveBigIntegerField()
@@ -468,6 +494,19 @@ class StoreOrderLine(models.Model):
             ),
             models.CheckConstraint(
                 condition=Q(quantity__gt=0), name="commerce_order_line_qty_positive"
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(sale_mode_snapshot=SaleMode.UNIT)
+                    | Q(
+                        sale_mode_snapshot=SaleMode.WEIGHT,
+                        quota_group__isnull=True,
+                        quota_cost_snapshot=0,
+                        quota_quantity=0,
+                        quota_units=0,
+                    )
+                ),
+                name="commerce_order_line_sale_mode",
             ),
             models.CheckConstraint(
                 condition=Q(quota_cost_snapshot__gte=0, quota_units__gte=0),

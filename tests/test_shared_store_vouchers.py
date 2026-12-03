@@ -13,7 +13,7 @@ from commerce.models import (
     StoreQuotaReservation,
     StoreStockReservation,
 )
-from memberships.models import CouponUsage, CSACoupon, MembershipCycle
+from memberships.models import CouponUsage, CSACoupon, MembershipCycle, MembershipPaymentSettings
 from tests.test_store_orders import (
     PROVINCE,
     WARD,
@@ -29,6 +29,8 @@ from tests.test_store_orders import (
     supported_area as supported_area,
 )
 from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
+from tests.test_weight_store import WEIGHT_CONTRACT
+from tests.test_weight_store import weight_product as weight_product
 
 pytestmark = pytest.mark.django_db
 
@@ -139,6 +141,49 @@ def test_checkout_rechecks_changed_voucher_before_writes(context, changes):
     assert response.json()["errors"][0]["code"] in {"coupon_invalid", "store_requote_required"}
     assert not StoreOrder.objects.exists()
     assert not CouponUsage.objects.exists()
+
+
+@pytest.mark.parametrize("use_weight", [False, True], ids=["unit-v1", "weight-v2"])
+def test_checkout_rejects_voucher_that_expires_during_payment_wait(
+    context, monkeypatch, request, use_weight
+):
+    client, voucher, body = context
+    headers = {}
+    if use_weight:
+        request.getfixturevalue("weight_product")
+        body["lines"][0].update(sale_mode="weight", quantity=535)
+        headers = WEIGHT_CONTRACT
+
+    now = timezone.now()
+    voucher.expires_at = now + timedelta(seconds=10)
+    voucher.save(update_fields=["expires_at"])
+    response = client.post("/api/v1/store-voucher-preview", body, format="json", **headers)
+    assert response.status_code == 200, response.data
+    quote = response.json()["data"]
+    payload = checkout_body(quote, voucher.code)
+    if use_weight:
+        payload["lines"][0].pop("price_basis_quantity")
+        payload["lines"][0].pop("cash_subtotal_vnd")
+
+    real_lock = MembershipPaymentSettings.objects.select_for_update
+
+    def lock_payment_settings(*args, **kwargs):
+        monkeypatch.setattr(timezone, "now", lambda: now + timedelta(seconds=20))
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    monkeypatch.setattr(
+        MembershipPaymentSettings.objects, "select_for_update", lock_payment_settings
+    )
+    result = client.post("/api/v1/public/store-checkouts", payload, format="json", **headers)
+
+    assert result.status_code == 400, result.data
+    assert result.json()["errors"] == [{"code": "coupon_expired"}]
+    assert not StoreOrder.objects.exists()
+    assert not StoreStockReservation.objects.exists()
+    assert not CouponUsage.objects.exists()
+    voucher.refresh_from_db()
+    assert voucher.used_count == 0
 
 
 def test_zero_goods_still_pays_shipping_and_uuid_cannot_reuse(context):

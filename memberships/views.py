@@ -14,6 +14,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from commerce.contract import commerce_contract
 from config.phones import phone_search
 from content.permissions import IsWebsiteAdmin
 from identity.models import User
@@ -1979,7 +1980,9 @@ class AdminCouponPreviewView(APIView):
 
     @transaction.atomic
     def post(self, request):
-        serializer = AdminCouponPreviewSerializer(data=request.data)
+        serializer = AdminCouponPreviewSerializer(
+            data=request.data, context={"commerce_contract": commerce_contract(request)}
+        )
         if not serializer.is_valid():
             return _coupon_input_error(serializer.errors)
         data = dict(serializer.validated_data)

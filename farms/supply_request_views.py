@@ -1,3 +1,5 @@
+from functools import partial
+
 from django.db.models import Exists, OuterRef, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
@@ -8,7 +10,9 @@ from rest_framework.settings import api_settings
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
+from commerce.contract import commerce_contract
 from commerce.models import ProductTranslation
+from commerce.sale_quantity import SaleMode
 from commerce.serializers import StrictSerializer
 from content.permissions import IsWebsiteAdmin
 from farms.farmer_links import (
@@ -34,7 +38,7 @@ from farms.supply_requests import (
     submit_supply_request,
     supply_product_payload,
 )
-from farms.views import conflict, no_store, reauthorize_farm_admin
+from farms.views import conflict, no_store, reauthorize_farm_admin, sale_mode_fields
 
 Status = FarmSupplyRequest.Status
 
@@ -77,17 +81,20 @@ def _farm(farm):
     return {"name_vi": farm.name_vi, "name_en": farm.name_en, "is_active": farm.is_active}
 
 
-def _source_payload(source):
+def _source_payload(source, *, contract_version):
     return {
         **supply_product_payload(source.product),
+        **sale_mode_fields(source.product.sale_mode, contract_version),
         "source_id": str(source.pk),
         "product_identity": product_identity_fingerprint(source.product),
         "supply_generation": source.supply_generation,
     }
 
 
-def _item_payload(item, *, admin, approved):
-    data = {**item.product_snapshot, "quantity_units": item.quantity_units}
+def _item_payload(item, *, admin, approved, contract_version):
+    data = dict(item.product_snapshot)
+    sale_mode = data.pop("sale_mode", SaleMode.UNIT)
+    data.update(quantity_units=item.quantity_units, **sale_mode_fields(sale_mode, contract_version))
     if admin:
         data.update(
             source_id=str(item.source_id),
@@ -100,7 +107,7 @@ def _item_payload(item, *, admin, approved):
     return data
 
 
-def _entry_payload(entry, *, admin=False):
+def _entry_payload(entry, *, contract_version, admin=False):
     data = {
         "id": str(entry.pk),
         "code": entry.code,
@@ -111,7 +118,12 @@ def _entry_payload(entry, *, admin=False):
         "processed_at": entry.processed_at.isoformat() if entry.processed_at else None,
         "rejection_reason": entry.rejection_reason or None,
         "items": [
-            _item_payload(item, admin=admin, approved=entry.status == Status.APPROVED)
+            _item_payload(
+                item,
+                admin=admin,
+                approved=entry.status == Status.APPROVED,
+                contract_version=contract_version,
+            )
             for item in entry.items.all()
         ],
     }
@@ -121,10 +133,6 @@ def _entry_payload(entry, *, admin=False):
             processed_by_id=str(entry.processed_by_id) if entry.processed_by_id else None,
         )
     return data
-
-
-def _admin_entry(entry):
-    return _entry_payload(entry, admin=True)
 
 
 class PrivateJSONView(APIView):
@@ -163,6 +171,7 @@ class FarmerView(PrivateJSONView):
         super().initial(request, *args, **kwargs)
         self.digest = read_farmer_token(request.headers.get("X-Farm-Token"))
         self.farm = farm_for_token(self.digest)
+        self.contract_version = commerce_contract(request)
 
 
 class FarmerFarmView(FarmerView):
@@ -184,23 +193,37 @@ class FarmerProductListView(FarmerView):
                 product_id=OuterRef("product_id"), name__icontains=search
             )
             rows = rows.filter(Q(product__sku__icontains=search) | Exists(matching_translation))
-        return _page(rows, query["page"], _source_payload)
+        return _page(
+            rows, query["page"], partial(_source_payload, contract_version=self.contract_version)
+        )
 
 
 class FarmerSupplyListView(FarmerView):
     def get(self, request):
         query = _query(request, FarmerHistoryQuerySerializer)
-        return _page(_entries().filter(farm=self.farm), query["page"], _entry_payload)
+        return _page(
+            _entries().filter(farm=self.farm),
+            query["page"],
+            partial(_entry_payload, contract_version=self.contract_version),
+        )
 
     def post(self, request):
         _query(request)
         data = _validated(FarmerSupplyWriteSerializer, request.data)
         try:
-            entry, created = submit_supply_request(farm_id=self.farm.pk, digest=self.digest, **data)
+            entry, created = submit_supply_request(
+                farm_id=self.farm.pk,
+                digest=self.digest,
+                contract_version=self.contract_version,
+                **data,
+            )
         except FarmConflict as error:
             return conflict(error.code, error.context)
         return Response(
-            {"data": _entry_payload(entry), "meta": {"idempotent_replay": not created}},
+            {
+                "data": _entry_payload(entry, contract_version=self.contract_version),
+                "meta": {"idempotent_replay": not created},
+            },
             status=201 if created else 200,
         )
 
@@ -209,13 +232,17 @@ class FarmerSupplyDetailView(FarmerView):
     def get(self, request, request_id):
         _query(request)
         entry = get_object_or_404(_entries(), farm=self.farm, pk=request_id)
-        return Response({"data": _entry_payload(entry)})
+        return Response({"data": _entry_payload(entry, contract_version=self.contract_version)})
 
 
 class AdminSupplyView(PrivateJSONView):
     permission_classes = [IsWebsiteAdmin]
 
     authorize_write = reauthorize_farm_admin
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        self.contract_version = commerce_contract(request)
 
 
 class AdminFarmerLinkView(AdminSupplyView):
@@ -257,13 +284,20 @@ class AdminSupplyListView(AdminSupplyView):
                 | Q(farm__name_vi__icontains=search)
                 | Q(farm__name_en__icontains=search)
             )
-        return _page(rows, query["page"], _admin_entry)
+        return _page(
+            rows,
+            query["page"],
+            partial(_entry_payload, admin=True, contract_version=self.contract_version),
+        )
 
 
 class AdminSupplyDetailView(AdminSupplyView):
     def get(self, request, request_id):
         _query(request)
-        return Response({"data": _admin_entry(get_object_or_404(_entries(), pk=request_id))})
+        entry = get_object_or_404(_entries(), pk=request_id)
+        return Response(
+            {"data": _entry_payload(entry, admin=True, contract_version=self.contract_version)}
+        )
 
 
 class AdminSupplyDecisionView(AdminSupplyView):
@@ -278,8 +312,17 @@ class AdminSupplyDecisionView(AdminSupplyView):
         entry = get_object_or_404(FarmSupplyRequest, pk=request_id)
         try:
             entry, replayed = decide_supply_request(
-                entry=entry, authorize_write=self.authorize_write, outcome=self.outcome, **data
+                entry=entry,
+                authorize_write=self.authorize_write,
+                outcome=self.outcome,
+                contract_version=self.contract_version,
+                **data,
             )
         except FarmConflict as error:
             return conflict(error.code, error.context)
-        return Response({"data": _admin_entry(entry), "meta": {"idempotent_replay": replayed}})
+        return Response(
+            {
+                "data": _entry_payload(entry, admin=True, contract_version=self.contract_version),
+                "meta": {"idempotent_replay": replayed},
+            }
+        )

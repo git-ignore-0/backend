@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 
@@ -9,12 +10,13 @@ from commerce.models import (
     ProductStatus,
     ProductTranslation,
 )
+from commerce.sale_quantity import SaleMode, price_basis_quantity, purchase_quantity_bounds
 from content.serializers import media_payload
 from farms.models import FarmProduct
 
 
-def _public_product_filter():
-    return (
+def _public_product_filter(*, contract_version=None):
+    filtered = (
         Q(
             status=ProductStatus.ACTIVE,
             retail_price_vnd__lte=PUBLIC_STORE_MAX_PRICE_VND,
@@ -23,11 +25,17 @@ def _public_product_filter():
         & (Q(category__parent__isnull=True) | Q(category__parent__is_active=True))
         & (Q(category__parent__parent__isnull=True) | Q(category__parent__parent__is_active=True))
     )
+    if contract_version is not None and (
+        contract_version < 2 or not settings.COMMERCE_WEIGHT_ENABLED
+    ):
+        filtered &= Q(sale_mode=SaleMode.UNIT)
+    return filtered
 
 
-def public_product_queryset(*, detail=False):
+def public_product_queryset(*, detail=False, contract_version=None):
     return with_public_product_details(
-        Product.objects.filter(_public_product_filter()), detail=detail
+        Product.objects.filter(_public_product_filter(contract_version=contract_version)),
+        detail=detail,
     )
 
 
@@ -62,8 +70,12 @@ def with_public_product_details(products, *, detail=False):
     )
 
 
-def public_category_queryset():
-    leaf_ids = set(public_product_queryset().values_list("category_id", flat=True).distinct())
+def public_category_queryset(*, contract_version=None):
+    leaf_ids = set(
+        Product.objects.filter(_public_product_filter(contract_version=contract_version))
+        .values_list("category_id", flat=True)
+        .distinct()
+    )
     if not leaf_ids:
         return Category.objects.none()
     categories = list(
@@ -87,8 +99,8 @@ def _translation(item, locale):
     return selected, sorted(by_locale)
 
 
-def _ordered_public_categories():
-    categories = list(public_category_queryset())
+def _ordered_public_categories(*, contract_version=None):
+    categories = list(public_category_queryset(contract_version=contract_version))
     children = {}
     for category in categories:
         children.setdefault(category.parent_id, []).append(category)
@@ -119,8 +131,11 @@ def public_category_payload(category, locale):
     }
 
 
-def public_category_payloads(locale):
-    return [public_category_payload(category, locale) for category in _ordered_public_categories()]
+def public_category_payloads(locale, *, contract_version=None):
+    return [
+        public_category_payload(category, locale)
+        for category in _ordered_public_categories(contract_version=contract_version)
+    ]
 
 
 def _farm_name(farm, locale):
@@ -161,7 +176,23 @@ def public_quota_group_payload(group, cost, locale):
     }
 
 
-def public_product_payload(product, request, locale, *, detail=False):
+def product_quantity_payload(product, *, available_quantity=None):
+    minimum, max_supported = purchase_quantity_bounds(product)
+    payload = {
+        "sale_mode": product.sale_mode,
+        "min_order_quantity": minimum,
+        "price_basis_quantity": price_basis_quantity(product.sale_mode),
+    }
+    if available_quantity is not None:
+        maximum = min(max_supported, available_quantity)
+        payload.update(
+            available_quantity=inventory_wire_quantity(available_quantity),
+            max_order_quantity=maximum if maximum >= minimum else 0,
+        )
+    return payload
+
+
+def public_product_payload(product, request, locale, *, detail=False, contract_version=1):
     translation, available_locales = _translation(product, locale)
     alternate_locale = "en" if translation.locale == "vi" else "vi"
     alternate = next(
@@ -188,7 +219,11 @@ def public_product_payload(product, request, locale, *, detail=False):
         "alternate_name": alternate.name if alternate else None,
         "short_description": translation.short_description,
         "retail_price_vnd": product.retail_price_vnd,
-        "available_quantity": inventory_wire_quantity(product.available_quantity),
+        **(
+            product_quantity_payload(product, available_quantity=product.available_quantity)
+            if contract_version == 2
+            else {"available_quantity": inventory_wire_quantity(product.available_quantity)}
+        ),
         "unit_size": str(product.unit_size),
         "unit_label": product.unit_label_vi if locale == "vi" else product.unit_label_en,
         "category": {

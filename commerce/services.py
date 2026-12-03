@@ -1,5 +1,6 @@
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.db.models.deletion import ProtectedError
@@ -17,6 +18,7 @@ from commerce.models import (
     StoreOrderLine,
 )
 from commerce.product_descriptions import prepare_product_translations
+from commerce.sale_quantity import DEFAULT_WEIGHT_MINIMUM, MAX_BASE_QUANTITY, SaleMode
 from content.models import MediaAsset
 from content.services import audit, delete_orphan_media_asset, request_frontend_revalidation
 from identity.locks import lock_user_for_shared_read
@@ -234,7 +236,34 @@ def _get_product_image(pk):
     return image
 
 
+WEIGHT_LISTING_UNIT = {
+    "unit_size": Decimal("1.000"),
+    "unit_label_vi": "kg",
+    "unit_label_en": "kg",
+}
+
+
 def _validate_product(data, *, instance=None, translations=None, selling=False):
+    mode = data.get("sale_mode", instance.sale_mode if instance else SaleMode.UNIT)
+    minimum = data.get("min_order_quantity", instance.min_order_quantity if instance else None)
+    if mode not in SaleMode.values:
+        raise ValidationError({"sale_mode": "Choose a supported sale mode."})
+    if instance and mode != instance.sale_mode:
+        raise ValidationError({"sale_mode": "Sale mode is fixed at creation."})
+    if instance and minimum != instance.min_order_quantity:
+        raise ValidationError(
+            {"min_order_quantity": "Minimum order quantity is fixed at creation."}
+        )
+    if mode == SaleMode.WEIGHT:
+        if type(minimum) is not int or not 1 <= minimum <= MAX_BASE_QUANTITY:
+            raise ValidationError(
+                {"min_order_quantity": "Enter a supported positive gram quantity."}
+            )
+        for field, canonical in WEIGHT_LISTING_UNIT.items():
+            if data.get(field, getattr(instance, field, None)) != canonical:
+                raise ValidationError({field: "Weight products are listed at one kilogram."})
+    elif minimum is not None:
+        raise ValidationError({"min_order_quantity": "Only weight products can set a minimum."})
     group = data.get("csa_quota_group", instance.csa_quota_group if instance else None)
     cost = data.get("csa_quota_cost", instance.csa_quota_cost if instance else 0)
     try:
@@ -243,6 +272,11 @@ def _validate_product(data, *, instance=None, translations=None, selling=False):
         raise ValidationError({"csa_quota_cost": POINT_INPUT_ERROR}) from error
     if not cost.is_finite() or (cost != 0 and not is_allowed_point_input(cost)):
         raise ValidationError({"csa_quota_cost": POINT_INPUT_ERROR})
+    if mode == SaleMode.WEIGHT:
+        if group is not None:
+            raise ValidationError({"csa_quota_group_id": "Only unit products can use CSA quota."})
+        if cost != 0:
+            raise ValidationError({"csa_quota_cost": "Only unit products can use CSA quota."})
     if (group is None and cost != 0) or (group is not None and cost <= 0):
         raise ValidationError({"csa_quota_cost": "Quota cost must match CSA eligibility."})
     if group is not None and not group.is_active:
@@ -283,6 +317,11 @@ def create_product(*, actor, payload):
     _lock_category_tree()
     data = payload.copy()
     _check_product_write_status(data, ProductStatus.DRAFT)
+    if data.get("sale_mode") == SaleMode.WEIGHT:
+        if not settings.COMMERCE_WEIGHT_ENABLED:
+            raise CatalogConflict("commerce_weight_disabled")
+        data.setdefault("min_order_quantity", DEFAULT_WEIGHT_MINIMUM)
+        data.update(WEIGHT_LISTING_UNIT)
     translations = prepare_product_translations(data.pop("translations", []))
     required = {
         "sku",
@@ -525,6 +564,8 @@ def transition_product(*, actor, product_id, expected_status, target_status, ver
     if transitions.get(product.status) != target_status:
         raise CatalogConflict("product_transition_invalid")
     if target_status == ProductStatus.ACTIVE:
+        if product.sale_mode == SaleMode.WEIGHT and not settings.COMMERCE_WEIGHT_ENABLED:
+            raise CatalogConflict("commerce_weight_disabled")
         _get_category_for_product(product.category_id, selling=True)
         group = _get_quota_group(product.csa_quota_group_id)
         image = _get_product_image(product.primary_image_id)

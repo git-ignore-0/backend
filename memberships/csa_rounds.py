@@ -14,6 +14,7 @@ from django.utils import timezone
 from commerce.inventory import inventory_capacity
 from commerce.models import Product, StoreOrder, StoreOrderLine
 from commerce.public_catalog import _public_product_filter
+from commerce.sale_quantity import SaleMode
 from commerce.store_orders import (
     _address_for_checkout,
     _lock_checkout_identity,
@@ -369,7 +370,7 @@ def selection_held_lines(selection, *, now):
         ).values_list("product_id", "quantity", "farm_id")
     }
     held_lines = {}
-    for line in selection.lines.filter(product_id__in=holds):
+    for line in selection.lines.filter(product_id__in=holds, product__sale_mode=SaleMode.UNIT):
         quantity, farm_id = holds[line.product_id]
         held_lines[line.product_id] = (line, min(line.quantity, quantity), farm_id)
     return held_lines
@@ -377,7 +378,10 @@ def selection_held_lines(selection, *, now):
 
 def selectable_csa_products():
     return Product.objects.filter(
-        _public_product_filter(), csa_quota_group__is_active=True, csa_quota_cost__gt=0
+        _public_product_filter(),
+        sale_mode=SaleMode.UNIT,
+        csa_quota_group__is_active=True,
+        csa_quota_cost__gt=0,
     )
 
 
@@ -635,11 +639,14 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
         qty = item["quantity"]
         if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
             _fail("csa_selection_invalid")
+        locked_product = locked_products.get(product_id)
+        if locked_product is None or locked_product.sale_mode != SaleMode.UNIT:
+            _fail("csa_product_unavailable")
         product = products.get(product_id)
         old_line, own, _ = previous.get(product_id, (None, 0, None))
         if product is None and qty > own:
             _fail("csa_product_unavailable")
-        product = product or locked_products[product_id]
+        product = product or locked_product
         if old_line:
             # A retained quantity keeps the terms already committed, including
             # when the product comes back on sale or its retail price changes.
@@ -815,9 +822,11 @@ def _consume(selection, actor):
 
 
 def _write_order(selection):
-    lines = list(selection.lines.all())
+    lines = list(selection.lines.select_related("product"))
     if not lines:
         _fail("csa_selection_empty")
+    if any(line.product.sale_mode != SaleMode.UNIT for line in lines):
+        _fail("csa_product_unavailable")
     order = selection.order
     if order is None:
         order = StoreOrder.objects.create(
@@ -852,6 +861,7 @@ def _write_order(selection):
             unit_size_snapshot=s["unit_size"],
             unit_label_snapshot=s["unit_label"],
             unit_price_vnd_snapshot=s["unit_price_vnd"],
+            sale_mode_snapshot=SaleMode.UNIT,
             quantity=line.quantity,
             quota_group_id=s["quota_group_id"],
             quota_cost_snapshot=s["quota_cost"],

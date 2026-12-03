@@ -11,6 +11,7 @@ from rest_framework.exceptions import NotAuthenticated, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from commerce.contract import commerce_contract, require_weight_contract
 from commerce.inventory import inventory_wire_quantity
 from commerce.models import Product, ProductStatus, ProductTranslation
 from config.phones import (
@@ -72,6 +73,7 @@ from farms.services import (
     readd_farm_product,
     remove_farm_product,
     remove_farm_products_bulk,
+    require_farm_receipt_contract,
     stock_batch_queryset,
     update_farm,
     update_growth_tracker_profile,
@@ -135,7 +137,12 @@ def farm_payload(farm, request, *, detail=False):
     }
 
 
-def farm_product_payload(row):
+def sale_mode_fields(sale_mode, contract_version):
+    require_weight_contract(sale_mode, contract_version)
+    return {"sale_mode": sale_mode} if contract_version == 2 else {}
+
+
+def farm_product_payload(row, *, contract_version):
     names = {item.locale: item.name for item in row.product.translations.all()}
     return {
         "id": str(row.pk),
@@ -147,6 +154,7 @@ def farm_product_payload(row):
         "unit_size": str(row.product.unit_size),
         "unit_label_vi": row.product.unit_label_vi,
         "unit_label_en": row.product.unit_label_en,
+        **sale_mode_fields(row.product.sale_mode, contract_version),
         "is_active": row.is_active,
         "product_status": row.product.status,
         "supply_status": "removed" if row.removed_at is not None else "supplying",
@@ -163,7 +171,7 @@ def farm_product_payload(row):
     }
 
 
-def stock_batch_payload(batch, *, today=None):
+def stock_batch_payload(batch, *, contract_version, today=None):
     today = today or timezone.localdate()
     remaining = batch.remaining_quantity
     available = remaining if is_current_stock_batch(batch, today=today) else 0
@@ -173,6 +181,7 @@ def stock_batch_payload(batch, *, today=None):
         "start_date": batch.start_date.isoformat(),
         "end_date": batch.end_date.isoformat(),
         "quantity_units": batch.quantity_units,
+        **sale_mode_fields(batch.farm_product.product.sale_mode, contract_version),
         "net_sold_quantity": batch.net_sold_quantity,
         "remaining_quantity": remaining,
         "available_quantity": available,
@@ -186,7 +195,7 @@ def stock_batch_payload(batch, *, today=None):
     }
 
 
-def available_product_payload(product):
+def available_product_payload(product, *, contract_version):
     names = {item.locale: item.name for item in product.translations.all()}
     removed_source = (
         {
@@ -205,14 +214,21 @@ def available_product_payload(product):
         "unit_size": str(product.unit_size),
         "unit_label_vi": product.unit_label_vi,
         "unit_label_en": product.unit_label_en,
+        **sale_mode_fields(product.sale_mode, contract_version),
         "link_state": "removed" if removed_source else "unlinked",
         "removed_source": removed_source,
     }
 
 
-def source_write_response(source_id, *, receipt=None, replayed=False):
+def source_write_response(source_id, *, contract_version, receipt=None, replayed=False):
+    if receipt is not None:
+        require_farm_receipt_contract(receipt, contract_version)
     row = farm_product_queryset().filter(pk=source_id).first()
-    response = {"data": farm_product_payload(row) if row is not None else None}
+    response = {
+        "data": farm_product_payload(row, contract_version=contract_version)
+        if row is not None
+        else None
+    }
     if receipt is not None:
         response["meta"] = creation_receipt_meta(receipt, replayed=replayed)
     return no_store(Response(response))
@@ -242,15 +258,19 @@ def reauthorize_farm_admin(view):
     return view.request.user
 
 
-class AdminFarmCreationView(APIView):
+class AdminFarmCommerceView(APIView):
     permission_classes = [IsWebsiteAdmin]
     authorize_write = reauthorize_farm_admin
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        self.contract_version = commerce_contract(request)
 
     def finalize_response(self, request, response, *args, **kwargs):
         return no_store(super().finalize_response(request, response, *args, **kwargs))
 
 
-def source_capabilities(source, *, now):
+def source_capabilities(source, *, now, contract_version=1):
     blockers = {}
     if batch_blocker := stock_batch_source_blocker(source):
         blockers["create_batch"] = conflict_detail(batch_blocker)
@@ -259,7 +279,9 @@ def source_capabilities(source, *, now):
         if source.product.status != ProductStatus.ACTIVE:
             blockers["readd"] = conflict_detail("product_not_selling")
     else:
-        if blocker := farm_product_removal_blocker(source, now=now):
+        if blocker := farm_product_removal_blocker(
+            source, now=now, contract_version=contract_version
+        ):
             blockers["remove"] = conflict_detail(blocker.code, blocker.context)
         blockers["readd"] = conflict_detail("farm_product_not_removed")
     return {
@@ -270,7 +292,7 @@ def source_capabilities(source, *, now):
     }
 
 
-def source_history_payload(event):
+def source_history_payload(event, *, mode_fields):
     context = {}
     raw_context = event.context if isinstance(event.context, dict) else {}
     for field in ("farm_id", "product_id", "stock_batch_id"):
@@ -300,6 +322,7 @@ def source_history_payload(event):
         "created_at": event.created_at.isoformat(),
         "actor": {"id": str(event.actor_id), "name": event.actor.name} if event.actor_id else None,
         "context": context,
+        **mode_fields,
     }
 
 
@@ -385,9 +408,7 @@ class AdminFarmDetailView(APIView):
         return no_store(Response(status=status.HTTP_204_NO_CONTENT))
 
 
-class AdminFarmProductListView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmProductListView(AdminFarmCommerceView):
     def get(self, request, farm_id):
         get_object_or_404(Farm, pk=farm_id)
         query = FarmSupplyListQuerySerializer(data=request.query_params.dict())
@@ -412,7 +433,10 @@ class AdminFarmProductListView(APIView):
         return no_store(
             Response(
                 {
-                    "data": [farm_product_payload(row) for row in rows],
+                    "data": [
+                        farm_product_payload(row, contract_version=self.contract_version)
+                        for row in rows
+                    ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
@@ -423,9 +447,7 @@ class AdminFarmProductListView(APIView):
         return conflict("farm_product_legacy_write_disabled")
 
 
-class AdminFarmAvailableProductListView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmAvailableProductListView(AdminFarmCommerceView):
     def get(self, request, farm_id):
         get_object_or_404(Farm, pk=farm_id)
         query = FarmProductQuerySerializer(data=request.query_params.dict())
@@ -456,16 +478,17 @@ class AdminFarmAvailableProductListView(APIView):
         return no_store(
             Response(
                 {
-                    "data": [available_product_payload(product) for product in rows],
+                    "data": [
+                        available_product_payload(product, contract_version=self.contract_version)
+                        for product in rows
+                    ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
         )
 
 
-class AdminFarmProductDetailView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmProductDetailView(AdminFarmCommerceView):
     def get(self, request, farm_id, product_id):
         now = timezone.now()
         source = get_object_or_404(
@@ -473,8 +496,10 @@ class AdminFarmProductDetailView(APIView):
             farm_id=farm_id,
             product_id=product_id,
         )
-        payload = farm_product_payload(source)
-        payload["capabilities"] = source_capabilities(source, now=now)
+        payload = farm_product_payload(source, contract_version=self.contract_version)
+        payload["capabilities"] = source_capabilities(
+            source, now=now, contract_version=self.contract_version
+        )
         return no_store(Response({"data": payload}))
 
     def patch(self, request, farm_id, product_id):
@@ -486,9 +511,7 @@ class AdminFarmProductDetailView(APIView):
         return conflict("farm_product_legacy_write_disabled")
 
 
-class AdminFarmProductRemoveView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmProductRemoveView(AdminFarmCommerceView):
     @transaction.atomic
     def post(self, request, farm_id, product_id):
         get_object_or_404(FarmProduct.objects.only("pk"), farm_id=farm_id, product_id=product_id)
@@ -499,20 +522,28 @@ class AdminFarmProductRemoveView(APIView):
                 farm_id=farm_id,
                 product_id=product_id,
                 actor=request.user,
+                contract_version=self.contract_version,
                 **serializer.validated_data,
             )
         except FarmConflict as error:
             return conflict(error.code, error.context)
-        return source_write_response(source.pk)
+        return source_write_response(source.pk, contract_version=self.contract_version)
 
 
-class AdminFarmProductReaddView(AdminFarmCreationView):
+class AdminFarmProductReaddView(AdminFarmCommerceView):
     def get(self, request, farm_id, product_id):
         receipt = farm_creation_receipt(request, AdminCreationReceipt.Action.FARM_PRODUCT_READD)
         scope = {"farm_id": str(farm_id), "product_id": str(product_id)}
-        if receipt is None or receipt.resource_scope != scope:
+        if receipt is None or any(
+            (receipt.resource_scope or {}).get(key) != value for key, value in scope.items()
+        ):
             return farm_creation_receipt_not_found()
-        return source_write_response(receipt.resource_id, receipt=receipt, replayed=True)
+        return source_write_response(
+            receipt.resource_id,
+            contract_version=self.contract_version,
+            receipt=receipt,
+            replayed=True,
+        )
 
     def post(self, request, farm_id, product_id):
         serializer = FarmProductReaddSerializer(data=request.data)
@@ -523,6 +554,7 @@ class AdminFarmProductReaddView(AdminFarmCreationView):
                 product_id=product_id,
                 actor=request.user,
                 authorize_write=self.authorize_write,
+                contract_version=self.contract_version,
                 **serializer.validated_data,
             )
         except CreationIdempotencyConflict:
@@ -531,16 +563,22 @@ class AdminFarmProductReaddView(AdminFarmCreationView):
             return conflict(error.code, error.context)
         except (Farm.DoesNotExist, FarmProduct.DoesNotExist) as error:
             raise Http404 from error
-        return source_write_response(receipt.resource_id, receipt=receipt, replayed=not created)
+        return source_write_response(
+            receipt.resource_id,
+            contract_version=self.contract_version,
+            receipt=receipt,
+            replayed=not created,
+        )
 
 
-class AdminFarmProductHistoryView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmProductHistoryView(AdminFarmCommerceView):
     def get(self, request, farm_id, product_id):
         source = get_object_or_404(
-            FarmProduct.objects.only("pk"), farm_id=farm_id, product_id=product_id
+            FarmProduct.objects.select_related("product").only("id", "product__sale_mode"),
+            farm_id=farm_id,
+            product_id=product_id,
         )
+        mode_fields = sale_mode_fields(source.product.sale_mode, self.contract_version)
         query = FarmProductHistoryQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         rows = ContentAuditLog.objects.filter(
@@ -566,20 +604,21 @@ class AdminFarmProductHistoryView(APIView):
         return no_store(
             Response(
                 {
-                    "data": [source_history_payload(row) for row in rows],
+                    "data": [source_history_payload(row, mode_fields=mode_fields) for row in rows],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
         )
 
 
-class AdminFarmStockBatchListView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmStockBatchListView(AdminFarmCommerceView):
     def get(self, request, farm_id, product_id):
         relation = get_object_or_404(
-            FarmProduct.objects.select_related("farm"), farm_id=farm_id, product_id=product_id
+            FarmProduct.objects.select_related("farm", "product"),
+            farm_id=farm_id,
+            product_id=product_id,
         )
+        require_weight_contract(relation.product.sale_mode, self.contract_version)
         serializer = StockBatchQuerySerializer(data=request.query_params.dict())
         serializer.is_valid(raise_exception=True)
         today = timezone.localdate()
@@ -608,7 +647,9 @@ class AdminFarmStockBatchListView(APIView):
         data = []
         for row in rows:
             row.farm_product = relation
-            data.append(stock_batch_payload(row, today=today))
+            data.append(
+                stock_batch_payload(row, today=today, contract_version=self.contract_version)
+            )
         return no_store(
             Response(
                 {
@@ -621,7 +662,9 @@ class AdminFarmStockBatchListView(APIView):
     @transaction.atomic
     def post(self, request, farm_id, product_id):
         get_object_or_404(FarmProduct.objects.only("pk"), farm_id=farm_id, product_id=product_id)
-        serializer = VersionedStockBatchWriteSerializer(data=request.data)
+        serializer = VersionedStockBatchWriteSerializer(
+            data=request.data, context={"contract_version": self.contract_version}
+        )
         serializer.is_valid(raise_exception=True)
         values = dict(serializer.validated_data)
         expected_link_id = values.pop("expected_link_id")
@@ -634,18 +677,20 @@ class AdminFarmStockBatchListView(APIView):
                 expected_version=expected_version,
                 actor=request.user,
                 data=values,
+                contract_version=self.contract_version,
             )
         except FarmConflict as error:
             return conflict(error.code, error.context)
         batch = stock_batch_queryset().get(pk=batch.pk)
         return no_store(
-            Response({"data": stock_batch_payload(batch)}, status=status.HTTP_201_CREATED)
+            Response(
+                {"data": stock_batch_payload(batch, contract_version=self.contract_version)},
+                status=status.HTTP_201_CREATED,
+            )
         )
 
 
-class AdminFarmStockBatchDetailView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmStockBatchDetailView(AdminFarmCommerceView):
     @transaction.atomic
     def patch(self, request, farm_id, product_id, batch_id):
         get_object_or_404(
@@ -654,7 +699,9 @@ class AdminFarmStockBatchDetailView(APIView):
             farm_product__farm_id=farm_id,
             farm_product__product_id=product_id,
         )
-        serializer = StockBatchUpdateSerializer(data=request.data)
+        serializer = StockBatchUpdateSerializer(
+            data=request.data, context={"contract_version": self.contract_version}
+        )
         serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
         version = data.pop("version")
@@ -666,16 +713,17 @@ class AdminFarmStockBatchDetailView(APIView):
                 actor=request.user,
                 expected_version=version,
                 data=data,
+                contract_version=self.contract_version,
             )
         except FarmConflict as error:
             return conflict(error.code, error.context)
         batch = stock_batch_queryset().get(pk=batch.pk)
-        return no_store(Response({"data": stock_batch_payload(batch)}))
+        return no_store(
+            Response({"data": stock_batch_payload(batch, contract_version=self.contract_version)})
+        )
 
 
-class AdminFarmStockBatchCancelView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminFarmStockBatchCancelView(AdminFarmCommerceView):
     @transaction.atomic
     def post(self, request, farm_id, product_id, batch_id):
         get_object_or_404(
@@ -693,11 +741,14 @@ class AdminFarmStockBatchCancelView(APIView):
                 batch_id=batch_id,
                 actor=request.user,
                 expected_version=serializer.validated_data["version"],
+                contract_version=self.contract_version,
             )
         except FarmConflict as error:
             return conflict(error.code, error.context)
         batch = stock_batch_queryset().get(pk=batch.pk)
-        return no_store(Response({"data": stock_batch_payload(batch)}))
+        return no_store(
+            Response({"data": stock_batch_payload(batch, contract_version=self.contract_version)})
+        )
 
 
 class AdminFarmGrowthTrackerView(APIView):
@@ -777,11 +828,12 @@ class AdminFarmMediaDetailView(APIView):
         return no_store(Response(status=status.HTTP_204_NO_CONTENT))
 
 
-class AdminFarmBulkCreationView(AdminFarmCreationView):
+class AdminFarmBulkCreationView(AdminFarmCommerceView):
     def get(self, request, farm_id):
         receipt = farm_creation_receipt(request, self.action)
         if receipt is None or receipt.resource_id != farm_id:
             return farm_creation_receipt_not_found()
+        require_farm_receipt_contract(receipt, self.contract_version)
         return self.receipt_response(receipt, created=False)
 
     def post(self, request, farm_id):
@@ -789,7 +841,10 @@ class AdminFarmBulkCreationView(AdminFarmCreationView):
         serializer.is_valid(raise_exception=True)
         try:
             receipt, created = self.write(
-                farm_id=farm_id, actor=request.user, **serializer.validated_data
+                farm_id=farm_id,
+                actor=request.user,
+                contract_version=self.contract_version,
+                **serializer.validated_data,
             )
         except CreationIdempotencyConflict:
             return conflict("idempotency_conflict")
@@ -801,6 +856,7 @@ class AdminFarmBulkCreationView(AdminFarmCreationView):
             return conflict(error.code, error.context)
         except Farm.DoesNotExist as error:
             raise Http404 from error
+        require_farm_receipt_contract(receipt, self.contract_version)
         return self.receipt_response(receipt, created=created)
 
     def receipt_response(self, receipt, *, created):
