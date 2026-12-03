@@ -20,6 +20,13 @@ def default_supported_shipping_area(db):
 
 
 @pytest.fixture
+def csa_terms_documents(db):
+    from tests.csa_helpers import ensure_published_csa_terms
+
+    ensure_published_csa_terms()
+
+
+@pytest.fixture
 def active_user(db):
     user = User.objects.create_user(
         email="member@example.com",
@@ -54,3 +61,47 @@ def access_token(db, active_user, oauth_application):
         expires=timezone.now() + timezone.timedelta(hours=1),
         scope="profile email",
     )
+
+
+@pytest.fixture
+def empty_identity_schema_reverse(monkeypatch):
+    """Permit schema-only downgrade on an empty test DB, never reverse converted data."""
+    from importlib import import_module
+
+    migration = import_module("identity.migrations.0007_active_accounts_and_session_version")
+
+    def reverse_empty_database(apps, schema_editor):
+        historical_user = apps.get_model("identity", "User")
+        assert not historical_user.objects.using(schema_editor.connection.alias).exists()
+
+    monkeypatch.setattr(migration.Migration.operations[1], "reverse_code", reverse_empty_database)
+
+
+@pytest.fixture
+def empty_user_csa_schema_reverse(monkeypatch):
+    """Permit historical test setup on empty CSA tables, never reverse real data."""
+    from importlib import import_module
+
+    def reverse_empty_csa_database(apps, schema_editor):
+        alias = schema_editor.connection.alias
+        for name in ("Membership", "CSAPurchaseRequest", "CSACustomer"):
+            try:
+                model = apps.get_model("memberships", name)
+            except LookupError:
+                continue
+            assert not model.objects.using(alias).exists()
+
+    for name in ("0047_user_csa_backfill", "0048_user_csa_finalize"):
+        migration = import_module(f"memberships.migrations.{name}")
+        monkeypatch.setattr(
+            migration.Migration.operations[0], "reverse_code", reverse_empty_csa_database
+        )
+
+
+@pytest.fixture
+def isolated_auth_rate_limits():
+    from django.core.cache import cache
+
+    cache.clear()
+    yield
+    cache.clear()

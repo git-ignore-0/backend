@@ -426,8 +426,9 @@ def test_local_next_rejects_browser_backslash_normalization(value):
 
 @pytest.mark.django_db
 def test_signup_login_complete_verification_resumes_original_oauth_without_loop(
-    client, oauth_application, mailoutbox
+    client, oauth_application, mailoutbox, settings
 ):
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
     from urllib.parse import urlencode
 
     from allauth.account.models import EmailConfirmationHMAC
@@ -463,9 +464,9 @@ def test_signup_login_complete_verification_resumes_original_oauth_without_loop(
     signed_in = client.post(
         signup.url, {"login": "0901234567", "password": "StrongPassword12", "next": continuation}
     )
-    assert signed_in.url == "/account/complete"
-    assert client.get(signed_in.url).status_code == 200
-    assert client.session[LOGIN_NEXT_SESSION_KEY] == continuation
+    assert signed_in.url.startswith("/oauth/authorize?")
+    assert client.get(signed_in.url).url == "/account/complete"
+    assert client.get("/account/complete").status_code == 200
     user = User.objects.get(email="new-flow@example.com")
     address = user.emailaddress_set.get()
     confirmed = client.post(f"/accounts/confirm-email/{EmailConfirmationHMAC(address).key}/")
@@ -502,8 +503,9 @@ def script_mount(request):
 @pytest.mark.django_db
 @pytest.mark.parametrize("overwrite_next", [False, True], ids=["original-next", "overwritten-next"])
 def test_verification_resumes_oauth_at_script_mount(
-    client, oauth_application, script_mount, overwrite_next
+    client, oauth_application, script_mount, overwrite_next, settings
 ):
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
     from urllib.parse import urlencode
 
     from allauth.account.models import EmailAddress, EmailConfirmationHMAC
@@ -526,15 +528,12 @@ def test_verification_resumes_oauth_at_script_mount(
         "state": "keep+state/&=value",
         "code_challenge": "a" * 43,
         "code_challenge_method": "S256",
-        "screen_hint": "signup",
-        "referral_code": "REF12345",
         "ui_locales": "en",
     }
     continuation_path = "/oauth/authorize?" + urlencode(oauth_query)
-    restricted = client.get(continuation_path, SCRIPT_NAME=script_mount)
-    assert restricted.status_code == 302
-    assert restricted.url == script_mount + "/account/complete"
-    assert client.session[LOGIN_NEXT_SESSION_KEY] == script_mount + continuation_path
+    completion_redirect = client.get(continuation_path, SCRIPT_NAME=script_mount)
+    assert completion_redirect.status_code == 302
+    assert completion_redirect.url == script_mount + "/account/complete"
 
     if overwrite_next:
         other_oauth = (

@@ -123,7 +123,7 @@ def test_reset_rechecks_evidence_after_token_was_accepted(client, active_user, c
     assert response.status_code == 200
     active_user.refresh_from_db()
     assert active_user.check_password(OLD_PASSWORD)
-    assert not IdentityEvent.objects.filter(user=active_user).exists()
+    assert IdentityEvent.objects.filter(user=active_user).count() == 1
 
 
 @pytest.mark.django_db
@@ -192,7 +192,7 @@ def test_reset_invalidates_old_password_session_tokens_and_codes_only_for_target
         oauth_application,
         SimpleNamespace(user=None, scopes=None),
     )
-    assert not IdentityEvent.objects.filter(user=active_user).exists()
+    assert IdentityEvent.objects.filter(user=active_user).count() == 1
 
 
 @pytest.mark.django_db
@@ -223,14 +223,14 @@ def test_reset_keeps_password_policy_and_confirm(client, active_user, changes):
 
 
 @pytest.mark.django_db
-def test_pending_verified_reset_does_not_activate(client):
-    user = User.objects.create_user("pending@example.com", OLD_PASSWORD, name="Pending")
+def test_verified_reset_does_not_emit_another_activation(client):
+    user = User.objects.create_user("member@example.com", OLD_PASSWORD, name="Member")
     EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
     accepted = client.get(key_path(user))
     assert client.post(accepted.url, reset_payload()).status_code == 302
     user.refresh_from_db()
-    assert user.status == "pending_activation" and user.email_verified
-    assert not IdentityEvent.objects.filter(user=user).exists()
+    assert user.status == "active" and user.email_verified
+    assert IdentityEvent.objects.filter(user=user).count() == 1
 
 
 @pytest.mark.django_db
@@ -577,3 +577,147 @@ def test_reset_form_cleans_email_without_loading_identity(django_assert_num_quer
     with django_assert_num_queries(0):
         assert form.is_valid()
     assert form.cleaned_data["email"] == "person@example.com"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("email_state", ["missing", "unverified"])
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_authenticated_ineligible_recovery_returns_to_change_password_without_token(
+    client, active_user, mailoutbox, monkeypatch, email_state, method
+):
+    other = User.objects.create_user("other@example.com", OLD_PASSWORD, name="Other")
+    EmailAddress.objects.create(user=other, email=other.email, verified=True)
+    active_user.emailaddress_set.update(verified=False)
+    if email_state == "missing":
+        active_user.emailaddress_set.all().delete()
+        active_user.email = None
+        active_user.login_phone_number = "+84901234567"
+        active_user.save(update_fields=["email", "login_phone_number"])
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    original_hash = active_user.password
+    original_addresses = list(active_user.emailaddress_set.values("email", "verified"))
+
+    def unexpected_token(*args, **kwargs):
+        pytest.fail("Ineligible recovery must not generate a reset token")
+
+    monkeypatch.setattr(default_token_generator, "make_token", unexpected_token)
+    response = getattr(client, method)(
+        reverse("account_reset_password"), {"email": other.email, "user_id": str(other.pk)}
+    )
+
+    assert response.status_code == 302 and response.url == reverse("account_change_password")
+    assert not mailoutbox
+    active_user.refresh_from_db()
+    assert active_user.password == original_hash
+    assert active_user.email == (None if email_state == "missing" else "member@example.com")
+    assert list(active_user.emailaddress_set.values("email", "verified")) == original_addresses
+    other.refresh_from_db()
+    assert other.check_password(OLD_PASSWORD)
+
+
+@pytest.mark.django_db
+def test_authenticated_reset_uses_current_user_despite_crafted_target(
+    client, active_user, mailoutbox
+):
+    other = User.objects.create_user("other@example.com", OLD_PASSWORD, name="Other")
+    EmailAddress.objects.create(user=other, email=other.email, verified=True)
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    page = client.get(reverse("account_reset_password"))
+    assert page.status_code == 200
+    assert page.context["form"].fields["email"].disabled
+    assert page.context["form"]["email"].value() == active_user.email
+    assert not mailoutbox
+
+    response = client.post(
+        reverse("account_reset_password"), {"email": other.email, "user_id": str(other.pk)}
+    )
+
+    assert response.status_code == 302 and response.url == "/accounts/password/reset/done/"
+    assert len(mailoutbox) == 1 and mailoutbox[0].to == [active_user.email]
+    assert f"/accounts/password/reset/key/{user_pk_to_url_str(active_user)}-" in mailoutbox[0].body
+    other.refresh_from_db()
+    assert other.check_password(OLD_PASSWORD)
+
+
+@pytest.mark.django_db
+def test_authenticated_native_disabled_email_submission_sends_current_user_reset(
+    client, active_user, mailoutbox
+):
+    from tests.test_account_ui import Controls
+
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    page = client.get(reverse("account_reset_password"))
+    assert page.status_code == 200
+    email = Controls(page).get("input", name="email", type="email")
+    assert "disabled" in email and email["value"] == active_user.email
+    assert not mailoutbox
+
+    response = client.post(reverse("account_reset_password"), {})
+
+    assert response.status_code == 302 and response.url == "/accounts/password/reset/done/"
+    assert len(mailoutbox) == 1 and mailoutbox[0].to == [active_user.email]
+    assert f"/accounts/password/reset/key/{user_pk_to_url_str(active_user)}-" in mailoutbox[0].body
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", ["email", "unverified", "suspended", "password"])
+def test_authenticated_reset_rechecks_locked_identity_after_form_clean(
+    client, active_user, mailoutbox, monkeypatch, change
+):
+    from identity.recovery import CoreResetPasswordForm
+    from identity.services import transition_account
+
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    original = CoreResetPasswordForm.clean_email
+    observed = []
+
+    def clean_email(form):
+        email = original(form)
+        observed.append(change)
+        if change == "email":
+            User.objects.filter(pk=active_user.pk).update(email="changed@example.com")
+        elif change == "unverified":
+            active_user.emailaddress_set.update(verified=False)
+        elif change == "suspended":
+            transition_account(active_user, "suspended")
+        else:
+            user = User.objects.get(pk=active_user.pk)
+            user.set_password(NEW_PASSWORD)
+            user.save(update_fields=["password"])
+        return email
+
+    monkeypatch.setattr(CoreResetPasswordForm, "clean_email", clean_email)
+    response = client.post(reverse("account_reset_password"), {"email": active_user.email})
+
+    assert observed == [change]
+    assert response.status_code == (403 if change in {"password", "suspended"} else 302)
+    assert not mailoutbox
+    active_user.refresh_from_db()
+    assert active_user.check_password(NEW_PASSWORD if change == "password" else OLD_PASSWORD)
+
+
+@pytest.mark.django_db
+def test_authenticated_reset_cannot_use_email_verified_only_at_get(client, active_user, mailoutbox):
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    assert client.get(reverse("account_reset_password")).status_code == 200
+    active_user.emailaddress_set.update(verified=False)
+
+    response = client.post(reverse("account_reset_password"), {"email": active_user.email})
+
+    assert response.status_code == 302 and response.url == reverse("account_change_password")
+    assert not mailoutbox
+
+
+@pytest.mark.django_db
+def test_unverified_email_does_not_gate_normal_password_change(client, active_user):
+    active_user.emailaddress_set.update(verified=False)
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+
+    response = client.post(
+        reverse("account_change_password"), {"oldpassword": OLD_PASSWORD, **reset_payload()}
+    )
+
+    assert response.status_code == 302 and response.url == "/account"
+    active_user.refresh_from_db()
+    assert active_user.check_password(NEW_PASSWORD)
+    assert not active_user.email_verified

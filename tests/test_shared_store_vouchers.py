@@ -13,7 +13,7 @@ from commerce.models import (
     StoreQuotaReservation,
     StoreStockReservation,
 )
-from memberships.models import CouponUsage, CSACoupon, MembershipCycle
+from memberships.models import CouponUsage, CSACoupon, MembershipCycle, MembershipPaymentSettings
 from tests.test_store_orders import (
     PROVINCE,
     WARD,
@@ -29,6 +29,8 @@ from tests.test_store_orders import (
     supported_area as supported_area,
 )
 from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
+from tests.test_weight_store import WEIGHT_CONTRACT
+from tests.test_weight_store import weight_product as weight_product
 
 pytestmark = pytest.mark.django_db
 
@@ -139,6 +141,49 @@ def test_checkout_rechecks_changed_voucher_before_writes(context, changes):
     assert response.json()["errors"][0]["code"] in {"coupon_invalid", "store_requote_required"}
     assert not StoreOrder.objects.exists()
     assert not CouponUsage.objects.exists()
+
+
+@pytest.mark.parametrize("use_weight", [False, True], ids=["unit-v1", "weight-v2"])
+def test_checkout_rejects_voucher_that_expires_during_payment_wait(
+    context, monkeypatch, request, use_weight
+):
+    client, voucher, body = context
+    headers = {}
+    if use_weight:
+        request.getfixturevalue("weight_product")
+        body["lines"][0].update(sale_mode="weight", quantity=535)
+        headers = WEIGHT_CONTRACT
+
+    now = timezone.now()
+    voucher.expires_at = now + timedelta(seconds=10)
+    voucher.save(update_fields=["expires_at"])
+    response = client.post("/api/v1/store-voucher-preview", body, format="json", **headers)
+    assert response.status_code == 200, response.data
+    quote = response.json()["data"]
+    payload = checkout_body(quote, voucher.code)
+    if use_weight:
+        payload["lines"][0].pop("price_basis_quantity")
+        payload["lines"][0].pop("cash_subtotal_vnd")
+
+    real_lock = MembershipPaymentSettings.objects.select_for_update
+
+    def lock_payment_settings(*args, **kwargs):
+        monkeypatch.setattr(timezone, "now", lambda: now + timedelta(seconds=20))
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    monkeypatch.setattr(
+        MembershipPaymentSettings.objects, "select_for_update", lock_payment_settings
+    )
+    result = client.post("/api/v1/public/store-checkouts", payload, format="json", **headers)
+
+    assert result.status_code == 400, result.data
+    assert result.json()["errors"] == [{"code": "coupon_expired"}]
+    assert not StoreOrder.objects.exists()
+    assert not StoreStockReservation.objects.exists()
+    assert not CouponUsage.objects.exists()
+    voucher.refresh_from_db()
+    assert voucher.used_count == 0
 
 
 def test_zero_goods_still_pays_shipping_and_uuid_cannot_reuse(context):
@@ -290,6 +335,38 @@ def test_admin_store_preview_uses_owner_cart_and_keeps_csa_conditions_off_store(
     )
     assert response.status_code == 400
     assert response.json()["errors"] == [{"code": "coupon_csa_conditions_not_allowed"}]
+
+
+def test_legacy_admin_voucher_preview_of_weight_product_is_private(
+    context, active_user, access_token, weight_product
+):
+    client, voucher, payload = context
+    active_user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    body = {
+        "delivery_date": payload["delivery_date"],
+        "code": "DRAFT",
+        "application_scope": "store",
+        "discount_type": "fixed",
+        "discount_value": "30000",
+        "starts_at": voucher.starts_at.isoformat(),
+        "expires_at": voucher.expires_at.isoformat(),
+        "target": "store",
+        "store_user_id": str(active_user.pk),
+        "lines": [{"product_id": str(weight_product.pk), "quantity": 535, "use_quota": False}],
+    }
+    url = "/api/v1/admin/vouchers/preview"
+    response = client.post(url, body, format="json")
+    assert response.status_code == 409, response.data
+    assert response.json() == {"errors": [{"code": "commerce_contract_upgrade_required"}]}
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+    body["lines"][0]["sale_mode"] = "weight"
+    upgraded = client.post(url, body, format="json", **WEIGHT_CONTRACT)
+    assert upgraded.status_code == 200, upgraded.data
+    assert upgraded.json()["data"]["subtotal_vnd"] == "96568"
+    assert not StoreOrder.objects.exists()
 
 
 def test_expired_voucher_replay_checks_owner_before_live_validation(

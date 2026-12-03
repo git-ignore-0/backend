@@ -1,7 +1,6 @@
 import base64
 import hashlib
-from datetime import timedelta
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import pytest
 from django.conf import settings
@@ -10,16 +9,17 @@ from django.db import connection
 from django.db.models.signals import pre_save
 from django.test import Client
 from django.urls import get_script_prefix, reverse, set_script_prefix
-from django.utils import timezone
 from oauth2_provider.exceptions import FatalClientError
-from oauth2_provider.models import AccessToken, Grant
+from oauth2_provider.models import Grant
 from oauthlib.oauth2.rfc6749.errors import InvalidRequestFatalError
 
-from identity.models import AccountStatus, User
+from identity.models import AccountStatus, IdentityEvent, User
 from identity.navigation import PUBLIC_RETURN_TO_SESSION_KEY
 from identity.services import transition_account
 from identity.signup import SIGNUP_REFERRAL_SESSION_KEY
 from members.models import MemberProfile
+
+pytestmark = pytest.mark.usefixtures("isolated_auth_rate_limits")
 
 
 def test_pkce_is_required():
@@ -515,8 +515,9 @@ def test_consent_logout_can_sign_back_in_and_resume_oauth(
         assert form[field].value() == authorization[field]
 
 
-def authorize(client, authorization_data):
-    consent = client.get("/oauth/authorize", authorization_data)
+def authorize(client, authorization_data, *, consent=None):
+    if consent is None:
+        consent = client.get("/oauth/authorize", authorization_data)
     assert consent.status_code == 200
     assert consent.wsgi_request.LANGUAGE_CODE == "en"
     assert "oauth2_provider/authorize.html" in [template.name for template in consent.templates]
@@ -683,34 +684,6 @@ def test_native_consent_decline_preserves_state_without_issuing_grant(
 
 
 @pytest.mark.django_db
-def test_pending_identity_cannot_enter_authorization_flow(client, oauth_application):
-    user = User.objects.create_user(
-        login_phone_number="0912345678", name="Pending OAuth", password="StrongPassword12"
-    )
-    client.force_login(user, backend="identity.backends.CoreAuthenticationBackend")
-    authorization_data = authorization_request(oauth_application)
-    for response in (
-        client.get("/oauth/authorize", authorization_data),
-        client.post("/oauth/authorize", {**authorization_data, "allow": "Authorize"}),
-    ):
-        assert response.status_code == 302
-        assert response.url == "/account/complete"
-    assert not Grant.objects.filter(user=user).exists()
-    token = AccessToken.objects.create(
-        user=user,
-        application=oauth_application,
-        token="pending-test-token",
-        expires=timezone.now() + timedelta(hours=1),
-        scope="profile email content:manage",
-    )
-    assert client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {token.token}").status_code == 403
-    assert (
-        client.get("/api/v1/admin/session", HTTP_AUTHORIZATION=f"Bearer {token.token}").status_code
-        == 401
-    )
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("email_state", ["missing", "unverified", "verified"])
 def test_authorization_code_pkce_flow_issues_token_usable_by_me_api(
     client, active_user, oauth_application, script_mount, email_state
@@ -808,7 +781,10 @@ def test_locked_identity_cannot_use_oauth_credentials_issued_while_active(
         assert denied.status_code == 400 and denied.json()["error"] == "invalid_grant"
     bearer = {"HTTP_AUTHORIZATION": f"Bearer {tokens['access_token']}"}
     me = client.get("/api/v1/me", **bearer)
-    assert me.status_code == 403 and me.json() == {"code": "account_inactive"}
+    expected_status, expected_code = (
+        (401, "invalid_token") if state == AccountStatus.SUSPENDED else (403, "account_inactive")
+    )
+    assert (me.status_code, me.json()) == (expected_status, {"code": expected_code})
     assert client.get("/api/v1/admin/session", **bearer).status_code == 401
 
 
@@ -868,3 +844,244 @@ def test_admin_reset_revokes_native_oauth_credentials_for_phone_only_account(
         ).status_code
         == 200
     )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("email_state", ["missing", "unverified"])
+@pytest.mark.parametrize("automatic", [False, True])
+def test_forum_requires_email_and_resumes_bound_authorization(
+    client,
+    active_user,
+    oauth_application,
+    settings,
+    email_state,
+    automatic,
+    script_mount,
+    mailoutbox,
+):
+    from allauth.account.models import EmailConfirmationHMAC
+
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
+    client.defaults["SCRIPT_NAME"] = script_mount
+    if email_state == "missing":
+        active_user.emailaddress_set.all().delete()
+        active_user.email = None
+        active_user.save(update_fields=["email"])
+    else:
+        active_user.emailaddress_set.update(verified=False)
+    oauth_application.skip_authorization = automatic
+    oauth_application.save(update_fields=["skip_authorization"])
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    data = authorization_request(oauth_application)
+    initial_events = IdentityEvent.objects.filter(user=active_user).count()
+    initial_activations = IdentityEvent.objects.filter(
+        user=active_user, type="user.activated"
+    ).count()
+    assert initial_activations == 1
+
+    response = client.get("/oauth/authorize", data)
+    assert response.status_code == 302 and response.url == script_mount + "/account/complete"
+    assert not Grant.objects.filter(user=active_user).exists()
+    completion = client.get(response.url.removeprefix(script_mount))
+    assert completion.status_code == 200
+    assert client.get("/account").status_code == 200
+    if email_state == "missing":
+        assert b'name="email"' in completion.content
+        response = client.post(
+            "/account/email/add",
+            {"email": " Added@Example.com ", "current_password": "StrongPassword12"},
+        )
+        active_user.refresh_from_db()
+        assert active_user.email == "added@example.com"
+    else:
+        response = client.post("/account/email/resend")
+    assert response.status_code == 302 and response.url == script_mount + "/account/complete"
+    address = active_user.emailaddress_set.get()
+    assert address.primary and not address.verified
+    assert len(mailoutbox) == 1 and mailoutbox[0].to == [active_user.email]
+    confirmation = script_mount + f"/accounts/confirm-email/{EmailConfirmationHMAC(address).key}/"
+    assert confirmation in mailoutbox[0].body
+    assert client.get(confirmation.removeprefix(script_mount)).status_code == 200
+    address.refresh_from_db()
+    assert not address.verified
+    response = client.post(confirmation.removeprefix(script_mount))
+    assert response.status_code == 302
+    parsed = urlsplit(response.url)
+    assert parsed.path == script_mount + "/oauth/authorize"
+    assert parse_qs(parsed.query)["state"] == [data["state"]]
+    assert parse_qs(parsed.query)["code_challenge"] == [data["code_challenge"]]
+
+    resumed = client.get(response.url.removeprefix(script_mount))
+    if automatic:
+        assert resumed.status_code == 302
+        callback = urlsplit(resumed.url)
+        assert (callback.scheme, callback.netloc, callback.path) == (
+            "https",
+            "forum.example.com",
+            "/auth/nfv",
+        )
+        query = parse_qs(callback.query)
+        assert query["state"] == [data["state"]]
+        code = query["code"][0]
+    else:
+        assert resumed.status_code == 200
+        form = resumed.context["form"]
+        resumed_data = {
+            name: form[name].value()
+            for name in (
+                "client_id",
+                "redirect_uri",
+                "response_type",
+                "scope",
+                "state",
+                "code_challenge",
+                "code_challenge_method",
+            )
+        }
+        code = authorize(client, resumed_data, consent=resumed)
+    rejected = exchange(client, oauth_application, code, code_verifier="b" * 64)
+    assert rejected.status_code == 400
+    assert exchange(client, oauth_application, code).status_code == 200
+    active_user.refresh_from_db()
+    assert active_user.can_access_core() and active_user.email_verified
+    assert IdentityEvent.objects.filter(user=active_user).count() == initial_events
+    assert (
+        IdentityEvent.objects.filter(user=active_user, type="user.activated").count()
+        == initial_activations
+    )
+
+
+@pytest.mark.django_db
+def test_forum_completion_does_not_resume_for_another_session_owner(
+    client, active_user, oauth_application, settings
+):
+    from allauth.account.models import EmailAddress
+
+    from identity.navigation import _FORUM_OAUTH_SESSION_KEY
+
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
+    active_user.emailaddress_set.update(verified=False)
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    client.get("/oauth/authorize", authorization_request(oauth_application))
+    entry = client.session[_FORUM_OAUTH_SESSION_KEY]
+    other = User.objects.create_user(email="other@example.com", name="Other")
+    EmailAddress.objects.create(user=other, email=other.email, verified=True)
+    client.force_login(other, backend="identity.backends.CoreAuthenticationBackend")
+    session = client.session
+    session[_FORUM_OAUTH_SESSION_KEY] = entry
+    session.save()
+    response = client.get("/account/complete")
+    assert response.status_code == 200
+    assert _FORUM_OAUTH_SESSION_KEY not in client.session
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("method", ["post", "auto", "skip"])
+def test_native_approval_cannot_use_session_from_before_suspend_reactivate(
+    client, active_user, oauth_application, access_token, method
+):
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    actor = User.objects.create_superuser("reactivator@example.com", "StrongPassword12")
+    transition_account(active_user, "suspended")
+    transition_account(active_user, "active", source="admin", actor=actor)
+    if method == "skip":
+        oauth_application.skip_authorization = True
+        oauth_application.save(update_fields=["skip_authorization"])
+    response = native_approval(client, oauth_application, method)
+    assert response.status_code == 302
+    assert urlsplit(response.url).path == reverse("account_login")
+    assert not Grant.objects.filter(user=active_user).exists()
+    assert SESSION_KEY not in client.session
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("client_kind", ["public", "admin"])
+def test_public_and_admin_clients_authorize_without_email_despite_arbitrary_forum_flag(
+    client, active_user, oauth_application, settings, client_kind
+):
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
+    callback_origin = f"https://{client_kind}.example.com"
+    oauth_application.client_id = f"test-{client_kind}-client"
+    oauth_application.redirect_uris = callback_origin + "/api/auth/callback"
+    oauth_application.save(update_fields=["client_id", "redirect_uris"])
+    active_user.emailaddress_set.all().delete()
+    active_user.email = None
+    active_user.save(update_fields=["email"])
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    params = {**authorization_request(oauth_application), "forum": "1", "email_verified": "true"}
+    consent = client.get("/oauth/authorize", params)
+    assert consent.status_code == 200
+    approved = client.post("/oauth/authorize", {**params, "allow": "Authorize"})
+    assert approved.status_code == 302
+    callback = urlsplit(approved.url)
+    assert callback.scheme + "://" + callback.netloc == callback_origin
+    assert callback.path == "/api/auth/callback"
+    query = parse_qs(callback.query)
+    assert query["state"] == [params["state"]]
+    assert exchange(client, oauth_application, query["code"][0]).status_code == 200
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("lifecycle_url", "callbacks", "expected"),
+    [
+        ("", "https://forum.example.com/auth/nfv", False),
+        (
+            "https://other-forum.example.com/api/nfv/core-lifecycle",
+            "https://forum.example.com/auth/nfv",
+            False,
+        ),
+        (
+            "https://forum.example.com/api/nfv/core-lifecycle",
+            "https://forum.example.com/auth/nfv",
+            True,
+        ),
+        (
+            "https://forum.example.com/api/nfv/core-lifecycle",
+            "http://forum.example.com/auth/nfv",
+            False,
+        ),
+        (
+            "https://forum.example.com/api/nfv/core-lifecycle",
+            "https://forum.example.com:8443/auth/nfv",
+            False,
+        ),
+        (
+            "https://forum.example.com/api/nfv/core-lifecycle",
+            "https://public.example.com/api/auth/callback "
+            "https://admin.example.com/api/auth/callback",
+            False,
+        ),
+        (
+            "https://forum.example.com/api/nfv/core-lifecycle",
+            "https://public.example.com/api/auth/callback https://forum.example.com/auth/nfv",
+            True,
+        ),
+    ],
+)
+def test_forum_application_identification_uses_registered_callback_origins(
+    settings, oauth_application, lifecycle_url, callbacks, expected
+):
+    from identity.oauth import is_forum_application
+
+    settings.FLARUM_LIFECYCLE_URL = lifecycle_url
+    oauth_application.redirect_uris = callbacks
+    oauth_application.save(update_fields=["redirect_uris"])
+    assert is_forum_application(oauth_application) is expected
+
+
+@pytest.mark.django_db
+def test_forum_application_requires_email_for_each_of_its_registered_callbacks(
+    client, active_user, oauth_application, settings
+):
+    settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
+    other_callback = "https://other-forum.example.com/auth/nfv"
+    oauth_application.redirect_uris += " " + other_callback
+    oauth_application.save(update_fields=["redirect_uris"])
+    active_user.emailaddress_set.update(verified=False)
+    client.force_login(active_user, backend="identity.backends.CoreAuthenticationBackend")
+    for callback in oauth_application.redirect_uris.split():
+        params = {**authorization_request(oauth_application), "redirect_uri": callback}
+        response = client.get("/oauth/authorize", params)
+        assert response.status_code == 302 and response.url == "/account/complete"
+    assert not Grant.objects.filter(user=active_user).exists()

@@ -449,7 +449,7 @@ def test_public_rich_description_uses_same_locale_as_fallback_text(admin_api, pr
 
 
 @pytest.mark.django_db(transaction=True)
-def test_rich_description_migration_preserves_existing_translations():
+def test_rich_description_migration_preserves_existing_translations(empty_user_csa_schema_reverse):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 

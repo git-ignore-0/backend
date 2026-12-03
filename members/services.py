@@ -1,5 +1,6 @@
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
+from django.utils.crypto import constant_time_compare
 
 from members.models import MemberProfile
 
@@ -7,7 +8,13 @@ from members.models import MemberProfile
 @transaction.atomic
 def update_member_profile(*, user, data) -> bool:
     locked_user = user.__class__.objects.select_for_update().filter(pk=user.pk).first()
-    if locked_user is None or not locked_user.can_access_core():
+    if (
+        locked_user is None
+        or not locked_user.can_access_core()
+        or not constant_time_compare(
+            user.get_session_auth_hash(), locked_user.get_session_auth_hash()
+        )
+    ):
         raise PermissionDenied
     profile, _created = MemberProfile.objects.select_for_update().get_or_create(user=locked_user)
 

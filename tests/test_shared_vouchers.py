@@ -81,9 +81,9 @@ def test_store_only_rejects_csa_specific_conditions_in_model(voucher):
 
 
 def test_csa_guest_cannot_request_coupon(db):
-    from memberships.purchases import create_csa_payment_quote
+    from memberships.purchases import AuthAccountInactive, create_csa_payment_quote
 
-    with pytest.raises(CouponError, match="coupon_authentication_required"):
+    with pytest.raises(AuthAccountInactive):
         create_csa_payment_quote(package_id=None, price_option_id=None, coupon_code="ANY")
 
 

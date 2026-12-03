@@ -13,6 +13,8 @@ from identity.models import AuditLog, IdentityEvent, User
 from members.models import MemberProfile
 from referrals.models import ReferralAccount
 
+pytestmark = pytest.mark.usefixtures("isolated_auth_rate_limits")
+
 PASSWORD = "StrongPassword12"
 NON_LOCAL_PHONES = [
     "84901234567",
@@ -29,15 +31,6 @@ NON_LOCAL_PHONES = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def isolated_auth_rate_limits():
-    from django.core.cache import cache
-
-    cache.clear()
-    yield
-    cache.clear()
-
-
 def signup_data(**overrides):
     return {
         "name": "New Member",
@@ -52,9 +45,7 @@ def signup_data(**overrides):
 @pytest.mark.django_db
 @pytest.mark.parametrize("path", ["/register", "/register/", "/accounts/signup/"])
 @pytest.mark.parametrize("email", ["", " New@EXAMPLE.COM "])
-def test_signup_aliases_create_pending_phone_identity_without_login(
-    client, mailoutbox, path, email
-):
+def test_signup_aliases_create_active_phone_identity_without_login(client, mailoutbox, path, email):
     response = client.post(
         path,
         signup_data(
@@ -71,10 +62,10 @@ def test_signup_aliases_create_pending_phone_identity_without_login(
     assert "_auth_user_id" not in client.session
     user = User.objects.get()
     assert user.login_phone_number == "+84901234567"
-    assert user.status == "pending_activation" and user.is_active
+    assert user.status == "active" and user.is_active
     assert not user.is_staff and not user.is_superuser and not user.groups.exists()
     assert user.check_password(PASSWORD)
-    assert not IdentityEvent.objects.filter(user=user).exists()
+    assert IdentityEvent.objects.filter(user=user, type="user.activated").count() == 1
     assert ReferralAccount.objects.filter(user=user).exists()
     if email:
         assert user.email == "new@example.com"
@@ -149,19 +140,18 @@ def test_form_accepts_a_domestic_vietnamese_landline():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("status", ["pending_activation", "active"])
 @pytest.mark.parametrize("login", ["0901234567", "member@example.com", " Member@EXAMPLE.com\t"])
-def test_phone_or_email_login_uses_status_not_email_verification(client, status, login):
+def test_active_phone_or_email_login_does_not_require_email_verification(client, login):
     user = User.objects.create_user(
         "member@example.com",
         PASSWORD,
         name="Member",
         login_phone_number="0901234567",
-        status=status,
+        status="active",
     )
     response = client.post("/login", {"login": login, "password": PASSWORD, "remember": True})
     assert response.status_code == 302
-    assert response.url == ("/account/complete" if status == "pending_activation" else "/account")
+    assert response.url == "/account"
     assert client.session.get("_auth_user_id") == str(user.pk)
     assert not client.session.get_expire_at_browser_close()
     assert AuditLog.objects.filter(user=user, action="auth.login").exists()
@@ -225,7 +215,7 @@ def test_phone_login_is_text_input_and_csrf_protected(client):
 
 
 @pytest.mark.django_db
-def test_signup_keeps_safe_continuation_until_pending_login(client):
+def test_signup_keeps_safe_continuation_until_login(client):
     next_url = "/oauth/authorize?client_id=public&screen_hint=signup&state=kept"
     response = client.post("/register", signup_data(next=next_url))
     assert response.status_code == 302
@@ -233,8 +223,9 @@ def test_signup_keeps_safe_continuation_until_pending_login(client):
     login = client.post(
         response.url, {"login": "0901234567", "password": PASSWORD, "next": next_url}
     )
-    assert login.status_code == 302 and login.url == "/account/complete"
-    assert client.session["nfv_login_next"] == next_url
+    expected = "/oauth/authorize?client_id=public&state=kept"
+    assert login.status_code == 302 and login.url == expected
+    assert "nfv_login_next" not in client.session
 
 
 @pytest.mark.django_db

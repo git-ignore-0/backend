@@ -127,17 +127,21 @@ def test_public_store_hides_non_public_products_and_inactive_ancestors():
 
 
 @pytest.mark.django_db
-def test_public_store_categories_include_only_usable_tree():
+@pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
+def test_public_store_categories_include_only_usable_tree(headers):
     client = APIClient()
     root = make_category("root", sort_order=2)
     branch = make_category("branch", parent=root, sort_order=1)
     leaf = make_category("leaf", parent=branch, sort_order=3)
     unused = make_category("unused", sort_order=0)
     make_product("tomato", leaf)
+    make_product("carrot", leaf)
 
-    response = client.get("/api/v1/public/store-categories?locale=en")
+    with CaptureQueriesContext(connection) as queries:
+        response = client.get("/api/v1/public/store-categories?locale=en", **headers)
 
     assert response.status_code == 200
+    assert len(queries) <= 4
     assert response.json() == {
         "data": [
             {

@@ -158,7 +158,9 @@ def test_same_delivery_date_rounds_allowed(active_user, monkeypatch):
         (datetime(2026, 11, 30, 17, tzinfo=UTC), date(2026, 12, 1)),
     ],
 )
-def test_migration_converts_vietnam_day_and_keeps_order_snapshot(instant, expected):
+def test_migration_converts_vietnam_day_and_keeps_order_snapshot(
+    instant, expected, empty_user_csa_schema_reverse
+):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 
@@ -170,7 +172,9 @@ def test_migration_converts_vietnam_day_and_keeps_order_snapshot(instant, expect
     ]
     try:
         executor.migrate(old_target)
-        apps = executor.loader.project_state(old_target).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         OldRound = apps.get_model("memberships", "CSARound")
         OldOrder = apps.get_model("commerce", "StoreOrder")
         import uuid
@@ -207,7 +211,9 @@ def test_migration_converts_vietnam_day_and_keeps_order_snapshot(instant, expect
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("conflict", ["closes_at", "cutoff", "reopen"])
-def test_migration_refuses_to_shorten_existing_same_day_deadlines(conflict):
+def test_migration_refuses_to_shorten_existing_same_day_deadlines(
+    conflict, empty_user_csa_schema_reverse
+):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 
@@ -220,7 +226,9 @@ def test_migration_refuses_to_shorten_existing_same_day_deadlines(conflict):
     old_round = None
     try:
         executor.migrate(old_target)
-        apps = executor.loader.project_state(old_target).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         OldRound = apps.get_model("memberships", "CSARound")
         values = {
             "sequence": 1,
@@ -241,7 +249,10 @@ def test_migration_refuses_to_shorten_existing_same_day_deadlines(conflict):
             Customer = apps.get_model("memberships", "CSACustomer")
             Membership = apps.get_model("memberships", "Membership")
             # Use existing domain fixture setup in a dedicated isolated old-schema test.
-            customer = Customer.objects.create(name="Legacy", phone_e164="+84912345678")
+            user = apps.get_model("identity", "User").objects.create(
+                name="Legacy", status="active", is_active=True, password="!"
+            )
+            customer = Customer.objects.create(user=user, name="Legacy", phone_e164="+84912345678")
             package = apps.get_model("memberships", "MembershipPackage").objects.create(
                 name="Legacy",
                 quota_policy="expire",

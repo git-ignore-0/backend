@@ -5,7 +5,6 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
 from memberships.models import (
-    CSACustomer,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
     Membership,
@@ -20,6 +19,7 @@ from memberships.purchases import (
     create_csa_purchase_request,
     update_membership_payment_settings,
 )
+from tests.csa_user_helpers import make_csa_user
 
 TEST_BANK = {
     "bin": "970436",
@@ -60,15 +60,13 @@ def payment_settings():
     )
 
 
-def create_request(package, option, *, phone="0912345678"):
+def create_request(package, option, *, phone="0912345678", user=None):
+    if user is None:
+        user = make_csa_user(phone=phone, address="123 Đường Vườn Rau")
     return create_csa_purchase_request(
+        user=user,
         package_id=package.pk,
         price_option_id=option.pk,
-        phone=phone,
-        name="Nguyễn Văn An",
-        province_code="66",
-        ward_code="22015",
-        address="123 Đường Vườn Rau",
     )
 
 
@@ -77,7 +75,6 @@ def test_create_purchase_request_normalizes_phone_and_captures_required_snapshot
     package_and_option, payment_settings
 ):
     package, option = package_and_option
-    customer_count = CSACustomer.objects.count()
     membership_count = Membership.objects.count()
 
     purchase = create_request(package, option)
@@ -104,9 +101,7 @@ def test_create_purchase_request_normalizes_phone_and_captures_required_snapshot
     assert purchase.terms_acceptance_method == "online"
     assert purchase.status == CSAPurchaseRequestStatus.PENDING
     assert purchase.open_slot is True
-    assert purchase.customer is None
     assert purchase.membership is None
-    assert CSACustomer.objects.count() == customer_count
     assert Membership.objects.count() == membership_count
 
 
@@ -169,25 +164,25 @@ def test_snapshots_do_not_change_with_package_or_price_updates(
 
 
 @pytest.mark.django_db
-def test_only_one_open_purchase_request_is_allowed_per_normalized_phone(
+def test_only_one_open_purchase_request_is_allowed_per_original_user(
     package_and_option, payment_settings
 ):
     package, option = package_and_option
-    create_request(package, option, phone="0912345678")
+    previous = create_request(package, option)
 
     with pytest.raises(PurchaseRequestConflict):
-        create_request(package, option, phone="+84912345678")
+        create_request(package, option, user=previous.user)
 
 
 @pytest.mark.django_db
-def test_payment_confirmed_request_still_blocks_same_phone(package_and_option, payment_settings):
+def test_payment_confirmed_request_still_blocks_same_user(package_and_option, payment_settings):
     package, option = package_and_option
     purchase = create_request(package, option)
     purchase.status = CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
     purchase.save(update_fields=["status", "updated_at"])
 
     with pytest.raises(PurchaseRequestConflict):
-        create_request(package, option, phone="84912345678")
+        create_request(package, option, user=purchase.user)
 
 
 @pytest.mark.parametrize(
@@ -195,7 +190,7 @@ def test_payment_confirmed_request_still_blocks_same_phone(package_and_option, p
     [CSAPurchaseRequestStatus.APPROVED, CSAPurchaseRequestStatus.REJECTED],
 )
 @pytest.mark.django_db
-def test_terminal_request_allows_a_new_request_for_same_phone(
+def test_terminal_request_allows_a_new_request_for_same_user(
     terminal_status, package_and_option, payment_settings
 ):
     package, option = package_and_option
@@ -203,7 +198,7 @@ def test_terminal_request_allows_a_new_request_for_same_phone(
     previous.status = terminal_status
     previous.save(update_fields=["status", "updated_at"])
 
-    current = create_request(package, option, phone="+84912345678")
+    current = create_request(package, option, user=previous.user)
 
     previous.refresh_from_db()
     assert previous.open_slot is None
@@ -272,3 +267,34 @@ def test_payment_settings_validate_vietqr_bank_and_account_number(overrides, err
         MembershipPaymentSettings(**values).full_clean()
 
     assert error_field in caught.value.message_dict
+
+
+@pytest.mark.django_db
+def test_payment_confirmation_requires_the_exact_original_purchaser(
+    package_and_option, payment_settings
+):
+    from memberships.purchases import PurchaseConfirmationDenied, confirm_csa_purchase_payment
+
+    package, option = package_and_option
+    item = create_request(package, option)
+    another_user = make_csa_user(phone="0987654321")
+    with pytest.raises(PurchaseConfirmationDenied):
+        confirm_csa_purchase_payment(request_id=item.pk, user=another_user)
+    item.refresh_from_db()
+    assert item.status == CSAPurchaseRequestStatus.PENDING
+    assert (
+        confirm_csa_purchase_payment(request_id=item.pk, user=item.user).status
+        == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "field", ["name", "phone", "province_code", "ward_code", "address", "email"]
+)
+def test_purchase_service_rejects_retired_identity_arguments(field, active_user):
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        create_csa_purchase_request(
+            user=active_user, package_id=None, price_option_id=None, **{field: "obsolete"}
+        )
+    assert not CSAPurchaseRequest.objects.exists()

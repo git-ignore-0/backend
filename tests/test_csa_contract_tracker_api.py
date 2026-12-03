@@ -28,11 +28,12 @@ from memberships.models import (
 )
 from memberships.purchases import (
     approve_csa_purchase_request,
-    create_public_csa_purchase_request,
+    create_csa_purchase_request,
     reject_csa_purchase_request,
 )
 from memberships.services import revoke_membership
 from memberships.tracker import TRACKER_COOKIE_NAME
+from tests.csa_helpers import create_csa_user
 
 LOOKUP_URL = "/api/v1/public/csa-contract-tracker/lookup"
 CONTRACT_URL = "/api/v1/public/csa-contract-tracker/contract"
@@ -72,7 +73,7 @@ def package_and_option():
         unit_label_en="kg",
     )
     package = MembershipPackage.objects.create(
-        name="Guest CSA package",
+        name="Tracked CSA package",
         description="Seasonal vegetables",
         quota_policy=QuotaPolicy.ROLLOVER,
     )
@@ -101,14 +102,11 @@ def request_factory(package_and_option, payment_settings):
     package, option = package_and_option
 
     def create(*, phone="0912345678", status=CSAPurchaseRequestStatus.PENDING):
-        item, _guest_token = create_public_csa_purchase_request(
+        user = create_csa_user(name="Tracked buyer", phone=phone, address="12 Orchard Road")
+        item = create_csa_purchase_request(
             package_id=package.pk,
             price_option_id=option.pk,
-            name="Guest customer",
-            phone=phone,
-            province_code="66",
-            ward_code="22015",
-            address="12 Orchard Road",
+            user=user,
         )
         if status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED:
             item.status = status
@@ -173,7 +171,8 @@ def test_lookup_normalizes_phone_and_creates_private_short_lived_cookie(
     assert item.request_code not in cookie.value
     assert item.phone_e164 not in cookie.value
     assert str(item.pk) not in cookie.value
-    assert item.guest_token_hash not in cookie.value
+    assert not hasattr(item, "guest_token_hash")
+    assert str(item.user_id) not in cookie.value
     session = CSATrackerSession.objects.get()
     assert session.token_hash != cookie.value
     assert item.phone_e164 not in session.token_hash

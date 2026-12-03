@@ -33,8 +33,8 @@ class AdminAccountAPIView(APIView):
 
     def finalize_response(self, request, response, *args, **kwargs):
         response = super().finalize_response(request, response, *args, **kwargs)
-        if request.method == "POST":
-            response["Cache-Control"] = "private, no-store"
+        response["Cache-Control"] = "private, no-store"
+        response["Pragma"] = "no-cache"
         return response
 
     def handle_exception(self, exc):
@@ -67,6 +67,7 @@ def create_admin_user(request):
         email=fields.get("email"),
         password=fields["password1"],
         locale=fields.get("locale"),
+        note=fields.get("note", ""),
     )
     return Response({"data": AccountSummarySerializer(user).data}, status=status.HTTP_201_CREATED)
 

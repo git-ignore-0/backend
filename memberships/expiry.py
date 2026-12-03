@@ -41,7 +41,6 @@ def _expire_locked_request(item: CSAPurchaseRequest, *, now) -> bool:
     item.status = CSAPurchaseRequestStatus.EXPIRED
     item.expired_at = now
     item.expired_reason = EXPIRED_REASON
-    item.customer = None
     item.membership = None
     item.approved_at = None
     item.approved_by = None
@@ -53,7 +52,6 @@ def _expire_locked_request(item: CSAPurchaseRequest, *, now) -> bool:
             "status",
             "expired_at",
             "expired_reason",
-            "customer",
             "membership",
             "approved_at",
             "approved_by",

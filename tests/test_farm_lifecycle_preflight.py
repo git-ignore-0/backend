@@ -9,6 +9,7 @@ from django.core.management.base import CommandError
 from django.db import connection
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.recorder import MigrationRecorder
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from commerce.models import (
@@ -27,6 +28,7 @@ from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
+from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
 
 pytestmark = pytest.mark.django_db
 
@@ -44,7 +46,7 @@ def _place_guest_order(product):
 def test_preflight_accepts_historical_terminal_allocation_and_zero_weekly_archive(
     active_user, store_product, payment_settings
 ):
-    from farms.migrations._lifecycle_preflight import validate_lifecycle_preflight
+    from farms.preflight import validate_lifecycle_preflight
 
     batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
     order = _place_guest_order(store_product)
@@ -71,7 +73,7 @@ def test_preflight_accepts_historical_terminal_allocation_and_zero_weekly_archiv
 def test_preflight_reports_expired_source_coverage_deficit_without_repair(
     store_product, payment_settings
 ):
-    from farms.migrations._lifecycle_preflight import (
+    from farms.preflight import (
         FarmProductLifecyclePreflightError,
         validate_lifecycle_preflight,
     )
@@ -94,7 +96,7 @@ def test_preflight_reports_expired_source_coverage_deficit_without_repair(
 def test_preflight_rejects_quantity_overrestock_without_mutating_ledger(
     active_user, store_product, payment_settings
 ):
-    from farms.migrations._lifecycle_preflight import (
+    from farms.preflight import (
         FarmProductLifecyclePreflightError,
         validate_lifecycle_preflight,
     )
@@ -124,7 +126,7 @@ def test_preflight_rejects_quantity_overrestock_without_mutating_ledger(
 
 
 def test_preflight_rejects_an_unrecorded_legacy_schema_migration():
-    from farms.migrations._lifecycle_preflight import (
+    from farms.preflight import (
         FarmProductLifecyclePreflightError,
         validate_lifecycle_preflight,
     )
@@ -160,7 +162,7 @@ def test_preflight_command_requires_schema_matching_recorded_lifecycle_stage():
 def test_preflight_aggregates_live_store_reservation_and_csa_hold_at_same_clock(
     active_user, store_product, inventory, membership, payment_settings
 ):
-    from farms.migrations._lifecycle_preflight import (
+    from farms.preflight import (
         FarmProductLifecyclePreflightError,
         validate_lifecycle_preflight,
     )
@@ -181,3 +183,34 @@ def test_preflight_aggregates_live_store_reservation_and_csa_hold_at_same_clock(
     validate_lifecycle_preflight(apps, connection)
     assert order.lines.get().stock_reservations.get().released_at is None
     assert selection.stock_holds.get().quantity == 10
+
+
+def test_current_preflight_checks_exact_user_quota_owner_without_writes(
+    active_user, store_product, inventory, membership, zero_shipping_fee
+):
+    from commerce.models import ShippingAddress
+    from farms.preflight import FarmProductLifecyclePreflightError, validate_lifecycle_preflight
+    from identity.models import User
+    from tests.test_farm_lifecycle_approval import _place_order
+    from tests.test_store_orders import quota_checkout_payload
+
+    order = _place_order(
+        quota_checkout_payload(
+            store_product,
+            ShippingAddress.objects.get(user=active_user),
+            quantity=1,
+            expected_available=20,
+        ),
+        buyer=active_user,
+    )
+    with CaptureQueriesContext(connection) as queries:
+        validate_lifecycle_preflight(apps, connection)
+    assert not any(
+        query["sql"].lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        for query in queries
+    )
+    other = User.objects.create_user(name="Different owner", email="different-owner@example.com")
+    StoreOrder.objects.filter(pk=order.pk).update(buyer_user=other)
+    with pytest.raises(FarmProductLifecyclePreflightError, match="store_quota_reservation_scope"):
+        validate_lifecycle_preflight(apps, connection)
+    assert StoreOrder.objects.get(pk=order.pk).buyer_user_id == other.pk

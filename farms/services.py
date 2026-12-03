@@ -17,6 +17,7 @@ from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from commerce.contract import require_weight_contract
 from commerce.models import (
     Product,
     ProductStatus,
@@ -24,6 +25,7 @@ from commerce.models import (
     StoreStockAllocation,
     StoreStockMovement,
 )
+from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.services import schedule_store_revalidation
 from content.creation_receipts import (
     CreationIdempotencyConflict,
@@ -56,6 +58,40 @@ class FarmConflict(ValueError):
         self.code = code
         self.context = context or {}
         super().__init__(code)
+
+
+def validate_supply_sale_mode(product, *, sale_mode, contract_version, quantity_command=True):
+    require_weight_contract(product.sale_mode, contract_version)
+    if contract_version == 2 and quantity_command and sale_mode is None:
+        raise ValidationError({"sale_mode": "This field is required."})
+    if sale_mode is not None and sale_mode != product.sale_mode:
+        raise FarmConflict("product_identity_changed")
+
+
+def supply_fingerprint_items(items):
+    # Explicit UNIT and the original implicit UNIT are the same command.
+    return sorted(
+        (
+            {key: value for key, value in item.items() if key != "sale_mode"}
+            if item.get("sale_mode") == SaleMode.UNIT
+            else item
+            for item in items
+        ),
+        key=lambda item: str(item["product_id"]),
+    )
+
+
+def require_farm_receipt_contract(receipt, contract_version):
+    mode = (receipt.resource_scope or {}).get("sale_mode", SaleMode.UNIT)
+    require_weight_contract(mode, contract_version)
+
+
+def _save_bulk_farm_receipt(receipt, *, farm_id, item_count, products):
+    receipt.resource_id = farm_id
+    receipt.created_count = item_count
+    if any(product.sale_mode == SaleMode.WEIGHT for product in products.values()):
+        receipt.resource_scope = {"sale_mode": SaleMode.WEIGHT}
+    receipt.save(update_fields=["resource_id", "created_count", "resource_scope"])
 
 
 def _batch_total(rows, expression):
@@ -141,7 +177,9 @@ def farm_product_queryset(*, today=None):
 
 def stock_batch_queryset():
     net_sold = batch_net_sold()
-    return FarmProductStockBatch.objects.select_related("farm_product__farm").annotate(
+    return FarmProductStockBatch.objects.select_related(
+        "farm_product__farm", "farm_product__product"
+    ).annotate(
         net_sold_quantity=Greatest(Value(0), net_sold, output_field=BigIntegerField()),
         remaining_quantity=batch_remaining_units(net_sold),
     )
@@ -429,13 +467,14 @@ def _validate_stock_batch_values(*, start_date, end_date, quantity_units, today=
         errors["end_date"] = "End date must not precede start date."
     elif end_date < current_date:
         errors["end_date"] = "An expired stock batch cannot be saved."
-    if quantity_units <= 0:
-        errors["quantity_units"] = "Quantity must be positive."
+    if type(quantity_units) is not int or not 1 <= quantity_units <= MAX_BASE_QUANTITY:
+        errors["quantity_units"] = f"Quantity must be an integer from 1 to {MAX_BASE_QUANTITY}."
     if errors:
         raise ValidationError(errors)
 
 
 def _batch_created(*, source, actor, data, revalidate=True):
+    # The model snapshots the locked Product already attached to this source.
     batch = FarmProductStockBatch.objects.create(
         farm_product=source, supply_generation=source.supply_generation, **data
     )
@@ -478,7 +517,7 @@ def _require_source_revision(source, expected_link_id, expected_version):
         raise FarmConflict("farm_product_version_conflict")
 
 
-def farm_product_removal_blocker(source, *, now=None):
+def farm_product_removal_blocker(source, *, now=None, contract_version=1):
     from commerce.inventory import inventory_capacity, inventory_wire_quantity
     from commerce.models import StoreOrderStatus
 
@@ -514,15 +553,20 @@ def farm_product_removal_blocker(source, *, now=None):
             "required_units": inventory_wire_quantity(required),
             "remaining_units": inventory_wire_quantity(remaining),
             "shortfall_units": inventory_wire_quantity(required - remaining),
+            **({"sale_mode": source.product.sale_mode} if contract_version == 2 else {}),
         },
     )
 
 
-def _validate_source_removal(source, *, expected_link_id, expected_version, decision_at):
+def _validate_source_removal(
+    source, *, expected_link_id, expected_version, decision_at, contract_version
+):
     _require_source_revision(source, expected_link_id, expected_version)
     if source.removed_at is not None:
         raise FarmConflict("farm_product_removed")
-    if blocker := farm_product_removal_blocker(source, now=decision_at):
+    if blocker := farm_product_removal_blocker(
+        source, now=decision_at, contract_version=contract_version
+    ):
         raise blocker
 
 
@@ -546,14 +590,18 @@ def _source_removal_audit_context(source):
 
 
 @transaction.atomic
-def remove_farm_product(*, farm_id, product_id, expected_link_id, expected_version, actor):
+def remove_farm_product(
+    *, farm_id, product_id, expected_link_id, expected_version, actor, contract_version=1
+):
     source = _locked_supply(farm_id, product_id)
+    require_weight_contract(source.product.sale_mode, contract_version)
     decision_at = timezone.now()
     _validate_source_removal(
         source,
         expected_link_id=expected_link_id,
         expected_version=expected_version,
         decision_at=decision_at,
+        contract_version=contract_version,
     )
     _mark_source_removed(source, actor=actor, decision_at=decision_at)
     source.save(update_fields=FARM_PRODUCT_REMOVE_FIELDS)
@@ -604,6 +652,7 @@ def readd_farm_product(
     actor,
     idempotency_key,
     authorize_write=None,
+    contract_version=1,
 ):
     action = AdminCreationReceipt.Action.FARM_PRODUCT_READD
     scope = {"farm_id": str(farm_id), "product_id": str(product_id)}
@@ -630,6 +679,7 @@ def readd_farm_product(
         raise FarmProduct.DoesNotExist from error
     if authorize_write is not None:
         authorize_write()
+    require_weight_contract(product.sale_mode, contract_version)
     _validate_farm_product_readd(source, expected_link_id, expected_version)
     _restore_removed_farm_product(source, now=timezone.now())
     source.save(update_fields=FARM_PRODUCT_READD_FIELDS)
@@ -640,7 +690,10 @@ def readd_farm_product(
         context={**scope, "supply_generation": source.supply_generation},
     )
     receipt.resource_id = source.pk
-    receipt.resource_scope = scope
+    receipt.resource_scope = {
+        **scope,
+        **({"sale_mode": SaleMode.WEIGHT} if product.sale_mode == SaleMode.WEIGHT else {}),
+    }
     receipt.save(update_fields=["resource_id", "resource_scope"])
     schedule_store_revalidation(slugs=[product.slug])
     return receipt, True
@@ -666,15 +719,21 @@ def _write_stock_batch_for_source(*, source, actor, data, revalidate=True):
 
 
 @transaction.atomic
-def create_stock_batch(*, farm_id, product_id, expected_link_id, expected_version, actor, data):
+def create_stock_batch(
+    *, farm_id, product_id, expected_link_id, expected_version, actor, data, contract_version=1
+):
     source = _locked_supply(farm_id, product_id)
+    values = dict(data)
+    validate_supply_sale_mode(
+        source.product, sale_mode=values.pop("sale_mode", None), contract_version=contract_version
+    )
     _validate_stock_batch_creation(
         source=source,
         expected_link_id=expected_link_id,
         expected_version=expected_version,
-        data=data,
+        data=values,
     )
-    return _write_stock_batch_for_source(source=source, actor=actor, data=data)
+    return _write_stock_batch_for_source(source=source, actor=actor, data=values)
 
 
 def _lock_stock_products(product_ids):
@@ -693,15 +752,20 @@ def _lock_farm_stock_sources(farm_id, product_ids):
     }
 
 
-def _matching_farm_receipt(actor, action, key, fingerprint):
+def _matching_farm_receipt(actor, action, key, fingerprint, *, farm_id=None, contract_version=1):
     receipt = find_creation_receipt(actor=actor, action=action, key=key)
-    if receipt is not None and receipt.request_fingerprint != fingerprint:
-        raise CreationIdempotencyConflict
+    if receipt is not None:
+        if farm_id is not None and receipt.resource_id == farm_id:
+            require_farm_receipt_contract(receipt, contract_version)
+        if receipt.request_fingerprint != fingerprint:
+            raise CreationIdempotencyConflict
     return receipt
 
 
 @transaction.atomic
-def remove_farm_products_bulk(*, farm_id, actor, idempotency_key, items, authorize_write=None):
+def remove_farm_products_bulk(
+    *, farm_id, actor, idempotency_key, items, authorize_write=None, contract_version=1
+):
     """Remove a set of distinct Product sources through one immutable intent."""
     action = AdminCreationReceipt.Action.REMOVE_FARM_PRODUCTS
     fingerprint = creation_fingerprint(
@@ -732,6 +796,8 @@ def remove_farm_products_bulk(*, farm_id, actor, idempotency_key, items, authori
         context = {"item_index": index, "product_id": str(product_id)}
         if source is None or product_id not in products:
             raise FarmConflict("farm_product_changed", context=context)
+        source.product = products[product_id]
+        require_weight_contract(source.product.sale_mode, contract_version)
         try:
             # There is at most one selected source per Product. Its capacity guard
             # reads only that Product, so another selected source cannot affect it.
@@ -740,6 +806,7 @@ def remove_farm_products_bulk(*, farm_id, actor, idempotency_key, items, authori
                 expected_link_id=item["expected_link_id"],
                 expected_version=item["expected_version"],
                 decision_at=decision_at,
+                contract_version=contract_version,
             )
         except FarmConflict as error:
             raise FarmConflict(
@@ -767,9 +834,7 @@ def remove_farm_products_bulk(*, farm_id, actor, idempotency_key, items, authori
             for source in sources.values()
         ]
     )
-    receipt.resource_id = farm.pk
-    receipt.created_count = len(items)
-    receipt.save(update_fields=["resource_id", "created_count"])
+    _save_bulk_farm_receipt(receipt, farm_id=farm.pk, item_count=len(items), products=products)
     schedule_store_revalidation(slugs=[product.slug for product in products.values()])
     return receipt, True
 
@@ -788,7 +853,14 @@ def _reject_existing_link(source, *, index):
 
 @transaction.atomic
 def link_farm_products(
-    *, farm_id, actor, idempotency_key, product_ids=None, items=None, authorize_write=None
+    *,
+    farm_id,
+    actor,
+    idempotency_key,
+    product_ids=None,
+    items=None,
+    authorize_write=None,
+    contract_version=1,
 ):
     action = AdminCreationReceipt.Action.FARM_PRODUCT_LINKS
     if items is None:
@@ -825,6 +897,7 @@ def link_farm_products(
         context = {"item_index": index, "product_id": str(product_id)}
         if product is None:
             raise FarmConflict("not_found", context=context)
+        require_weight_contract(product.sale_mode, contract_version)
         source = existing.get(product_id)
         if expected_source is None:
             if product.status != ProductStatus.ACTIVE:
@@ -887,15 +960,15 @@ def link_farm_products(
             for source in sources
         ]
     )
-    receipt.resource_id = farm.pk
-    receipt.created_count = len(items)
-    receipt.save(update_fields=["resource_id", "created_count"])
+    _save_bulk_farm_receipt(receipt, farm_id=farm.pk, item_count=len(items), products=products)
     schedule_store_revalidation(slugs=[product.slug for product in products.values()])
     return receipt, True
 
 
 @transaction.atomic
-def create_stock_batches_bulk(*, farm_id, actor, idempotency_key, start_date, end_date, items):
+def create_stock_batches_bulk(
+    *, farm_id, actor, idempotency_key, start_date, end_date, items, contract_version=1
+):
     """Commit one intent, or replay its immutable receipt before state/date guards.
 
     Inputs are typed, schema-validated commands (like single-create). Product
@@ -908,19 +981,39 @@ def create_stock_batches_bulk(*, farm_id, actor, idempotency_key, start_date, en
             "farm_id": farm_id,
             "start_date": start_date,
             "end_date": end_date,
-            "items": sorted(items, key=lambda item: str(item["product_id"])),
+            "items": supply_fingerprint_items(items),
         }
     )
-    if receipt := _matching_farm_receipt(actor, action, idempotency_key, fingerprint):
+    if receipt := _matching_farm_receipt(
+        actor,
+        action,
+        idempotency_key,
+        fingerprint,
+        farm_id=farm_id,
+        contract_version=contract_version,
+    ):
         return receipt, False
 
     product_ids = [item["product_id"] for item in items]
     products = _lock_stock_products(product_ids)
     # Recheck under the unique key after waiting for Products or another receipt.
     # Nothing acquires Products after claiming this bulk action's receipt.
-    receipt, created = claim_creation_receipt(
-        actor=actor, action=action, key=idempotency_key, fingerprint=fingerprint
-    )
+    try:
+        receipt, created = claim_creation_receipt(
+            actor=actor, action=action, key=idempotency_key, fingerprint=fingerprint
+        )
+    except CreationIdempotencyConflict:
+        if contract_version == 1:
+            # A WEIGHT receipt may have committed while the legacy request waited.
+            _matching_farm_receipt(
+                actor,
+                action,
+                idempotency_key,
+                fingerprint,
+                farm_id=farm_id,
+                contract_version=contract_version,
+            )
+        raise
     if not created:
         return receipt, False
     sources = _lock_farm_stock_sources(farm_id, product_ids)
@@ -936,6 +1029,11 @@ def create_stock_batches_bulk(*, farm_id, actor, idempotency_key, start_date, en
                 raise FarmConflict("farm_product_changed")
             source.farm = farm
             source.product = products[product_id]
+            validate_supply_sale_mode(
+                source.product,
+                sale_mode=item.get("sale_mode"),
+                contract_version=contract_version,
+            )
             data = {
                 "start_date": start_date,
                 "end_date": end_date,
@@ -951,11 +1049,13 @@ def create_stock_batches_bulk(*, farm_id, actor, idempotency_key, start_date, en
             validated.append((source, data))
         except FarmConflict as error:
             raise FarmConflict(error.code, context={**error.context, **context}) from error
+        except ValidationError as error:
+            if set(error.detail) <= {"start_date", "end_date"}:
+                raise
+            raise ValidationError({"items": {str(index): error.detail}}) from error
     for source, data in validated:
         _write_stock_batch_for_source(source=source, actor=actor, data=data, revalidate=False)
-    receipt.resource_id = farm.pk
-    receipt.created_count = len(items)
-    receipt.save(update_fields=["resource_id", "created_count"])
+    _save_bulk_farm_receipt(receipt, farm_id=farm.pk, item_count=len(items), products=products)
     schedule_store_revalidation(slugs=[product.slug for product in products.values()])
     return receipt, True
 
@@ -979,8 +1079,17 @@ def _locked_current_batch(source, batch_id, expected_version):
 
 
 @transaction.atomic
-def update_stock_batch(*, farm_id, product_id, batch_id, actor, expected_version, data):
+def update_stock_batch(
+    *, farm_id, product_id, batch_id, actor, expected_version, data, contract_version=1
+):
     source = _locked_supply(farm_id, product_id)
+    values = dict(data)
+    validate_supply_sale_mode(
+        source.product,
+        sale_mode=values.pop("sale_mode", None),
+        contract_version=contract_version,
+        quantity_command="quantity_units" in values,
+    )
     batch = _locked_current_batch(source, batch_id, expected_version)
     decision_at = timezone.now()
     today = timezone.localdate(decision_at)
@@ -989,7 +1098,6 @@ def update_stock_batch(*, farm_id, product_id, batch_id, actor, expected_version
         raise FarmConflict("stock_batch_cancelled")
     if status == "expired":
         raise FarmConflict("stock_batch_expired")
-    values = dict(data)
     if status == "active" and "start_date" in values and values["start_date"] != batch.start_date:
         raise FarmConflict("stock_batch_start_locked")
     start_date = values.get("start_date", batch.start_date)
@@ -1018,16 +1126,18 @@ def update_stock_batch(*, farm_id, product_id, batch_id, actor, expected_version
             now=decision_at,
         )
     except StoreOrderError as error:
-        raise FarmConflict(error.code) from error
+        context = {"sale_mode": source.product.sale_mode} if contract_version == 2 else None
+        raise FarmConflict(error.code, context=context) from error
     before = {
         "start_date": batch.start_date.isoformat(),
         "end_date": batch.end_date.isoformat(),
         "quantity_units": batch.quantity_units,
     }
-    for field, value in values.items():
-        setattr(batch, field, value)
+    batch.start_date = start_date
+    batch.end_date = end_date
+    batch.quantity_units = quantity_units
     batch.version += 1
-    batch.save()
+    batch.save(update_fields=["start_date", "end_date", "quantity_units", "version", "updated_at"])
     audit(
         actor=actor,
         action="farm.stock_batch.update",
@@ -1039,8 +1149,11 @@ def update_stock_batch(*, farm_id, product_id, batch_id, actor, expected_version
 
 
 @transaction.atomic
-def cancel_stock_batch(*, farm_id, product_id, batch_id, actor, expected_version):
+def cancel_stock_batch(
+    *, farm_id, product_id, batch_id, actor, expected_version, contract_version=1
+):
     source = _locked_supply(farm_id, product_id)
+    require_weight_contract(source.product.sale_mode, contract_version)
     batch = _locked_current_batch(source, batch_id, expected_version)
     decision_at = timezone.now()
     status = stock_batch_status(batch, today=timezone.localdate(decision_at))
@@ -1053,7 +1166,8 @@ def cancel_stock_batch(*, farm_id, product_id, batch_id, actor, expected_version
     try:
         ensure_batch_change_preserves_reservations(batch, cancelling=True, now=decision_at)
     except StoreOrderError as error:
-        raise FarmConflict(error.code) from error
+        context = {"sale_mode": source.product.sale_mode} if contract_version == 2 else None
+        raise FarmConflict(error.code, context=context) from error
     batch.cancelled_at = decision_at
     batch.cancelled_by = actor
     batch.version += 1

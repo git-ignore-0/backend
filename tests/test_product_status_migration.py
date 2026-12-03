@@ -4,25 +4,23 @@ import pytest
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 
-from commerce.models import CatalogTreeLock, Category, Product
+from commerce.models import Category, Product
 from farms.models import LegacyFarmWeeklySupply
-from tests.test_csa_rounds import context as context
-from tests.test_csa_rounds import save
-from tests.test_store_orders import approve_review_order, create_review_quota_checkout
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
-from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
 
 
 @pytest.mark.django_db(transaction=True)
-def test_product_status_backfill_preserves_legacy_draft_stock_and_projects_old_flags():
+def test_product_status_backfill_preserves_legacy_draft_stock_and_projects_old_flags(
+    empty_user_csa_schema_reverse,
+):
     before = ("commerce", "0012_product_status_expand")
     after = ("commerce", "0014_product_status_required")
     farms_node = ("farms", "0004_repair_missing_legacy_supply_table")
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
-        executor.migrate([before])
+        executor.migrate([before, farms_node])
         apps = executor.loader.project_state([before, farms_node]).apps
         product_model = apps.get_model("commerce", "Product")
         category = apps.get_model("commerce", "Category").objects.create(slug="migration")
@@ -132,7 +130,9 @@ def test_product_rejects_invalid_status_or_drift_between_status_and_legacy_flags
 
 
 @pytest.mark.django_db(transaction=True)
-def test_status_constraint_migration_reports_mismatches_without_rewriting_rows():
+def test_status_constraint_migration_reports_mismatches_without_rewriting_rows(
+    empty_user_csa_schema_reverse,
+):
     before = ("commerce", "0014_product_status_required")
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
@@ -165,48 +165,65 @@ def test_status_constraint_migration_reports_mismatches_without_rewriting_rows()
 
 @pytest.mark.django_db(transaction=True)
 def test_status_schema_roundtrip_preserves_order_and_csa_history(
-    context, zero_shipping_fee, access_token
+    active_user,
+    store_product,
+    supported_area,
+    empty_user_csa_schema_reverse,
 ):
-    actor, product, _, _, _ = context
-    CatalogTreeLock.objects.get_or_create(pk=1)
-    checkout = create_review_quota_checkout(actor, access_token, product)
-    approve_review_order(checkout, actor)
-    save(context, quantity=2)
-    LegacyFarmWeeklySupply.objects.create(
-        farm_product=product.farm_offers.get(), week_start=date(2026, 1, 5), quantity_units=9
+    from tests.historical_csa_helpers import (
+        legacy_membership,
+        legacy_selection,
+        legacy_store_history,
     )
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    models = (
-        ("commerce", "StoreOrder"),
-        ("commerce", "StoreOrderLine"),
-        ("commerce", "StoreStockReservation"),
-        ("commerce", "StoreQuotaReservation"),
-        ("commerce", "StoreStockAllocation"),
-        ("commerce", "StoreStockMovement"),
-        ("farms", "FarmProductStockBatch"),
-        ("farms", "LegacyFarmWeeklySupply"),
-        ("memberships", "CSASelection"),
-        ("memberships", "CSASelectionLine"),
-        ("memberships", "CSAStockHold"),
-        ("memberships", "CSAQuotaHold"),
-        ("memberships", "CSASelectionEvent"),
-    )
-
-    def history():
-        apps = MigrationExecutor(connection).loader.project_state(latest).apps
-        return {
-            f"{app}.{model}": list(apps.get_model(app, model).objects.order_by("pk").values())
-            for app, model in models
-        }
-
-    original = history()
-    assert all(original.values())
-    store_holds = "commerce.StoreStockReservation"
-    assert all(row["farm_id"] is not None for row in original[store_holds])
     try:
-        executor.migrate([("commerce", "0012_product_status_expand")])
+        # Establish old ownership before inserting any retained CSA data.
+        executor.migrate([("memberships", "0045_farm_stock_assignment")])
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
+        product = store_product
+        membership, quota = legacy_membership(apps, user=active_user, product=product)
+        legacy_store_history(apps, user=active_user, product=product, quota=quota)
+        legacy_selection(apps, membership=membership, quota=quota, product=product)
+        LegacyFarmWeeklySupply.objects.create(
+            farm_product=product.farm_offers.get(), week_start=date(2026, 1, 5), quantity_units=9
+        )
+
+        models = (
+            ("commerce", "StoreOrder"),
+            ("commerce", "StoreOrderLine"),
+            ("commerce", "StoreStockReservation"),
+            ("commerce", "StoreQuotaReservation"),
+            ("commerce", "StoreStockAllocation"),
+            ("commerce", "StoreStockMovement"),
+            ("farms", "FarmProductStockBatch"),
+            ("farms", "LegacyFarmWeeklySupply"),
+            ("memberships", "CSASelection"),
+            ("memberships", "CSASelectionLine"),
+            ("memberships", "CSAStockHold"),
+            ("memberships", "CSAQuotaHold"),
+            ("memberships", "CSASelectionEvent"),
+        )
+
+        def history():
+            apps = (
+                MigrationExecutor(connection)
+                ._create_project_state(with_applied_migrations=True)
+                .apps
+            )
+            return {
+                f"{app}.{model}": list(apps.get_model(app, model).objects.order_by("pk").values())
+                for app, model in models
+            }
+
+        original = history()
+        assert all(original.values())
+        store_holds = "commerce.StoreStockReservation"
+        assert all(row["farm_id"] is not None for row in original[store_holds])
+        MigrationExecutor(connection).migrate([("commerce", "0012_product_status_expand")])
         MigrationExecutor(connection).migrate(latest)
         product.refresh_from_db()
         assert (product.sku, product.status, product.is_active, product.is_published) == (
@@ -222,5 +239,8 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
             store_holds: [{**row, "farm_id": None} for row in original[store_holds]],
         }
         assert history() == expected
+        from memberships.models import Membership
+
+        assert Membership.objects.get(pk=membership.pk).user_id == active_user.pk
     finally:
         MigrationExecutor(connection).migrate(latest)

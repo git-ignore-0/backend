@@ -272,14 +272,17 @@ def test_mysql_farm_deletion_and_store_approval_serialize(
     source = store_product.farm_offers.get()
     farm_id = source.farm_id
     batch_id = source.stock_batches.get().pk
-    # Pending Store reservations belong to the Product. Alternate stock lets
-    # the Farm retire its last source without stranding the pending order.
-    alternate_supply(store_product, active_user, stock_data)
-    payload = StoreCheckoutSerializer(data=guest_payload(store_product, expected_available=14))
+    # The backup lot expires first so the hold is assigned there. The original
+    # Farm can then retire its source without touching the pending reservation.
+    backup, _ = alternate_supply(
+        store_product, active_user, {**stock_data, "end_date": stock_data["start_date"]}
+    )
+    payload = StoreCheckoutSerializer(data=guest_payload(store_product, expected_available=10))
     payload.is_valid(raise_exception=True)
     order, _, created = create_store_checkout(user=None, payload=payload.validated_data)
     assert created
     line = order.lines.get()
+    assert line.stock_reservations.get().farm_id == backup.farm_id
 
     def approve():
         with transaction.atomic():

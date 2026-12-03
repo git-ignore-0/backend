@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from commerce.models import ProductStatus
+from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.serializers import StrictSerializer
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from content.models import TRACKER_FARM_MAX_PHOTOS, TRACKER_SIGNUP_COUNT_MAX
@@ -17,6 +18,13 @@ class JSONIntegerField(serializers.IntegerField):
     def to_internal_value(self, data):
         # DRF also accepts strings and integral decimals such as 1.0.
         if type(data) is not int:
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class StockQuantityField(serializers.IntegerField):
+    def to_internal_value(self, data):
+        if self.context.get("contract_version", 1) == 2 and type(data) is not int:
             self.fail("invalid")
         return super().to_internal_value(data)
 
@@ -77,10 +85,18 @@ class FarmQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
 
 
-class StockBatchWriteSerializer(StrictSerializer):
+class StockSaleModeSerializer(StrictSerializer):
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get("contract_version", 1) == 2:
+            fields["sale_mode"] = serializers.ChoiceField(choices=SaleMode.choices, required=False)
+        return fields
+
+
+class StockBatchWriteSerializer(StockSaleModeSerializer):
     start_date = serializers.DateField()
     end_date = serializers.DateField()
-    quantity_units = serializers.IntegerField(min_value=1, max_value=2_147_483_647)
+    quantity_units = StockQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
 
 
 # Match the existing Store multi-line write bound; reject, never split a transaction.
@@ -169,11 +185,11 @@ class FarmProductHistoryQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
 
 
-class StockBatchUpdateSerializer(StrictSerializer):
+class StockBatchUpdateSerializer(StockSaleModeSerializer):
     version = serializers.IntegerField(min_value=1)
     start_date = serializers.DateField(required=False)
     end_date = serializers.DateField(required=False)
-    quantity_units = serializers.IntegerField(min_value=1, max_value=2_147_483_647, required=False)
+    quantity_units = StockQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY, required=False)
 
     def validate(self, data):
         data = super().validate(data)
@@ -215,9 +231,9 @@ class GrowthTrackerUpdateSerializer(GrowthTrackerWriteSerializer):
         return data
 
 
-class BulkStockBatchItemSerializer(FarmProductRevisionSerializer):
+class BulkStockBatchItemSerializer(StockSaleModeSerializer, FarmProductRevisionSerializer):
     product_id = serializers.UUIDField()
-    quantity_units = JSONIntegerField(min_value=1, max_value=2_147_483_647)
+    quantity_units = JSONIntegerField(min_value=1, max_value=MAX_BASE_QUANTITY)
 
 
 class BulkStockBatchWriteSerializer(StrictSerializer):

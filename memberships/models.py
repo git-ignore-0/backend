@@ -205,31 +205,6 @@ def generate_csa_purchase_request_code() -> str:
     return f"CSA-{uuid.uuid4().hex[:12].upper()}"
 
 
-class CSACustomer(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.OneToOneField(
-        settings.AUTH_USER_MODEL,
-        related_name="csa_customer",
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-    )
-    name = models.CharField(max_length=150)
-    phone_e164 = models.CharField(max_length=13, null=True, blank=True, unique=True)
-    province_code = models.CharField(max_length=2, blank=True)
-    ward_code = models.CharField(max_length=5, blank=True)
-    address = models.CharField(max_length=500, blank=True)
-    note = models.CharField(max_length=1000, blank=True, default="")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["name", "id"]
-
-    def __str__(self) -> str:
-        return self.name
-
-
 class Product(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200)
@@ -636,6 +611,8 @@ class CSACoupon(models.Model):
 
 class CSAPurchaseRequest(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # Original purchaser provenance: retained settled guest history remains NULL.
+    # New purchases require a user at the service boundary.
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         related_name="csa_purchase_requests",
@@ -709,7 +686,6 @@ class CSAPurchaseRequest(models.Model):
     quote_nonce = models.CharField(
         max_length=64, unique=True, null=True, blank=True, editable=False
     )
-    guest_token_hash = models.CharField(max_length=128, blank=True, editable=False)
     payment_config_version = models.PositiveIntegerField()
     terms_version = models.CharField(max_length=64, null=True, blank=True, editable=False)
     terms_locale = models.CharField(
@@ -773,13 +749,6 @@ class CSAPurchaseRequest(models.Model):
         on_delete=models.SET_NULL,
     )
     refund_note = models.CharField(max_length=1000, null=True, blank=True)
-    customer = models.ForeignKey(
-        CSACustomer,
-        related_name="purchase_requests",
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-    )
     membership = models.OneToOneField(
         "Membership",
         related_name="purchase_request",
@@ -823,7 +792,6 @@ class CSAPurchaseRequest(models.Model):
         "account_name_snapshot",
         "transfer_content",
         "quote_nonce",
-        "guest_token_hash",
         "payment_config_version",
         "terms_version",
         "terms_locale",
@@ -857,6 +825,10 @@ class CSAPurchaseRequest(models.Model):
             models.UniqueConstraint(
                 fields=["phone_e164", "open_slot"],
                 name="memberships_csa_purchase_one_open_phone",
+            ),
+            models.UniqueConstraint(
+                fields=["user", "open_slot"],
+                name="memberships_csa_purchase_one_open_user",
             ),
             models.CheckConstraint(
                 condition=Q(status__in=CSAPurchaseRequestStatus.values),
@@ -955,7 +927,6 @@ class CSAPurchaseRequest(models.Model):
                         expires_at__isnull=False,
                         expired_at__isnull=False,
                         expired_reason="request_expiry_elapsed",
-                        customer__isnull=True,
                         membership__isnull=True,
                         approved_at__isnull=True,
                         approved_by__isnull=True,
@@ -1252,7 +1223,9 @@ class MembershipPackageItem(models.Model):
 
 class Membership(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    customer = models.ForeignKey(CSACustomer, related_name="memberships", on_delete=models.PROTECT)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name="memberships", on_delete=models.PROTECT
+    )
     package = models.ForeignKey(
         MembershipPackage, related_name="memberships", on_delete=models.PROTECT
     )
@@ -1941,7 +1914,6 @@ class MembershipUsageOrder(models.Model):
     membership = models.ForeignKey(
         Membership, related_name="usage_orders", on_delete=models.PROTECT
     )
-    customer = models.ForeignKey(CSACustomer, related_name="usage_orders", on_delete=models.PROTECT)
     idempotency_key = models.UUIDField()
     status = models.CharField(
         max_length=12, choices=UsageOrderStatus.choices, default=UsageOrderStatus.APPLIED
@@ -1960,7 +1932,6 @@ class MembershipUsageOrder(models.Model):
         ordering = ["-created_at", "-id"]
         indexes = [
             models.Index(fields=["membership", "-created_at"]),
-            models.Index(fields=["customer", "-created_at"]),
         ]
         constraints = [
             models.UniqueConstraint(

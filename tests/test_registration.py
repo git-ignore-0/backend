@@ -11,7 +11,7 @@ from identity.models import AccountStatus, IdentityEvent, User
 
 
 @pytest.mark.django_db
-def test_registration_creates_pending_uuid_identity_and_sends_verification(client, mailoutbox):
+def test_registration_creates_active_uuid_identity_and_sends_verification(client, mailoutbox):
     response = client.post(
         "/register",
         {
@@ -28,7 +28,7 @@ def test_registration_creates_pending_uuid_identity_and_sends_verification(clien
     assert user.name == "Nông Dân Xanh"
     assert user.email == "hello@example.com"
     assert user.locale == "vi"
-    assert user.status == AccountStatus.PENDING_ACTIVATION
+    assert user.status == AccountStatus.ACTIVE
     assert re.fullmatch(r"[0-9a-f-]{36}", str(user.id))
     assert EmailAddress.objects.filter(user=user, email=user.email, verified=False).exists()
     assert len(mailoutbox) == 1
@@ -116,6 +116,7 @@ def test_signup_rolls_back_nonduplicate_integrity_failure_without_success_notice
     )
 
     assert not User.objects.exists()
+    assert not IdentityEvent.objects.exists()
     assert not EmailAddress.objects.exists()
     assert not mailoutbox
     assert response.status_code == 500
@@ -127,10 +128,10 @@ def test_signup_rolls_back_nonduplicate_integrity_failure_without_success_notice
 
 
 @pytest.mark.django_db
-def test_confirmed_email_activates_identity_and_creates_outbox_event():
+def test_confirmed_email_keeps_creation_activation_event():
     user = User.objects.create_user(
-        email="pending@example.com",
-        name="Pending User",
+        email="member@example.com",
+        name="Member",
         password="StrongPassword12",
     )
     email = EmailAddress.objects.create(

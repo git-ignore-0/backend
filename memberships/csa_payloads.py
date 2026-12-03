@@ -3,6 +3,7 @@
 from django.utils import timezone
 
 from memberships import csa_rounds as domain
+from memberships.models import MembershipContentLocale
 
 
 def round_payload(row, *, now=None):
@@ -46,6 +47,43 @@ def selection_payload(row, *, admin=False):
         "server_time": timezone.now().isoformat(),
     }
     if admin:
-        result["customer_id"] = str(row.membership.customer_id)
-        result["customer_name"] = row.membership.customer.name
+        result["user_id"] = str(row.membership.user_id)
+        result["user_name"] = row.membership.user.name
+    return result
+
+
+def localized_snapshot(
+    *,
+    locale,
+    name_vi,
+    name_en,
+    legacy_name,
+    description_vi=None,
+    description_en=None,
+    legacy_description=None,
+):
+    names = {MembershipContentLocale.VI: name_vi, MembershipContentLocale.EN: name_en}
+    selected_locale = next(
+        (
+            candidate
+            for candidate in (locale, MembershipContentLocale.VI, MembershipContentLocale.EN)
+            if names[candidate]
+        ),
+        MembershipContentLocale.VI,
+    )
+    result = {
+        "name": names.get(selected_locale) or legacy_name,
+        "requested_locale": locale,
+        "content_locale": selected_locale,
+        "is_fallback": selected_locale != locale,
+        "snapshot_complete": bool(name_vi and name_en),
+    }
+    if legacy_description is not None:
+        descriptions = {
+            MembershipContentLocale.VI: description_vi or "",
+            MembershipContentLocale.EN: description_en or "",
+        }
+        result["description"] = (
+            descriptions[selected_locale] if names.get(selected_locale) else legacy_description
+        )
     return result

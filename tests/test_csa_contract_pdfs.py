@@ -38,7 +38,6 @@ from memberships.contracts import CSAContractSnapshot, create_manual_contract
 from memberships.models import (
     CSAContractStatus,
     CSAContractTermsAcceptanceMethod,
-    CSACustomer,
     Membership,
     MembershipPackage,
     MembershipPackagePriceOption,
@@ -47,6 +46,7 @@ from memberships.models import (
     QuotaPolicy,
 )
 from memberships.terms import CSA_TERMS_V1, CSA_TERMS_V2, get_csa_terms
+from tests.csa_helpers import create_csa_user
 
 
 def _pdf_text(content):
@@ -158,7 +158,7 @@ def contract(db, contract_snapshot):
         duration_months=3,
         monthly_price_vnd=500_000,
     )
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         name="Live customer name",
         phone_e164=contract_snapshot.phone_e164,
         province_code="66",
@@ -166,7 +166,7 @@ def contract(db, contract_snapshot):
         address="Live address",
     )
     membership = Membership.objects.create(
-        customer=customer,
+        user=customer,
         package=package,
         price_option=option,
         package_name_snapshot=contract_snapshot.package_name,
@@ -408,22 +408,16 @@ def test_same_snapshot_produces_stable_pdf_hash_and_does_not_mutate_snapshot(con
 
 @pytest.mark.django_db
 def test_live_data_and_current_terms_changes_do_not_change_pdf(contract, monkeypatch):
-    user = User.objects.create_user(
-        email="live-member@example.com",
-        name="Live user before change",
-        password="StrongPassword12",
-        status=AccountStatus.ACTIVE,
-    )
-    contract.membership.customer.user = user
-    contract.membership.customer.save(update_fields=["user", "updated_at"])
+    user = contract.membership.user
     before = render_contract_pdf(contract, "vi", pdf_version=1)
     membership = contract.membership
     user.name = "Tên User live đã đổi"
     user.email = "changed-live-member@example.com"
     user.save(update_fields=["name", "email", "updated_at"])
-    membership.customer.name = "Tên live đã đổi"
-    membership.customer.address = "Địa chỉ live đã đổi"
-    membership.customer.save(update_fields=["name", "address", "updated_at"])
+    membership.user.name = "Tên live đã đổi"
+    membership.user.shipping_address.address = "Địa chỉ live đã đổi"
+    membership.user.save(update_fields=["name", "updated_at"])
+    membership.user.shipping_address.save(update_fields=["address", "updated_at"])
     membership.package.name = "Tên package live đã đổi"
     membership.package.save(update_fields=["name", "updated_at"])
     MembershipPaymentSettings.objects.bulk_create(

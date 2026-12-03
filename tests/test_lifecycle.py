@@ -23,6 +23,8 @@ LIFECYCLE_SETTINGS = {
 
 
 def create_event(active_user, event_type="user.suspended", status="suspended"):
+    # Worker tests isolate the explicit event from account-creation delivery.
+    IdentityEvent.objects.filter(user=active_user, type="user.activated").delete()
     return IdentityEvent.objects.create(
         user=active_user,
         type=event_type,

@@ -13,7 +13,6 @@ from memberships.expiry import expire_csa_purchase_requests
 from memberships.models import (
     CSAContract,
     CSAContractStatus,
-    CSACustomer,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
     CSATrackerSession,
@@ -24,8 +23,9 @@ from memberships.models import (
     Product,
     QuotaPolicy,
 )
-from memberships.purchases import create_public_csa_purchase_request
+from memberships.purchases import create_csa_purchase_request
 from memberships.services import assign_membership_with_contract
+from tests.csa_helpers import create_csa_user, prepare_csa_user
 
 VERIFY_URL = "/api/v1/public/csa-contracts/verify"
 TEST_BANK = {"bin": "970436", "name": "Vietcombank"}
@@ -66,7 +66,7 @@ def contract_setup(active_user):
         duration_months=3,
         monthly_price_vnd=500_000,
     )
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         user=active_user,
         name="Private customer name",
         phone_e164="0901234567",
@@ -75,7 +75,7 @@ def contract_setup(active_user):
         address="Private customer address",
     )
     membership = assign_membership_with_contract(
-        customer_id=customer.pk,
+        user_id=customer.pk,
         package_id=package.pk,
         price_option_id=option.pk,
         start_date=timezone.localdate(),
@@ -128,7 +128,7 @@ def test_active_contract_verification_is_public_minimal_and_read_only(contract_s
         contract.phone_e164_snapshot,
         contract.address_snapshot,
         contract.package_name_snapshot,
-        "customer_id",
+        "user_id",
         "membership_id",
         "purchase_request_id",
         "storage_key",
@@ -191,14 +191,10 @@ def test_purchase_request_codes_are_never_verified_as_contracts(
     request_status, contract_setup, active_user
 ):
     _contract, package, option = contract_setup
-    item, _token = create_public_csa_purchase_request(
+    item = create_csa_purchase_request(
+        user=prepare_csa_user(active_user),
         package_id=package.pk,
         price_option_id=option.pk,
-        name="Request only",
-        phone="0912345678",
-        province_code="66",
-        ward_code="22015",
-        address="Request-only address",
     )
     if request_status == CSAPurchaseRequestStatus.REJECTED:
         item.status = request_status

@@ -146,7 +146,6 @@ def test_reserved_quota_bulk_credits_need_one_aggregate(context):
     selected.reopen_until = service.delivery_start(context[3])
     usage = MembershipUsageOrder.objects.create(
         membership=context[2],
-        customer=context[2].customer,
         csa_selection=selected,
         idempotency_key=uuid.uuid4(),
     )
@@ -174,7 +173,6 @@ def test_reserved_quota_bulk_credits_need_one_aggregate(context):
         )
         usage = MembershipUsageOrder.objects.create(
             membership=context[2],
-            customer=context[2].customer,
             csa_selection=other,
             idempotency_key=uuid.uuid4(),
         )

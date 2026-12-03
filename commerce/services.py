@@ -1,11 +1,13 @@
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.db.models.deletion import ProtectedError
 from django.utils.text import slugify
 from rest_framework.exceptions import ValidationError
 
+from commerce.contract import require_weight_contract
 from commerce.models import (
     PUBLIC_STORE_MAX_PRICE_VND,
     CatalogTreeLock,
@@ -17,8 +19,10 @@ from commerce.models import (
     StoreOrderLine,
 )
 from commerce.product_descriptions import prepare_product_translations
+from commerce.sale_quantity import DEFAULT_WEIGHT_MINIMUM, MAX_BASE_QUANTITY, SaleMode
 from content.models import MediaAsset
 from content.services import audit, delete_orphan_media_asset, request_frontend_revalidation
+from identity.locks import lock_user_for_shared_read
 from memberships.models import Product as MembershipProduct
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
@@ -233,7 +237,28 @@ def _get_product_image(pk):
     return image
 
 
+WEIGHT_LISTING_UNIT = {
+    "unit_size": Decimal("1.000"),
+    "unit_label_vi": "kg",
+    "unit_label_en": "kg",
+}
+
+
 def _validate_product(data, *, instance=None, translations=None, selling=False):
+    mode = data.get("sale_mode", instance.sale_mode if instance else SaleMode.UNIT)
+    minimum = data.get("min_order_quantity", instance.min_order_quantity if instance else None)
+    if mode not in SaleMode.values:
+        raise ValidationError({"sale_mode": "Choose a supported sale mode."})
+    if mode == SaleMode.WEIGHT:
+        if type(minimum) is not int or not 1 <= minimum <= MAX_BASE_QUANTITY:
+            raise ValidationError(
+                {"min_order_quantity": "Enter a supported positive gram quantity."}
+            )
+        for field, canonical in WEIGHT_LISTING_UNIT.items():
+            if data.get(field, getattr(instance, field, None)) != canonical:
+                raise ValidationError({field: "Weight products are listed at one kilogram."})
+    elif minimum is not None:
+        raise ValidationError({"min_order_quantity": "Only weight products can set a minimum."})
     group = data.get("csa_quota_group", instance.csa_quota_group if instance else None)
     cost = data.get("csa_quota_cost", instance.csa_quota_cost if instance else 0)
     try:
@@ -242,6 +267,11 @@ def _validate_product(data, *, instance=None, translations=None, selling=False):
         raise ValidationError({"csa_quota_cost": POINT_INPUT_ERROR}) from error
     if not cost.is_finite() or (cost != 0 and not is_allowed_point_input(cost)):
         raise ValidationError({"csa_quota_cost": POINT_INPUT_ERROR})
+    if mode == SaleMode.WEIGHT:
+        if group is not None:
+            raise ValidationError({"csa_quota_group_id": "Only unit products can use CSA quota."})
+        if cost != 0:
+            raise ValidationError({"csa_quota_cost": "Only unit products can use CSA quota."})
     if (group is None and cost != 0) or (group is not None and cost <= 0):
         raise ValidationError({"csa_quota_cost": "Quota cost must match CSA eligibility."})
     if group is not None and not group.is_active:
@@ -282,6 +312,11 @@ def create_product(*, actor, payload):
     _lock_category_tree()
     data = payload.copy()
     _check_product_write_status(data, ProductStatus.DRAFT)
+    if data.get("sale_mode") == SaleMode.WEIGHT:
+        if not settings.COMMERCE_WEIGHT_ENABLED:
+            raise CatalogConflict("commerce_weight_disabled")
+        data.setdefault("min_order_quantity", DEFAULT_WEIGHT_MINIMUM)
+        data.update(WEIGHT_LISTING_UNIT)
     translations = prepare_product_translations(data.pop("translations", []))
     required = {
         "sku",
@@ -326,7 +361,23 @@ def _product_stock_holds(product):
     return CSAStockHold.objects.filter(product=product, selection__in=active_stock_holds())
 
 
-def _identity_lock_references(product):
+def _farm_stock_reason(rows, code):
+    ref = (
+        rows.order_by("pk")
+        .values(
+            "id",
+            farm_id=F("farm_product__farm_id"),
+            farm_name_vi=F("farm_product__farm__name_vi"),
+            farm_name_en=F("farm_product__farm__name_en"),
+        )
+        .first()
+    )
+    return (
+        {**ref, "code": code, "id": str(ref["id"]), "farm_id": str(ref["farm_id"])} if ref else None
+    )
+
+
+def _identity_lock_references(product, *, stock_batch_filter=None):
     from farms.models import FarmProductStockBatch, LegacyFarmWeeklySupply
 
     reasons = []
@@ -334,21 +385,12 @@ def _identity_lock_references(product):
         ("stock_batch", FarmProductStockBatch),
         ("legacy_supply", LegacyFarmWeeklySupply),
     ):
-        ref = (
-            model.objects.filter(farm_product__product=product)
-            .order_by("pk")
-            .values(
-                "id",
-                farm_id=F("farm_product__farm_id"),
-                farm_name_vi=F("farm_product__farm__name_vi"),
-                farm_name_en=F("farm_product__farm__name_en"),
-            )
-            .first()
-        )
+        rows = model.objects.filter(farm_product__product=product)
+        if code == "stock_batch" and stock_batch_filter is not None:
+            rows = rows.filter(stock_batch_filter)
+        ref = _farm_stock_reason(rows, code)
         if ref:
-            reasons.append(
-                {**ref, "code": code, "id": str(ref["id"]), "farm_id": str(ref["farm_id"])}
-            )
+            reasons.append(ref)
     order = (
         StoreOrderLine.objects.filter(product=product)
         .order_by("pk")
@@ -366,12 +408,22 @@ def _identity_lock_references(product):
     return reasons
 
 
-def _has_pending_supply_request(product):
+def _pending_supply_request_reason(product):
     from farms.models import FarmSupplyRequest, FarmSupplyRequestItem
 
-    return FarmSupplyRequestItem.objects.filter(
+    rows = FarmSupplyRequestItem.objects.filter(
         source__product=product, request__status=FarmSupplyRequest.Status.PENDING
-    ).exists()
+    )
+    ref = rows.order_by("pk").values("request_id", "request__code").first()
+    return (
+        {
+            "code": "pending_supply_request",
+            "id": str(ref["request_id"]),
+            "label": ref["request__code"],
+        }
+        if ref
+        else None
+    )
 
 
 def _csa_round_reason(rows, code):
@@ -385,10 +437,52 @@ def _csa_round_reason(rows, code):
     }
 
 
-def product_capabilities(product):
+def _sale_mode_lock_references(product, *, csa, identity=None):
+    from farms.models import FarmProductStockBatch
+    from farms.stock import non_historical_stock_batch_q
+
+    if identity is None:
+        identity = _identity_lock_references(
+            product, stock_batch_filter=non_historical_stock_batch_q()
+        )
+    elif any(reason["code"] == "stock_batch" for reason in identity):
+        identity = [reason for reason in identity if reason["code"] != "stock_batch"]
+        batch = _farm_stock_reason(
+            FarmProductStockBatch.objects.filter(
+                non_historical_stock_batch_q(), farm_product__product=product
+            ),
+            "stock_batch",
+        )
+        if batch:
+            identity.insert(0, batch)
+    reasons = [*identity, *csa]
+    if product.csa_quota_group_id is not None or product.csa_quota_cost != 0:
+        reasons.append(
+            {
+                "code": "csa_quota",
+                "id": str(product.csa_quota_group_id or product.pk),
+                "label": "CSA quota",
+            }
+        )
+    if not csa:
+        history = _csa_round_reason(
+            product.csaselectionline_set, "csa_history"
+        ) or _csa_round_reason(product.csastockhold_set, "csa_history")
+        if history:
+            reasons.append(history)
+    pending = _pending_supply_request_reason(product)
+    if pending:
+        reasons.append(pending)
+    return reasons
+
+
+def product_capabilities(product, *, include_sale_mode=False):
     hold = _csa_round_reason(_product_stock_holds(product), "csa_hold")
     csa = [hold] if hold else []
     identity = _identity_lock_references(product)
+    sale_mode = (
+        _sale_mode_lock_references(product, identity=identity, csa=csa) if include_sale_mode else []
+    )
     deletion = [*identity, *csa]
     offer = (
         product.farm_offers.order_by("pk")
@@ -400,9 +494,12 @@ def product_capabilities(product):
             {**offer, "code": "farm_link", "id": str(offer["id"]), "farm_id": str(offer["farm_id"])}
         )
     if not csa:
-        history = _csa_round_reason(
-            product.csaselectionline_set, "csa_history"
-        ) or _csa_round_reason(product.csastockhold_set, "csa_history")
+        history = (
+            next((r for r in sale_mode if r["code"] == "csa_history"), None)
+            if include_sale_mode
+            else _csa_round_reason(product.csaselectionline_set, "csa_history")
+            or _csa_round_reason(product.csastockhold_set, "csa_history")
+        )
         if history:
             deletion.append(history)
     if not deletion:
@@ -419,14 +516,24 @@ def product_capabilities(product):
                     "label": reservation["line__order__reference_code"],
                 }
             )
+    pending = (
+        any(r["code"] == "pending_supply_request" for r in sale_mode)
+        if include_sale_mode
+        else _pending_supply_request_reason(product) is not None
+    )
     return {
         "edit_identity": {
-            "allowed": not (identity or csa or _has_pending_supply_request(product)),
+            "allowed": not (identity or csa or pending),
             # Older Admin clients accept only the existing reason codes.
             "reasons": [*identity, *csa],
         },
         "edit_csa": {"allowed": not csa, "reasons": csa},
         "delete": {"allowed": not deletion, "reasons": deletion},
+        **(
+            {"edit_sale_mode": {"allowed": not sale_mode, "reasons": sale_mode}}
+            if include_sale_mode
+            else {}
+        ),
     }
 
 
@@ -436,28 +543,69 @@ def _check_product_version(product, version):
 
 
 @transaction.atomic
-def update_product(*, actor, product, payload, version=None):
+def update_product(*, actor, product, payload, version=None, contract_version=2):
     _lock_category_tree()
     product = Product.objects.select_for_update().get(pk=product.pk)
+    require_weight_contract(product.sale_mode, contract_version)
     _check_product_version(product, version)
     data = payload.copy()
+    changes_sale_mode = "sale_mode" in data and data["sale_mode"] != product.sale_mode
+    if changes_sale_mode:
+        require_weight_contract(data["sale_mode"], contract_version)
+        if version is None:
+            raise ValidationError({"version": "This field is required."})
+        changes_sku = "sku" in data and data["sku"].strip().upper() != product.sku
+        identity = _identity_lock_references(product) if changes_sku else None
+        hold = _csa_round_reason(_product_stock_holds(product), "csa_hold")
+        if _sale_mode_lock_references(product, identity=identity, csa=[hold] if hold else []):
+            raise CatalogConflict("product_sale_mode_locked")
+        if identity:
+            raise CatalogConflict("product_unit_in_use")
+        required = {"retail_price_vnd"}
+        if data["sale_mode"] == SaleMode.WEIGHT:
+            if not settings.COMMERCE_WEIGHT_ENABLED:
+                raise CatalogConflict("commerce_weight_disabled")
+            required.add("min_order_quantity")
+        else:
+            required.update({"unit_size", "unit_label_vi", "unit_label_en"})
+        missing = sorted(required - set(data))
+        if missing:
+            raise ValidationError({key: "This field is required." for key in missing})
+        if data["sale_mode"] == SaleMode.WEIGHT:
+            if data.get("csa_quota_group_id") is not None:
+                raise ValidationError(
+                    {"csa_quota_group_id": "Sale mode changes require a retail product."}
+                )
+            if data.get("csa_quota_cost", 0) != 0:
+                raise ValidationError(
+                    {"csa_quota_cost": "Sale mode changes require a retail product."}
+                )
+            data.update(csa_quota_group_id=None, csa_quota_cost=0)
+            data.update(WEIGHT_LISTING_UNIT)
+        else:
+            if data.get("min_order_quantity") is not None:
+                raise ValidationError(
+                    {"min_order_quantity": "Only weight products can set a minimum."}
+                )
+            data["min_order_quantity"] = None
     _check_product_write_status(data, product.status)
     previous_slug = product.slug
     if "sku" in data:
         data["sku"] = data["sku"].strip().upper()
-    changes_identity = any(
-        field in data and data[field] != getattr(product, field)
-        for field in PRODUCT_IDENTITY_FIELDS
-    )
-    changes_csa = any(
-        field in data and data[field] != getattr(product, field) for field in PRODUCT_CSA_FIELDS
-    )
-    if (changes_identity or changes_csa) and _product_stock_holds(product).exists():
-        raise CatalogConflict("product_csa_hold_in_use")
-    if changes_identity and (
-        _identity_lock_references(product) or _has_pending_supply_request(product)
-    ):
-        raise CatalogConflict("product_unit_in_use")
+    if not changes_sale_mode:
+        changes_identity = any(
+            field in data and data[field] != getattr(product, field)
+            for field in PRODUCT_IDENTITY_FIELDS
+        )
+        changes_csa = any(
+            field in data and data[field] != getattr(product, field) for field in PRODUCT_CSA_FIELDS
+        )
+        if (changes_identity or changes_csa) and _product_stock_holds(product).exists():
+            raise CatalogConflict("product_csa_hold_in_use")
+        if changes_identity and (
+            _identity_lock_references(product) or _pending_supply_request_reason(product)
+        ):
+            raise CatalogConflict("product_unit_in_use")
     translations = prepare_product_translations(data.pop("translations", None), instance=product)
     previous_image = product.primary_image
     requested_category_id = data.pop("category_id", product.category_id)
@@ -485,6 +633,12 @@ def update_product(*, actor, product, payload, version=None):
         data["slug"] = data["slug"].lower()
         if Product.objects.filter(slug=data["slug"]).exclude(pk=product.pk).exists():
             raise ValidationError({"slug": "This slug is already in use."})
+    if not changes_sale_mode and (
+        data.get("min_order_quantity", product.min_order_quantity) != product.min_order_quantity
+    ):
+        raise ValidationError(
+            {"min_order_quantity": "Minimum order quantity is fixed at creation."}
+        )
     _validate_product(
         data,
         instance=product,
@@ -498,6 +652,10 @@ def update_product(*, actor, product, payload, version=None):
         product.save()
     except IntegrityError as error:
         raise ValidationError({"sku": "SKU or slug is already in use."}) from error
+    if changes_sale_mode:
+        for source in product.farm_offers.select_for_update().order_by("pk"):
+            source.version += 1
+            source.save(update_fields=["version", "updated_at"])
     _save_translations(ProductTranslation, "product", product, translations)
     if previous_image and previous_image.pk != product.primary_image_id:
         delete_orphan_media_asset(asset_id=previous_image.pk, storage_prefix="products")
@@ -509,6 +667,10 @@ def update_product(*, actor, product, payload, version=None):
 def transition_product(*, actor, product_id, expected_status, target_status, version=None):
     _lock_category_tree()
     product = Product.objects.select_for_update().get(pk=product_id)
+    # Preserve the catalog/product prefix, then take the audit actor reader
+    # before the legacy quota-group mutex used by User-owned assignments.
+    if actor is not None:
+        lock_user_for_shared_read(actor.pk)
     _check_product_version(product, version)
     if product.status != expected_status:
         raise CatalogConflict("product_status_changed")
@@ -520,6 +682,8 @@ def transition_product(*, actor, product_id, expected_status, target_status, ver
     if transitions.get(product.status) != target_status:
         raise CatalogConflict("product_transition_invalid")
     if target_status == ProductStatus.ACTIVE:
+        if product.sale_mode == SaleMode.WEIGHT and not settings.COMMERCE_WEIGHT_ENABLED:
+            raise CatalogConflict("commerce_weight_disabled")
         _get_category_for_product(product.category_id, selling=True)
         group = _get_quota_group(product.csa_quota_group_id)
         image = _get_product_image(product.primary_image_id)
@@ -543,8 +707,9 @@ def transition_product(*, actor, product_id, expected_status, target_status, ver
 
 
 @transaction.atomic
-def delete_product(*, actor, product, version=None):
+def delete_product(*, actor, product, version=None, contract_version=2):
     product = Product.objects.select_for_update().get(pk=product.pk)
+    require_weight_contract(product.sale_mode, contract_version)
     _check_product_version(product, version)
     image_id = product.primary_image_id
     slug = product.slug

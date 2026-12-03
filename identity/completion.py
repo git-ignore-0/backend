@@ -7,6 +7,7 @@ from allauth.account.models import EmailAddress
 from allauth.decorators import rate_limit
 from django import forms
 from django.contrib import messages
+from django.contrib.auth import HASH_SESSION_KEY
 from django.contrib.auth.decorators import login_required
 from django.db import IntegrityError, transaction
 from django.shortcuts import redirect, render
@@ -20,7 +21,7 @@ from identity.forms import PASSWORD_LOGIN_SESSION_KEY, AddPhoneForm, CurrentPass
 from identity.models import User
 from identity.navigation import (
     PUBLIC_RETURN_TO_SESSION_KEY,
-    pending_oauth_destination,
+    forum_oauth_destination,
     safe_public_return_to,
 )
 from identity.verification import (
@@ -50,7 +51,7 @@ class AddEmailForm(CurrentPasswordForm):
         return User._meta.get_field("email").clean(email, None)
 
 
-def render_completion(request, *, user=None, email_form=None, phone_form=None, error=None):
+def render_completion(request, *, user=None, email_form=None, error=None):
     if user is None:
         user = User.objects.get(pk=request.user.pk)
     if not user.can_authenticate():
@@ -63,7 +64,6 @@ def render_completion(request, *, user=None, email_form=None, phone_form=None, e
             "completion_error": error,
             "email_resend_seconds": verification_resend_seconds(user),
             "email_form": email_form if email_form is not None else AddEmailForm(),
-            "phone_form": phone_form if phone_form is not None else AddPhoneForm(),
         },
     )
 
@@ -73,7 +73,7 @@ def render_completion(request, *, user=None, email_form=None, phone_form=None, e
 @never_cache
 def complete(request):
     user = User.objects.get(pk=request.user.pk)
-    if destination := pending_oauth_destination(request, user=user):
+    if destination := forum_oauth_destination(request, user=user):
         return redirect(destination)
     return render_completion(request, user=user)
 
@@ -97,17 +97,15 @@ def _add_identifier(request, *, kind):
         try:
             with transaction.atomic():
                 user = User.objects.select_for_update().get(pk=request.user.pk)
-                if not user.can_authenticate():
+                if not user.can_authenticate() or not constant_time_compare(
+                    request.session.get(HASH_SESSION_KEY, ""), user.get_session_auth_hash()
+                ):
                     raise forms.ValidationError(_("This account is unavailable."))
                 if require_password:
                     if not user.check_password(form.cleaned_data["current_password"]):
                         raise forms.ValidationError(
                             {"current_password": _("The current password is incorrect.")}
                         )
-                elif not constant_time_compare(
-                    request.user.get_session_auth_hash(), user.get_session_auth_hash()
-                ):
-                    raise forms.ValidationError(_("Sign in again to continue."))
                 field = "email" if kind == "email" else "login_phone_number"
                 if getattr(user, field):
                     raise forms.ValidationError(
@@ -148,7 +146,7 @@ def _add_identifier(request, *, kind):
         user = User.objects.get(pk=request.user.pk)
         if user.can_access_core():
             return render_account_dashboard(request, account_user=user, phone_form=form)
-        return render_completion(request, user=user, phone_form=form)
+        return render_completion(request, user=user)
     return render_completion(request, email_form=form)
 
 
@@ -177,7 +175,9 @@ def add_phone(request):
 def resend_email(request):
     with transaction.atomic():
         user = User.objects.select_for_update().get(pk=request.user.pk)
-        if not user.can_authenticate():
+        if not user.can_authenticate() or not constant_time_compare(
+            request.session.get(HASH_SESSION_KEY, ""), user.get_session_auth_hash()
+        ):
             return render(request, "account/account_inactive.html", status=403)
         address = EmailAddress.objects.filter(user=user).first()
         if (

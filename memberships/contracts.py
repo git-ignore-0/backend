@@ -193,19 +193,18 @@ def build_online_contract_snapshot(
 
 
 def build_manual_contract_snapshot(
-    *, customer, membership: Membership, payment_settings: MembershipPaymentSettings
+    *, user, shipping_address, membership: Membership, payment_settings: MembershipPaymentSettings
 ) -> CSAContractSnapshot:
     terms_version, terms_vi, terms_en = _current_bilingual_terms()
     accepted_at = timezone.now()
-    user = customer.user if customer.user_id else None
     return CSAContractSnapshot(
-        member_name=customer.name,
-        phone_e164=customer.phone_e164,
-        email=user.email if user else None,
+        member_name=user.name,
+        phone_e164=user.login_phone_number,
+        email=user.email or None,
         zalo_whatsapp=None,
-        province_code=customer.province_code,
-        ward_code=customer.ward_code,
-        address=customer.address,
+        province_code=shipping_address.province_code,
+        ward_code=shipping_address.ward_code,
+        address=shipping_address.address,
         package_name=membership.package_name_snapshot,
         price_option_name=f"{membership.duration_months_snapshot} months",
         duration_months=membership.duration_months_snapshot,
@@ -353,8 +352,8 @@ def _map_integrity_error(*, membership_id, purchase_request_id=None, reference_c
 def create_online_contract(
     *, membership_id, purchase_request_id, snapshot: CSAContractSnapshot
 ) -> CSAContract:
-    membership = Membership.objects.select_for_update().get(pk=membership_id)
     purchase_request = CSAPurchaseRequest.objects.select_for_update().get(pk=purchase_request_id)
+    membership = Membership.objects.select_for_update().get(pk=membership_id)
     if (
         CSAContract.objects.filter(membership=membership).exists()
         or CSAContract.objects.filter(purchase_request=purchase_request).exists()

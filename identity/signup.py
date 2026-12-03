@@ -1,7 +1,9 @@
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from allauth.account import signals
+from allauth.account.app_settings import EmailVerificationMethod
 from allauth.account.models import EmailAddress
+from allauth.account.utils import complete_signup
 from allauth.account.views import SignupView
 from django.contrib import messages
 from django.core.exceptions import ValidationError
@@ -11,7 +13,13 @@ from django.urls import reverse
 from django.utils.translation import gettext as _
 
 from identity.models import User
-from identity.navigation import LOGIN_NEXT_SESSION_KEY, safe_local_next, safe_oauth_signup_next
+from identity.navigation import (
+    LOGIN_NEXT_SESSION_KEY,
+    account_destination,
+    safe_local_next,
+    safe_oauth_signup_next,
+    validated_public_signup_next,
+)
 from identity.verification import send_account_verification
 from referrals.services import is_referral_code_format, normalize_referral_code
 
@@ -79,6 +87,35 @@ class CoreSignupView(SignupView):
                 )
                 return self.form_invalid(form)
         if response:
+            return response
+        public_next = None
+        if self.user is not None:
+            self.user.refresh_from_db()
+            public_next = validated_public_signup_next(
+                self.request,
+                self.request.POST.get("next") or self.request.session.get(LOGIN_NEXT_SESSION_KEY),
+            )
+        if self.user is not None and public_next and self.user.can_access_core():
+            # try_save's creation transaction has exited successfully. allauth emits
+            # signup/login signals and delegates session rotation to Django login.
+            # Verification stays with our existing cooldown/transport wrapper below;
+            # NONE here prevents the native login stage sending a second email.
+            destination = account_destination(self.request, user=self.user, candidate=public_next)
+            response = complete_signup(
+                self.request, self.user, EmailVerificationMethod.NONE, destination
+            )
+            if not self.request.user.is_authenticated or self.request.user.pk != self.user.pk:
+                return response
+            if self.user.email:
+                address = self.user.emailaddress_set.get(email=self.user.email)
+                send_account_verification(self.request, address, signup=True)
+            self.request.session.pop(SIGNUP_REFERRAL_SESSION_KEY, None)
+            message = _("Your account has been created. You are now signed in.")
+            if self.user.email:
+                message += " " + _(
+                    "If you provided an email address, check your inbox for a verification link."
+                )
+            messages.success(self.request, message, extra_tags="toast-manual")
             return response
         if self.user is not None:
             signals.user_signed_up.send(

@@ -133,7 +133,6 @@ MIDDLEWARE += [
     "identity.middleware.UserLocaleMiddleware",
     "identity.middleware.CoreCredentialLockMiddleware",
     "allauth.account.middleware.AccountMiddleware",
-    "identity.middleware.RestrictedAccountMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -359,3 +358,4 @@ FLARUM_LIFECYCLE_MAX_ATTEMPTS = int(os.getenv("FLARUM_LIFECYCLE_MAX_ATTEMPTS", "
 
 
 STORE_REFERRAL_REWARDS_ENABLED = env_bool("STORE_REFERRAL_REWARDS_ENABLED", False)
+COMMERCE_WEIGHT_ENABLED = env_bool("COMMERCE_WEIGHT_ENABLED", True)

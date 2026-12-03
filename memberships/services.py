@@ -9,10 +9,9 @@ from django.db.models.functions import Round
 from django.utils import timezone
 
 from commerce.models import ShippingAddress
-from commerce.shipping import active_shipping_area
-from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
-from identity.models import AccountStatus, AuditLog, User
-from members.administrative_units import province_exists, ward_choices
+from commerce.shipping import active_shipping_area, shipping_recipient_details
+from identity.locks import lock_user_for_shared_read
+from identity.models import AuditLog, User
 from memberships.contract_pdfs import (
     delete_contract_documents,
     generate_revoked_contract_documents,
@@ -27,7 +26,6 @@ from memberships.models import (
     CSAContract,
     CSAContractStatus,
     CSAContractVersionReason,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchaseRequest,
     Membership,
@@ -64,10 +62,6 @@ class PackageUnavailable(MembershipError):
 
 class PriceOptionUnavailable(MembershipError):
     code = "price_option_unavailable"
-
-
-class ActiveMembershipExists(MembershipError):
-    code = "active_membership_exists"
 
 
 class DuplicateFarmbriteOrderReference(MembershipError):
@@ -122,373 +116,74 @@ class UsageIntegrityConflict(QuotaError):
     code = "usage_integrity_conflict"
 
 
-class CSACustomerError(ValueError):
-    code = "invalid_csa_customer"
+class MembershipUserRequired(MembershipError):
+    code = "membership_user_required"
 
 
-class DuplicateCSACustomerUser(CSACustomerError):
-    code = "csa_customer_user_exists"
+class MembershipUserUnavailable(MembershipError):
+    code = "membership_user_unavailable"
 
 
-class DuplicateCSACustomerPhone(CSACustomerError):
-    code = "csa_customer_phone_exists"
-
-
-class CSACustomerPhoneHasAccount(CSACustomerError):
-    code = "csa_customer_phone_has_account"
-
-
-class CSACustomerPhoneInvalid(CSACustomerError):
-    code = "invalid_csa_customer_phone"
-
-
-class CSACustomerPhoneRequired(CSACustomerError):
-    code = "csa_customer_phone_required"
-
-
-class CSACustomerNameRequired(CSACustomerError):
-    code = "csa_customer_name_required"
-
-
-class CSACustomerProvinceRequired(CSACustomerError):
-    code = "csa_customer_province_required"
-
-
-class CSACustomerWardRequired(CSACustomerError):
-    code = "csa_customer_ward_required"
-
-
-class CSACustomerAddressRequired(CSACustomerError):
-    code = "csa_customer_address_required"
-
-
-class CSACustomerAddressInvalid(CSACustomerError):
-    code = "invalid_csa_customer_address"
-
-
-class CSACustomerIncomplete(CSACustomerError):
-    code = "csa_customer_incomplete"
-
-
-class CSACustomerShippingAddressUnavailable(CSACustomerError):
-    code = "csa_customer_shipping_address_unavailable"
-
-
-class CSACustomerShippingAddressChanged(CSACustomerError):
-    code = "csa_customer_shipping_address_changed"
-
-
-class CSACustomerShippingAreaUnsupported(CSACustomerError):
-    code = "csa_customer_shipping_area_unsupported"
-
-
-class CSACustomerRequiredForMembership(CSACustomerError):
-    code = "csa_customer_required_for_membership"
+class MembershipShippingAddressUnavailable(MembershipError):
+    code = "membership_shipping_address_unavailable"
 
 
 class MembershipOverlap(MembershipError):
     code = "membership_overlap"
 
 
-def _required_name(name) -> str:
-    value = (name or "").strip()
-    if not value:
-        raise CSACustomerNameRequired("Customer name is required")
-    return value
-
-
-def _normalized_required_phone(phone) -> str:
-    if phone is None or not str(phone).strip():
-        raise CSACustomerPhoneRequired("Phone number is required")
+def lock_membership_assignment_user(*, user_id, actor=None):
+    """Replace the old owner mutex; lock actor FK readers in UUID order too."""
+    if not user_id:
+        raise MembershipUserRequired("A User owner is required")
+    user = None
     try:
-        return normalize_vietnam_phone(str(phone))
-    except InvalidPhoneNumber as error:
-        raise CSACustomerPhoneInvalid(str(error)) from error
+        for account_id in sorted({str(user_id), *([str(actor.pk)] if actor else [])}):
+            if account_id == str(user_id):
+                user = User.objects.select_for_update().get(pk=user_id)
+            else:
+                lock_user_for_shared_read(account_id)
+    except (User.DoesNotExist, ValidationError, ValueError) as error:
+        raise MembershipUserUnavailable("Membership owner is unavailable") from error
+    if not user.can_access_core():
+        raise MembershipUserUnavailable("Membership owner is unavailable")
+    return user
 
 
-def _validated_required_address(*, province_code="", ward_code="", address="") -> dict:
-    province_code = (province_code or "").strip()
-    ward_code = (ward_code or "").strip()
-    address = (address or "").strip()
-    if not province_code:
-        raise CSACustomerProvinceRequired("Province is required")
-    if not ward_code:
-        raise CSACustomerWardRequired("Ward is required")
-    if not address:
-        raise CSACustomerAddressRequired("Detailed address is required")
-    if not province_exists(province_code):
-        raise CSACustomerAddressInvalid("Province code is invalid")
-    valid_wards = {code for code, _name in ward_choices(province_code, "vi")}
-    if ward_code not in valid_wards:
-        raise CSACustomerAddressInvalid("Ward code does not belong to province")
-    return {
-        "province_code": province_code,
-        "ward_code": ward_code,
-        "address": address,
-    }
+def _locked_supported_shipping_address(user):
+    """Use canonical contact/address without importing any legacy profile."""
+    try:
+        address = ShippingAddress.objects.select_for_update().get(user=user)
+    except ShippingAddress.DoesNotExist as error:
+        raise MembershipShippingAddressUnavailable(
+            "A supported shipping address is required"
+        ) from error
+    from commerce.serializers import ShippingLocationSerializer
 
-
-def _validated_supported_address(*, province_code="", ward_code="", address="") -> dict:
-    delivery_address = _validated_required_address(
-        province_code=province_code,
-        ward_code=ward_code,
-        address=address,
+    contact = shipping_recipient_details(address, user=user)
+    location = ShippingLocationSerializer(
+        data={
+            "province_code": address.province_code,
+            "ward_code": address.ward_code,
+            "address": address.address,
+        }
     )
+    if not location.is_valid() or not contact["recipient_name"] or not contact["phone_number"]:
+        raise MembershipShippingAddressUnavailable("A supported shipping address is required")
+    values = location.validated_data
     if (
-        active_shipping_area(
-            province_code=delivery_address["province_code"],
-            ward_code=delivery_address["ward_code"],
-        )
+        active_shipping_area(province_code=values["province_code"], ward_code=values["ward_code"])
         is None
     ):
-        raise CSACustomerShippingAreaUnsupported("Shipping area is not supported")
-    return delivery_address
+        raise MembershipShippingAddressUnavailable("A supported shipping address is required")
+    return address, values
 
 
-def _find_csa_customer_or_account(phone_e164: str) -> tuple[CSACustomer | None, User | None]:
-    customer = CSACustomer.objects.filter(phone_e164=phone_e164).first()
-    if customer is not None:
-        return customer, None
-    user = User.objects.select_related("csa_customer").filter(login_phone_number=phone_e164).first()
-    return getattr(user, "csa_customer", None), user
-
-
-def lookup_admin_csa_customer(phone: str) -> tuple[str, CSACustomer | None, User | None]:
-    phone_e164 = _normalized_required_phone(phone)
-    customer, user = _find_csa_customer_or_account(phone_e164)
-    return phone_e164, customer, user
-
-
-def _locked_supported_shipping_address(
-    user, *, require_visible=False
-) -> tuple[ShippingAddress, dict]:
-    if require_visible and user.status in {
-        AccountStatus.DELETION_REQUESTED,
-        AccountStatus.ANONYMIZED,
-    }:
-        raise CSACustomerShippingAddressUnavailable(
-            "User does not have a supported shipping address"
-        )
-    try:
-        shipping_address = ShippingAddress.objects.select_for_update().get(user=user)
-        delivery_address = _validated_supported_address(
-            province_code=shipping_address.province_code,
-            ward_code=shipping_address.ward_code,
-            address=shipping_address.address,
-        )
-    except (ShippingAddress.DoesNotExist, CSACustomerError) as error:
-        raise CSACustomerShippingAddressUnavailable(
-            "User does not have a supported shipping address"
-        ) from error
-    return shipping_address, delivery_address
-
-
-@transaction.atomic
-def create_csa_customer_for_user(
-    *, user, name=None, phone=None, province_code="", ward_code="", address=""
-) -> CSACustomer:
-    user = User.objects.select_for_update().get(pk=user.pk)
-    if CSACustomer.objects.select_for_update().filter(user=user).exists():
-        raise DuplicateCSACustomerUser("User already has a CSA customer")
-    customer_name = _required_name(name)
-    normalized_phone = _normalized_required_phone(phone)
-    delivery_address = _validated_required_address(
-        province_code=province_code,
-        ward_code=ward_code,
-        address=address,
-    )
-    try:
-        with transaction.atomic():
-            return CSACustomer.objects.create(
-                user=user,
-                name=customer_name,
-                phone_e164=normalized_phone,
-                **delivery_address,
-            )
-    except IntegrityError as error:
-        if CSACustomer.objects.filter(phone_e164=normalized_phone).exists():
-            raise DuplicateCSACustomerPhone(
-                "Phone number already belongs to a CSA customer"
-            ) from error
-        if CSACustomer.objects.filter(user=user).exists():
-            raise DuplicateCSACustomerUser("User already has a CSA customer") from error
-        raise
-
-
-@transaction.atomic
-def create_admin_csa_customer_from_user(*, user_id) -> CSACustomer:
-    user = User.objects.select_for_update().get(pk=user_id)
-    if CSACustomer.objects.filter(user=user).exists():
-        raise DuplicateCSACustomerUser("User already has a CSA customer")
-    _, delivery_address = _locked_supported_shipping_address(user, require_visible=True)
-    return create_csa_customer_for_user(
-        user=user,
-        name=user.name,
-        phone=user.login_phone_number,
-        **delivery_address,
-    )
-
-
-def _create_managed_csa_customer(
-    *, customer_name, normalized_phone, delivery_address, note=""
-) -> CSACustomer:
-    try:
-        with transaction.atomic():
-            return CSACustomer.objects.create(
-                name=customer_name,
-                phone_e164=normalized_phone,
-                note=note,
-                **delivery_address,
-            )
-    except IntegrityError as error:
-        if CSACustomer.objects.filter(phone_e164=normalized_phone).exists():
-            raise DuplicateCSACustomerPhone(
-                "Phone number already belongs to a CSA customer"
-            ) from error
-        raise
-
-
-@transaction.atomic
-def create_managed_csa_customer(
-    *, name, phone, province_code="", ward_code="", address=""
-) -> CSACustomer:
-    return _create_managed_csa_customer(
-        customer_name=_required_name(name),
-        normalized_phone=_normalized_required_phone(phone),
-        delivery_address=_validated_required_address(
-            province_code=province_code,
-            ward_code=ward_code,
-            address=address,
-        ),
-    )
-
-
-@transaction.atomic
-def create_supported_managed_csa_customer(
-    *, name, phone, province_code="", ward_code="", address="", note=""
-) -> CSACustomer:
-    customer_name = _required_name(name)
-    normalized_phone = _normalized_required_phone(phone)
-    delivery_address = _validated_supported_address(
-        province_code=province_code,
-        ward_code=ward_code,
-        address=address,
-    )
-    customer, user = _find_csa_customer_or_account(normalized_phone)
-    if customer is not None:
-        if customer.phone_e164 == normalized_phone:
-            raise DuplicateCSACustomerPhone("Phone number already belongs to a CSA customer")
-        raise DuplicateCSACustomerUser("User already has a CSA customer")
-    if user is not None:
-        raise CSACustomerPhoneHasAccount("Phone number already belongs to a user")
-    return _create_managed_csa_customer(
-        customer_name=customer_name,
-        normalized_phone=normalized_phone,
-        note=note,
-        delivery_address=delivery_address,
-    )
-
-
-@transaction.atomic
-def update_csa_customer(
-    *, customer, name=..., phone=..., province_code=..., ward_code=..., address=...
-) -> CSACustomer:
-    customer = CSACustomer.objects.select_for_update().get(pk=customer.pk)
-    if name is not ...:
-        customer.name = _required_name(name)
-    if phone is not ...:
-        customer.phone_e164 = _normalized_required_phone(phone)
-    if (
-        province_code is not ...
-        and (province_code or "").strip()
-        and (province_code or "").strip() != customer.province_code
-        and ward_code is ...
-    ):
-        raise CSACustomerWardRequired("Ward is required when province changes")
-    delivery_address = _validated_required_address(
-        province_code=customer.province_code if province_code is ... else province_code,
-        ward_code=customer.ward_code if ward_code is ... else ward_code,
-        address=customer.address if address is ... else address,
-    )
-    for field, value in delivery_address.items():
-        setattr(customer, field, value)
-    try:
-        with transaction.atomic():
-            customer.save(
-                update_fields=[
-                    "name",
-                    "phone_e164",
-                    "province_code",
-                    "ward_code",
-                    "address",
-                    "updated_at",
-                ]
-            )
-    except IntegrityError as error:
-        raise DuplicateCSACustomerPhone("Phone number already belongs to a CSA customer") from error
-    return customer
-
-
-def ensure_csa_customer_complete(customer: CSACustomer) -> None:
-    try:
-        _required_name(customer.name)
-        _normalized_required_phone(customer.phone_e164)
-        _validated_required_address(
-            province_code=customer.province_code,
-            ward_code=customer.ward_code,
-            address=customer.address,
-        )
-    except CSACustomerError as error:
-        raise CSACustomerIncomplete(
-            "Complete the CSA customer before assigning a package"
-        ) from error
-
-
-@transaction.atomic
-def link_csa_customer_to_user(
-    *,
-    customer,
-    user,
-    actor,
-    expected_shipping_address_updated_at=None,
-    require_visible_shipping_address=False,
-) -> CSACustomer:
-    user = User.objects.select_for_update().get(pk=user.pk)
-    customer = CSACustomer.objects.select_for_update().get(pk=customer.pk)
-    if customer.user_id:
-        raise DuplicateCSACustomerUser("CSA customer is already linked to a user")
-    if CSACustomer.objects.select_for_update().filter(user=user).exists():
-        raise DuplicateCSACustomerUser("User already has a CSA customer")
-    shipping_address, delivery_address = _locked_supported_shipping_address(
-        user, require_visible=require_visible_shipping_address
-    )
-    if (
-        expected_shipping_address_updated_at is not None
-        and shipping_address.updated_at != expected_shipping_address_updated_at
-    ):
-        raise CSACustomerShippingAddressChanged("The user's shipping address has changed")
-    customer.user = user
-    for field, value in delivery_address.items():
-        setattr(customer, field, value)
-    try:
-        with transaction.atomic():
-            customer.save(
-                update_fields=[
-                    "user",
-                    "province_code",
-                    "ward_code",
-                    "address",
-                    "updated_at",
-                ]
-            )
-    except IntegrityError as error:
-        raise DuplicateCSACustomerUser("User already has a CSA customer") from error
-    AuditLog.objects.create(
-        user=actor,
-        action="csa_customer.link_user",
-        context={"customer_id": str(customer.pk), "linked_user_id": str(user.pk)},
-    )
-    return customer
+def _lock_membership_actor(*, membership_id, actor):
+    """Take actor/owner shared locks before the Membership row, never after it."""
+    owner_id = Membership.objects.values_list("user_id", flat=True).get(pk=membership_id)
+    for account_id in sorted({str(owner_id), *([str(actor.pk)] if actor else [])}):
+        lock_user_for_shared_read(account_id)
 
 
 def add_months(value: date, months: int) -> date:
@@ -587,9 +282,9 @@ def sync_package_price_options(*, package: MembershipPackage, options: list[dict
 
 
 @transaction.atomic
-def assign_membership_to_customer(
+def assign_membership(
     *,
-    customer_id,
+    user_id=None,
     package_id,
     price_option_id,
     start_date: date | None = None,
@@ -598,15 +293,18 @@ def assign_membership_to_customer(
     purchase_request: CSAPurchaseRequest | None = None,
 ):
     reference, reference_key = normalize_farmbrite_order_reference(farmbrite_order_reference)
-    customer = CSACustomer.objects.select_for_update().get(pk=customer_id)
-    ensure_csa_customer_complete(customer)
+    user = lock_membership_assignment_user(user_id=user_id, actor=actor)
+    if purchase_request is None:
+        _locked_supported_shipping_address(user)
+    elif purchase_request.user_id != user.pk:
+        raise MembershipUserUnavailable("Purchase owner does not match Membership owner")
     today = timezone.localdate()
-    Membership.objects.filter(customer=customer, current_slot=True, end_date__lte=today).update(
+    Membership.objects.filter(user=user, current_slot=True, end_date__lte=today).update(
         status=MembershipStatus.ENDED, current_slot=None
     )
     existing_memberships = list(
         Membership.objects.select_for_update()
-        .filter(customer=customer)
+        .filter(user=user)
         .exclude(status=MembershipStatus.REVOKED)
         .order_by("start_date", "id")
     )
@@ -723,7 +421,7 @@ def assign_membership_to_customer(
     try:
         with transaction.atomic():
             membership = Membership.objects.create(
-                customer=customer,
+                user=user,
                 package=package,
                 price_option=price_option,
                 package_name_snapshot=package_name_snapshot,
@@ -795,31 +493,6 @@ def assign_membership_to_customer(
     return membership
 
 
-@transaction.atomic
-def assign_membership(
-    *,
-    package_id,
-    price_option_id,
-    start_date: date | None = None,
-    farmbrite_order_reference: str,
-    actor,
-    customer_id=None,
-    purchase_request: CSAPurchaseRequest | None = None,
-):
-    """Assign by canonical customer ID only; assignment never creates customers."""
-    if not customer_id:
-        raise CSACustomerRequiredForMembership("A CSA customer is required")
-    return assign_membership_to_customer(
-        customer_id=customer_id,
-        package_id=package_id,
-        price_option_id=price_option_id,
-        start_date=start_date,
-        farmbrite_order_reference=farmbrite_order_reference,
-        actor=actor,
-        purchase_request=purchase_request,
-    )
-
-
 def _locked_manual_payment_settings() -> MembershipPaymentSettings:
     try:
         payment_settings = MembershipPaymentSettings.objects.select_for_update().get(pk="default")
@@ -839,21 +512,17 @@ def assign_membership_with_contract(
     start_date: date | None = None,
     farmbrite_order_reference: str,
     actor,
-    customer_id=None,
+    user_id=None,
 ):
     """Admin assignment boundary: Membership, Contract, and PDFs succeed together."""
     storage = get_contract_pdf_storage()
     documents = None
     try:
         with transaction.atomic():
-            if not customer_id:
-                raise CSACustomerRequiredForMembership("A CSA customer is required")
-            customer = (
-                CSACustomer.objects.select_for_update().select_related("user").get(pk=customer_id)
-            )
-            ensure_csa_customer_complete(customer)
+            user = lock_membership_assignment_user(user_id=user_id, actor=actor)
+            shipping_address, _ = _locked_supported_shipping_address(user)
             membership = assign_membership(
-                customer_id=customer.pk,
+                user_id=user.pk,
                 package_id=package_id,
                 price_option_id=price_option_id,
                 start_date=start_date,
@@ -874,7 +543,8 @@ def assign_membership_with_contract(
             )
             payment_settings = _locked_manual_payment_settings()
             snapshot = build_manual_contract_snapshot(
-                customer=customer,
+                user=user,
+                shipping_address=shipping_address,
                 membership=membership,
                 payment_settings=payment_settings,
             )
@@ -883,7 +553,7 @@ def assign_membership_with_contract(
                 user=actor,
                 action="membership.assigned",
                 context={
-                    "customer_id": str(customer.pk),
+                    "user_id": str(user.pk),
                     "membership_id": str(membership.pk),
                     "contract_id": str(contract.pk),
                     "contract_reference_code": contract.reference_code,
@@ -956,7 +626,7 @@ def refresh_membership_statuses(*, as_of: date | None = None, user=None) -> None
         # Keep the transition predicates in a single UPDATE on MySQL. A joined
         # owner filter can cause Django to preselect IDs and then update by IDs
         # alone, overwriting a concurrent terminal revoke.
-        rows = rows.filter(customer_id__in=CSACustomer.objects.filter(user=user).values("pk"))
+        rows = rows.filter(user_id=user.pk)
     updated_at = timezone.now()
     rows.filter(end_date__lte=as_of, extension_end_date__gte=as_of).exclude(
         status=MembershipStatus.FROZEN,
@@ -1145,9 +815,6 @@ def _normalized_usage_lines(lines: list[dict]) -> list[tuple[str, Decimal]]:
 
 
 def validate_usage_integrity(order: MembershipUsageOrder) -> None:
-    membership = order.membership
-    if order.customer_id != membership.customer_id:
-        raise UsageIntegrityConflict("Usage order customer does not match membership customer")
     lines = list(
         order.lines.select_related("product_snapshot").prefetch_related(
             "allocations__cycle_quota__cycle"
@@ -1172,9 +839,8 @@ def validate_usage_integrity(order: MembershipUsageOrder) -> None:
 
 @transaction.atomic
 def create_usage_order(*, membership_id, actor, idempotency_key, lines: list[dict], note=""):
-    membership = (
-        Membership.objects.select_for_update().select_related("customer").get(pk=membership_id)
-    )
+    _lock_membership_actor(membership_id=membership_id, actor=actor)
+    membership = Membership.objects.select_for_update().get(pk=membership_id)
     requested = _normalized_usage_lines(lines)
     existing = (
         MembershipUsageOrder.objects.filter(membership=membership, idempotency_key=idempotency_key)
@@ -1260,7 +926,6 @@ def create_usage_order(*, membership_id, actor, idempotency_key, lines: list[dic
         raise InsufficientQuota("Requested units exceed available quota")
     order = MembershipUsageOrder.objects.create(
         membership=membership,
-        customer=membership.customer,
         idempotency_key=idempotency_key,
         note=note.strip(),
         created_by=actor,
@@ -1291,6 +956,7 @@ def undo_usage_order(*, order_id, actor, reason: str):
     membership_id = (
         MembershipUsageOrder.objects.only("membership_id").get(pk=order_id).membership_id
     )
+    _lock_membership_actor(membership_id=membership_id, actor=actor)
     membership = Membership.objects.select_for_update().get(pk=membership_id)
     if membership.status == MembershipStatus.REVOKED:
         raise UsageUndoConflict("Usage cannot be undone for a revoked membership")
@@ -1339,6 +1005,7 @@ def revoke_membership(*, membership_id, reason: str, actor) -> Membership:
     rejected_status = None
     try:
         with transaction.atomic():
+            _lock_membership_actor(membership_id=membership_id, actor=actor)
             membership = Membership.objects.select_for_update().get(pk=membership_id)
             membership = sync_membership_status(membership, as_of=timezone.localdate())
             if membership.status not in {MembershipStatus.SCHEDULED, MembershipStatus.ACTIVE}:

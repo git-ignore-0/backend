@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 from identity.models import AccountStatus, User
 from identity.signup import SIGNUP_REFERRAL_SESSION_KEY
 from members.models import MemberProfile
-from memberships.models import CSACustomer
+from memberships.models import Membership, MembershipPackage, MembershipPackagePriceOption
 from referrals.models import PointTransaction, Referral, ReferralAccount
 from referrals.services import (
     InvalidPointTransaction,
@@ -396,7 +396,26 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
     profile.ward_code = "00004"
     profile.address = "No. 12"
     profile.save(update_fields=["province_code", "ward_code", "address"])
-    CSACustomer.objects.create(user=target, name=target.name, phone_e164="+84912345678")
+    package = MembershipPackage.objects.create(name="History", quota_policy="expire")
+    option = MembershipPackagePriceOption.objects.create(
+        package=package, duration_months=1, monthly_price_vnd=100_000
+    )
+    Membership.objects.create(
+        user=target,
+        package=package,
+        price_option=option,
+        package_name_snapshot=package.name,
+        monthly_price_vnd_snapshot=100_000,
+        total_price_vnd_snapshot=100_000,
+        duration_months_snapshot=1,
+        quota_policy_snapshot="expire",
+        farmbrite_order_reference="REFERRAL-HISTORY",
+        farmbrite_order_reference_key="referral-history",
+        start_date="2020-01-01",
+        end_date="2020-02-01",
+        status="ended",
+        current_slot=None,
+    )
     for index in range(31):
         create_active_user(f"page-{index:02d}@example.com")
 
@@ -407,7 +426,7 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
     assert summary["province_code"] == "01"
     assert summary["ward_code"] == "00004"
     assert summary["address"] == "No. 12"
-    assert summary["has_csa_customer"] is True
+    assert summary["has_csa_membership"] is True
     assert searched.json()["meta"]["page_size"] == 30
     assert admin_api.get("/api/v1/admin/users?page=2").json()["data"]
 
@@ -417,7 +436,7 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
     assert detail["province_code"] == "01"
     assert detail["ward_code"] == "00004"
     assert detail["address"] == "No. 12"
-    assert detail["has_csa_customer"] is True
+    assert detail["has_csa_membership"] is True
     assert "password" not in detail
 
     created = admin_api.post(
@@ -440,6 +459,16 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
         format="json",
     )
     assert too_large.status_code == 400
+    debit = admin_api.post(
+        f"/api/v1/admin/users/{target.pk}/points",
+        {"direction": "debit", "amount": 20, "message": "Đổi rau củ theo mùa"},
+        format="json",
+    )
+    assert debit.status_code == 201, debit.data
+    assert debit.json()["data"]["balance"] == 30
+    listed = admin_api.get("/api/v1/admin/users", {"search": "912345"})
+    assert listed.status_code == 200, listed.data
+    assert listed.json()["data"][0]["points_balance"] == 30
 
 
 @pytest.mark.django_db

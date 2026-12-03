@@ -25,7 +25,6 @@ from content.models import AdminCreationReceipt
 from identity.models import AccountStatus, User
 from memberships.models import (
     CouponUsage,
-    CSACustomer,
     CSASelection,
     CSAStockHold,
     MembershipUsageOrder,
@@ -179,7 +178,6 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
         CouponUsage,
         StoreReferralReward,
         PointTransaction,
-        CSACustomer,
         CSASelection,
         CSAStockHold,
         MembershipUsageOrder,

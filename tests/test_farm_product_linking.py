@@ -930,7 +930,7 @@ def test_bulk_link_rechecks_admin_after_waiting_for_locks(
 
 
 @pytest.mark.django_db(transaction=True)
-def test_receipt_migration_keeps_legacy_rows_and_writers_compatible():
+def test_receipt_migration_keeps_legacy_rows_and_writers_compatible(empty_user_csa_schema_reverse):
     old_target = [("content", "0022_farm_bulk_creation_receipt")]
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()

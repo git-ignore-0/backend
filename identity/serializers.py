@@ -37,6 +37,12 @@ class AccountCreateSerializer(AccountPasswordSerializer):
     login_phone_number = serializers.CharField(trim_whitespace=False)
     email = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     locale = serializers.ChoiceField(choices=("vi", "en"), required=False)
+    note = serializers.CharField(
+        max_length=User._meta.get_field("note").max_length,
+        required=False,
+        allow_blank=True,
+        trim_whitespace=False,
+    )
 
     def validate_login_phone_number(self, value):
         try:

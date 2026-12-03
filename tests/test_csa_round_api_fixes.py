@@ -17,7 +17,6 @@ from farms.models import FarmProductStockBatch
 from identity.models import AccountStatus, User
 from memberships import csa_rounds as service
 from memberships.models import (
-    CSACustomer,
     CSARound,
     CSASelection,
     CSASelectionEvent,
@@ -25,6 +24,7 @@ from memberships.models import (
     Membership,
 )
 from memberships.views import usage_payload, usage_queryset
+from tests.csa_helpers import create_csa_user
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save
 from tests.test_store_orders import store_product as store_product
@@ -200,7 +200,7 @@ def test_participants_are_paged_demand_is_whole_round_and_history_is_lazy(contex
             password=None,
             status=AccountStatus.ACTIVE,
         )
-        customer = CSACustomer.objects.create(
+        customer = create_csa_user(
             user=user,
             name=user.name,
             phone_e164=f"+8491000000{i}",
@@ -210,7 +210,7 @@ def test_participants_are_paged_demand_is_whole_round_and_history_is_lazy(contex
         )
         extra_member = copy.copy(member)
         extra_member.pk = uuid.uuid4()
-        extra_member.customer = customer
+        extra_member.user = customer
         extra_member.farmbrite_order_reference = str(uuid.uuid4())
         extra_member.farmbrite_order_reference_key = str(uuid.uuid4())
         extra_member.save(force_insert=True)

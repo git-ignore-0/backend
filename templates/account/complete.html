@@ -3,11 +3,7 @@
 {% block title %}{% translate "Complete your account" %}{% endblock %}
 {% block panel %}
 <h1>{% translate "Complete your account" %}</h1>
-{% if not account_user.can_access_core %}
-    <p class="auth-description">{% translate "Your account is waiting for activation. Verify your email or ask an administrator to activate it." %}</p>
-{% else %}
-    <p class="auth-description">{% translate "Your account is active. Email verification is optional for Core access and required for email recovery and the forum." %}</p>
-{% endif %}
+<p class="auth-description">{% translate "Your account is active. Email verification is optional for Core access and required for email recovery and the forum." %}</p>
 {% if completion_error %}<c-alert variant="destructive">{{ completion_error }}</c-alert>{% endif %}
 <section class="auth-completion-email" aria-labelledby="email">
     {% if account_user.email %}
@@ -45,16 +41,6 @@
         </form>
     {% endif %}
 </section>
-{% if not account_user.can_access_core and not account_user.login_phone_number %}
-    <h2 id="phone" class="auth-section-heading" tabindex="-1">{% translate "Login phone number" %}</h2>
-    <form method="post" action="{% url 'account_phone_add' %}">
-        {% csrf_token %}
-        {% include "account/partials/form_fields.html" with form=phone_form %}
-        <c-button type="submit">{% translate "Add login phone number" %}</c-button>
-    </form>
-{% elif phone_form.non_field_errors %}
-    <c-alert variant="destructive">{{ phone_form.non_field_errors }}</c-alert>
-{% endif %}
 <div class="auth-actions">
     {% if account_user.can_access_core %}
         <a class="auth-button auth-button-outline" href="{% url 'account' %}">{% translate "Back to account" %}</a>

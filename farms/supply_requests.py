@@ -6,6 +6,8 @@ from django.db.models import prefetch_related_objects
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from commerce.contract import require_weight_contract
+from commerce.sale_quantity import SaleMode
 from commerce.services import PRODUCT_IDENTITY_FIELDS, schedule_store_revalidation
 from content.creation_receipts import creation_fingerprint
 from content.services import audit
@@ -17,6 +19,8 @@ from farms.services import (
     _lock_stock_products,
     _validate_stock_batch_creation,
     _write_stock_batch_for_source,
+    supply_fingerprint_items,
+    validate_supply_sale_mode,
 )
 
 Status = FarmSupplyRequest.Status
@@ -38,11 +42,15 @@ def supply_product_payload(product):
 def product_identity_fingerprint(product):
     identity = {field: getattr(product, field) for field in PRODUCT_IDENTITY_FIELDS}
     identity["unit_size"] = format(Decimal(identity["unit_size"]).normalize(), "f")
+    if product.sale_mode == SaleMode.WEIGHT:
+        identity["sale_mode"] = product.sale_mode
     return creation_fingerprint(identity)
 
 
 def _snapshot_matches_identity(snapshot, product):
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("unit_size"), str):
+        return False
+    if snapshot.get("sale_mode", SaleMode.UNIT) != product.sale_mode:
         return False
     try:
         unit_size = Decimal(snapshot["unit_size"])
@@ -54,7 +62,7 @@ def _snapshot_matches_identity(snapshot, product):
     )
 
 
-def _locked_items(*, farm, products, sources, items, start_date, end_date):
+def _locked_items(*, farm, products, sources, items, start_date, end_date, contract_version):
     today = timezone.localdate()
     validated = []
     for position, item in enumerate(items):
@@ -64,16 +72,21 @@ def _locked_items(*, farm, products, sources, items, start_date, end_date):
         try:
             if source is None or product_id not in products:
                 raise FarmConflict("farm_product_changed")
+            product = products[product_id]
+            validate_supply_sale_mode(
+                product,
+                sale_mode=item.get("sale_mode"),
+                contract_version=contract_version,
+                quantity_command="product_snapshot" not in item,
+            )
             if source.pk != item["expected_link_id"]:
                 raise FarmConflict("farm_product_identity_changed")
             if source.supply_generation != item["expected_generation"]:
                 raise FarmConflict("farm_product_generation_changed")
             if source.version < item.get("submitted_version", source.version):
                 raise FarmConflict("farm_product_version_conflict")
-            if item["quantity_units"] > 2_147_483_647:
-                raise ValidationError({"quantity_units": "Quantity must not exceed 2147483647."})
             source.farm = farm
-            source.product = products[product_id]
+            source.product = product
             data = {
                 "start_date": start_date,
                 "end_date": end_date,
@@ -107,13 +120,24 @@ def _locked_items(*, farm, products, sources, items, start_date, end_date):
     return validated
 
 
+def _require_supply_request_contract(entry, contract_version):
+    if contract_version == 1:
+        prefetch_related_objects([entry], "items")
+        for item in entry.items.all():
+            snapshot = item.product_snapshot
+            if isinstance(snapshot, dict):
+                require_weight_contract(snapshot.get("sale_mode", SaleMode.UNIT), contract_version)
+
+
 @transaction.atomic
-def submit_supply_request(*, farm_id, digest, idempotency_key, start_date, end_date, items):
+def submit_supply_request(
+    *, farm_id, digest, idempotency_key, start_date, end_date, items, contract_version=1
+):
     fingerprint = creation_fingerprint(
         {
             "start_date": start_date,
             "end_date": end_date,
-            "items": sorted(items, key=lambda item: str(item["product_id"])),
+            "items": supply_fingerprint_items(items),
         }
     )
     product_ids = [item["product_id"] for item in items]
@@ -130,6 +154,7 @@ def submit_supply_request(*, farm_id, digest, idempotency_key, start_date, end_d
         .first()
     )
     if previous is not None:
+        _require_supply_request_contract(previous, contract_version)
         if previous.submission_fingerprint != fingerprint:
             raise FarmConflict("idempotency_conflict")
         return previous, False
@@ -149,6 +174,7 @@ def submit_supply_request(*, farm_id, digest, idempotency_key, start_date, end_d
         items=items,
         start_date=start_date,
         end_date=end_date,
+        contract_version=contract_version,
     )
     request_id = uuid4()
     supply_request = FarmSupplyRequest.objects.create(
@@ -167,7 +193,14 @@ def submit_supply_request(*, farm_id, digest, idempotency_key, start_date, end_d
                 request=supply_request,
                 source=source,
                 position=position,
-                product_snapshot=supply_product_payload(source.product),
+                product_snapshot={
+                    **supply_product_payload(source.product),
+                    **(
+                        {"sale_mode": source.product.sale_mode}
+                        if source.product.sale_mode == SaleMode.WEIGHT
+                        else {}
+                    ),
+                },
                 source_generation=source.supply_generation,
                 source_version=source.version,
                 quantity_units=data["quantity_units"],
@@ -195,7 +228,10 @@ def _is_decision_replay(entry, *, outcome, idempotency_key, reason):
 
 
 @transaction.atomic
-def decide_supply_request(*, entry, authorize_write, idempotency_key, outcome, reason=""):
+def decide_supply_request(
+    *, entry, authorize_write, idempotency_key, outcome, reason="", contract_version=1
+):
+    _require_supply_request_contract(entry, contract_version)
     if _is_decision_replay(entry, outcome=outcome, idempotency_key=idempotency_key, reason=reason):
         return entry, True
     if outcome == Status.APPROVED:
@@ -230,6 +266,7 @@ def decide_supply_request(*, entry, authorize_write, idempotency_key, outcome, r
             items=items,
             start_date=entry.start_date,
             end_date=entry.end_date,
+            contract_version=contract_version,
         )
         for item, (source, data) in zip(original, validated, strict=True):
             item.approved_batch = _write_stock_batch_for_source(

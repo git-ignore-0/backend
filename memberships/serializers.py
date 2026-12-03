@@ -6,7 +6,6 @@ from rest_framework import serializers
 from rest_framework.fields import empty
 
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
-from members.administrative_units import province_exists, ward_choices
 from memberships.models import (
     CSAPurchaseRequestStatus,
     MembershipContentLocale,
@@ -219,48 +218,11 @@ class CSAContactPhoneField(serializers.CharField):
             raise serializers.ValidationError(str(error)) from error
 
 
-class CSAGuestIdentitySerializer(StrictSerializer):
-    name = serializers.CharField(max_length=150, trim_whitespace=True)
-    phone = CSAContactPhoneField(max_length=32)
-    province_code = serializers.CharField(max_length=2, trim_whitespace=True)
-    ward_code = serializers.CharField(max_length=5, trim_whitespace=True)
-    address = serializers.CharField(max_length=500, trim_whitespace=True)
-
-    def validate(self, attrs):
-        province_code = attrs["province_code"]
-        ward_code = attrs["ward_code"]
-        if not province_exists(province_code):
-            raise serializers.ValidationError({"province_code": "Province code is invalid."})
-        valid_wards = {code for code, _name in ward_choices(province_code, "vi")}
-        if ward_code not in valid_wards:
-            raise serializers.ValidationError(
-                {"ward_code": "Ward code does not belong to province."}
-            )
-        return attrs
-
-
 class CSAVoucherPreviewSerializer(StrictSerializer):
     package_id = serializers.UUIDField()
     price_option_id = serializers.UUIDField()
     payment_plan_id = serializers.UUIDField(required=False)
     coupon_code = serializers.CharField(max_length=128, trim_whitespace=True)
-
-
-class CSAPaymentQuoteCreateSerializer(StrictSerializer):
-    package_id = serializers.UUIDField()
-    price_option_id = serializers.UUIDField()
-    payment_plan_id = serializers.UUIDField(required=False)
-    coupon_code = serializers.CharField(
-        required=False, max_length=128, trim_whitespace=True, allow_blank=True
-    )
-    terms_accepted = TermsAcceptedField()
-    terms_locale = serializers.ChoiceField(
-        choices=MembershipContentLocale.choices,
-        default=MembershipContentLocale.VI,
-    )
-    terms_version = serializers.CharField(max_length=64)
-    terms_hash = serializers.RegexField(r"^[0-9a-f]{64}$")
-    guest_identity = CSAGuestIdentitySerializer(required=True)
 
 
 class AuthenticatedCSAPaymentQuoteCreateSerializer(StrictSerializer):
@@ -277,54 +239,10 @@ class AuthenticatedCSAPaymentQuoteCreateSerializer(StrictSerializer):
     )
     terms_version = serializers.CharField(max_length=64)
     terms_hash = serializers.RegexField(r"^[0-9a-f]{64}$")
-    guest_identity = serializers.JSONField(required=False, write_only=True)
-
-
-class CSAPaymentQuoteConfirmSerializer(StrictSerializer):
-    quote_token = serializers.CharField(max_length=20000, trim_whitespace=True)
-    guest_identity = CSAGuestIdentitySerializer(required=True)
 
 
 class AuthenticatedCSAPaymentQuoteConfirmSerializer(StrictSerializer):
     quote_token = serializers.CharField(max_length=20000, trim_whitespace=True)
-    guest_identity = serializers.JSONField(required=False, write_only=True)
-
-
-class CSAPurchaseRequestCreateSerializer(StrictSerializer):
-    package_id = serializers.UUIDField()
-    price_option_id = serializers.UUIDField()
-    payment_plan_id = serializers.UUIDField(required=False)
-    name = serializers.CharField(max_length=150, trim_whitespace=True)
-    phone = CSAContactPhoneField(max_length=32)
-    province_code = serializers.CharField(max_length=2, trim_whitespace=True)
-    ward_code = serializers.CharField(max_length=5, trim_whitespace=True)
-    address = serializers.CharField(max_length=500, trim_whitespace=True)
-    email = serializers.EmailField(
-        max_length=254, allow_blank=True, allow_null=True, required=False
-    )
-    zalo_whatsapp = serializers.CharField(
-        max_length=64, allow_blank=True, allow_null=True, required=False, trim_whitespace=True
-    )
-    terms_accepted = TermsAcceptedField()
-    terms_locale = serializers.ChoiceField(
-        choices=MembershipContentLocale.choices,
-        default=MembershipContentLocale.VI,
-    )
-    terms_version = serializers.CharField(max_length=64)
-    terms_hash = serializers.RegexField(r"^[0-9a-f]{64}$")
-    amount = serializers.JSONField(required=False, write_only=True)
-
-    def validate(self, attrs):
-        province_code = attrs["province_code"]
-        ward_code = attrs["ward_code"]
-        if not province_exists(province_code):
-            raise serializers.ValidationError({"province_code": "Province code is invalid."})
-        valid_wards = {code for code, _name in ward_choices(province_code, "vi")}
-        if ward_code not in valid_wards:
-            raise serializers.ValidationError(
-                {"ward_code": "Ward code does not belong to province."}
-            )
-        return attrs
 
 
 class AuthenticatedCSAPurchaseRequestCreateSerializer(StrictSerializer):
@@ -342,33 +260,31 @@ class AuthenticatedCSAPurchaseRequestCreateSerializer(StrictSerializer):
     terms_version = serializers.CharField(max_length=64)
     terms_hash = serializers.RegexField(r"^[0-9a-f]{64}$")
     amount = serializers.JSONField(required=False, write_only=True)
-    name = serializers.JSONField(required=False, write_only=True)
-    phone = serializers.JSONField(required=False, write_only=True)
-    province_code = serializers.JSONField(required=False, write_only=True)
-    ward_code = serializers.JSONField(required=False, write_only=True)
-    address = serializers.JSONField(required=False, write_only=True)
-    email = serializers.JSONField(required=False, write_only=True)
 
 
 class CSAPurchasePaymentConfirmSerializer(StrictSerializer):
-    guest_confirmation_token = serializers.CharField(
-        max_length=128,
-        trim_whitespace=True,
-        required=False,
-    )
+    pass
 
 
 class AdminMembershipQuerySerializer(LocalePageQuerySerializer):
+    user_id = serializers.UUIDField(required=False)
     search = serializers.CharField(max_length=254, allow_blank=True, default="")
+    group = serializers.ChoiceField(choices=("ongoing", "history"), required=False)
 
+    def to_internal_value(self, data):
+        if hasattr(data, "getlist"):
+            repeated = {
+                key: "Provide this parameter once." for key in data if len(data.getlist(key)) > 1
+            }
+            if repeated:
+                raise serializers.ValidationError(repeated)
+            data = data.dict()
+        return super().to_internal_value(data)
 
-class AdminCSACustomerQuerySerializer(PageQuerySerializer):
-    page_size = serializers.IntegerField(min_value=1, max_value=50, default=30)
-    search = serializers.CharField(max_length=150, allow_blank=True, default="")
-    linked = serializers.ChoiceField(choices=("all", "linked", "managed"), default="all")
-    membership_status = serializers.ChoiceField(
-        choices=("scheduled", "active", "ended", "revoked"), required=False
-    )
+    def validate(self, attrs):
+        if "group" in attrs and "user_id" not in attrs:
+            raise serializers.ValidationError({"group": "Requires user_id."})
+        return attrs
 
 
 class AdminCSAPurchaseRequestQuerySerializer(PageQuerySerializer):
@@ -382,20 +298,6 @@ class AdminCSAPurchaseRequestQuerySerializer(PageQuerySerializer):
 
 class CSAPurchaseRequestApproveSerializer(StrictSerializer):
     start_date = serializers.DateField()
-    customer_resolution = serializers.ChoiceField(
-        choices=("keep_existing", "use_request_data", "reject_conflict"),
-        required=False,
-    )
-    rejection_reason = serializers.CharField(max_length=1000, trim_whitespace=True, required=False)
-
-    def validate(self, attrs):
-        if attrs.get("customer_resolution") == "reject_conflict" and not attrs.get(
-            "rejection_reason"
-        ):
-            raise serializers.ValidationError(
-                {"rejection_reason": "Rejection reason is required for conflict rejection."}
-            )
-        return attrs
 
 
 class CSAPurchaseRequestRejectSerializer(StrictSerializer):
@@ -448,32 +350,6 @@ class MembershipPaymentSettingsWriteSerializer(StrictSerializer):
     account_number = serializers.RegexField(r"^\d{6,19}$", max_length=19)
     account_name = serializers.CharField(max_length=160, trim_whitespace=True)
     direct_transfer_enabled = serializers.BooleanField()
-
-
-class CSACustomerCreateSerializer(StrictSerializer):
-    name = serializers.CharField(
-        max_length=150, trim_whitespace=True, allow_blank=True, required=False
-    )
-    phone = serializers.CharField(
-        max_length=32, trim_whitespace=True, allow_blank=True, allow_null=True, required=False
-    )
-    province_code = serializers.CharField(max_length=2, allow_blank=True, required=False)
-    ward_code = serializers.CharField(max_length=5, allow_blank=True, required=False)
-    address = serializers.CharField(max_length=500, allow_blank=True, required=False)
-    note = serializers.CharField(max_length=1000, allow_blank=True, required=False, default="")
-
-
-class CSACustomerLinkUserSerializer(StrictSerializer):
-    user_id = serializers.UUIDField()
-    expected_shipping_address_updated_at = serializers.DateTimeField(required=False)
-
-
-class CSACustomerLookupSerializer(StrictSerializer):
-    phone = serializers.CharField(max_length=32, allow_blank=True)
-
-
-class CSACustomerFromUserSerializer(StrictSerializer):
-    user_id = serializers.UUIDField()
 
 
 class ProductTranslationWriteSerializer(StrictSerializer):
@@ -611,7 +487,7 @@ class ReasonSerializer(StrictSerializer):
 
 
 class MembershipAssignSerializer(StrictSerializer):
-    customer_id = serializers.UUIDField(required=False)
+    user_id = serializers.UUIDField()
     package_id = serializers.UUIDField()
     price_option_id = serializers.UUIDField()
     start_date = serializers.DateField(required=False, allow_null=True, default=None)

@@ -6,12 +6,14 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import F, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
+from commerce.contract import require_weight_contract, sale_configuration_fingerprint
 from commerce.inventory import (
     WAITING_STATES,
     active_stock_batches,
@@ -20,7 +22,7 @@ from commerce.inventory import (
     inventory_wire_quantity,
 )
 from commerce.models import (
-    STORE_CHECKOUT_MAX_QUANTITY,
+    MAX_STORE_ORDER_AMOUNT_VND,
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     CatalogTreeLock,
     Product,
@@ -37,6 +39,13 @@ from commerce.models import (
     StoreStockReservation,
 )
 from commerce.public_catalog import _public_product_filter
+from commerce.sale_quantity import (
+    MAX_BASE_QUANTITY,
+    SaleMode,
+    line_subtotal_vnd,
+    price_basis_quantity,
+    purchase_quantity_bounds,
+)
 from commerce.shipping import (
     active_shipping_area,
     shipping_address_version,
@@ -60,6 +69,7 @@ from identity.locks import lock_user_for_shared_read
 from members.administrative_units import province_exists, ward_choices
 from memberships.coupons import (
     CouponError,
+    check_coupon_availability,
     check_coupon_customer,
     coupon_for_code,
     store_coupon_snapshot,
@@ -157,17 +167,16 @@ def request_fingerprint(payload):
     return _hash(json.dumps(_jsonable(material), sort_keys=True, separators=(",", ":")))
 
 
-def _active_membership_for_user(user, *, lock=False):
+def _active_membership_for_user(user, *, lock=False, as_of=None):
     if not user or not user.is_authenticated:
         return None
-    today = timezone.localdate()
+    today = as_of or timezone.localdate()
     rows = Membership.objects
     if lock:
         rows = rows.select_for_update()
     membership = (
-        rows.select_related("customer")
-        .filter(
-            customer__user=user,
+        rows.filter(
+            user=user,
             current_slot=True,
             start_date__lte=today,
             end_date__gt=today,
@@ -179,7 +188,7 @@ def _active_membership_for_user(user, *, lock=False):
         # Dates also cover an expired active row before the status worker runs.
         frozen = (
             rows.filter(
-                customer__user=user,
+                user=user,
                 end_date__lte=today,
                 extension_end_date__gte=today,
             )
@@ -296,8 +305,10 @@ def _validate_address(payload, *, require_shipping=True, lock_shipping=False):
     }, area
 
 
-def _address_for_checkout(user, guest, *, lock=True, admin=False, historical=False):
-    validation = {"require_shipping": not historical, "lock_shipping": lock and admin}
+def _address_for_checkout(
+    user, guest, *, lock=True, lock_shipping=False, admin=False, historical=False
+):
+    validation = {"require_shipping": not historical, "lock_shipping": lock_shipping}
     if user and user.is_authenticated:
         addresses = ShippingAddress.objects
         # The locking callers already hold a shared User lock. Fetch the
@@ -338,25 +349,25 @@ def _store_address_version(address, snapshot):
         )
 
 
-def _available_quota_rows(membership, group_ids, *, lock=True):
+def _available_quota_rows(membership, group_ids, *, lock=True, as_of):
     rows = [
         (row, available)
         for row, _reserved, available, _current, _available_for_order in quota_availability_rows(
             membership,
             product_ids=group_ids,
             lock=lock,
+            as_of=as_of,
         )
         if row.remaining_units > 0
     ]
     if not lock:
         # Project not-yet-materialized paid cycles without creating records.
-        today = timezone.localdate()
         existing = set(membership.cycles.values_list("sequence", flat=True))
-        for sequence in range(1, due_cycle_count(membership, as_of=today) + 1):
+        for sequence in range(1, due_cycle_count(membership, as_of=as_of) + 1):
             start = add_months(membership.start_date, sequence - 1)
             end = min(add_months(membership.start_date, sequence), membership.end_date)
             if sequence in existing or (
-                membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and end <= today
+                membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and end <= as_of
             ):
                 continue
             cycle = MembershipCycle(
@@ -389,15 +400,46 @@ def _lock_checkout_identity(user, *, actor=None):
         lock_user_for_shared_read(account_id)
 
 
+def validate_store_sale_line(item, product, *, historical=False):
+    requested_mode = item.get("sale_mode")
+    require_weight_contract(product.sale_mode, 1 if requested_mode is None else 2)
+    if requested_mode is not None and requested_mode != product.sale_mode:
+        raise StoreOrderError(
+            "store_requote_required",
+            context={"reason": "sale_mode_changed", "product_id": str(product.pk)},
+        )
+    if product.sale_mode == SaleMode.WEIGHT:
+        if not historical and not settings.COMMERCE_WEIGHT_ENABLED:
+            raise StoreOrderError("commerce_weight_disabled")
+        if item.get("use_quota"):
+            raise StoreOrderError(
+                "store_quota_unavailable", context={"product_id": str(product.pk)}
+            )
+    minimum, maximum = purchase_quantity_bounds(product)
+    if historical:
+        minimum = 1
+    quantity = item["quantity"]
+    if type(quantity) is not int or not minimum <= quantity <= maximum:
+        if requested_mode is None:
+            raise StoreOrderError("store_order_invalid")
+        raise StoreOrderError(
+            "store_quantity_invalid",
+            context={
+                "product_id": str(product.pk),
+                "sale_mode": product.sale_mode,
+                "min_order_quantity": minimum,
+            },
+        )
+
+
 def _check_checkout_stock(requested, products, inventory, check_expected):
     assignments = {}
     for item in requested:
         quantity = item["quantity"]
-        if type(quantity) is not int or not 1 <= quantity <= STORE_CHECKOUT_MAX_QUANTITY:
-            raise StoreOrderError("store_order_invalid")
         product_id = item["product_id"]
-        available = inventory_wire_quantity(inventory.maximum(product_id))
         product = products[product_id]
+        validate_store_sale_line(item, product)
+        available = inventory_wire_quantity(inventory.maximum(product_id))
         if check_expected and item["expected_unit_price_vnd"] != product.retail_price_vnd:
             raise StoreOrderError(
                 "store_requote_required",
@@ -468,6 +510,21 @@ def calculate_store_quote(
         lock=lock,
         include_unavailable_ids=admin_actor is not None,
     )
+    for item in requested:
+        expected = item.get("expected_sale_configuration_fingerprint")
+        if expected is None:
+            continue
+        product = products[item["product_id"]]
+        if expected != sale_configuration_fingerprint(product):
+            reason = (
+                "sale_mode_changed"
+                if item["sale_mode"] != product.sale_mode
+                else "sale_configuration_changed"
+            )
+            raise StoreOrderError(
+                "store_requote_required",
+                context={"reason": reason, "product_id": str(product.pk)},
+            )
     # Match Product -> identity -> address/quota. Shared identity locks allow
     # actor FK writes while cancellation/approval already holds Membership.
     if lock and admin_actor is not None:
@@ -475,7 +532,7 @@ def calculate_store_quote(
     elif lock and user and user.is_authenticated:
         _lock_checkout_identity(user)
     address, area, saved_address = _address_for_checkout(
-        user, payload.get("guest"), lock=lock, admin=admin_actor is not None
+        user, payload.get("guest"), lock=lock, lock_shipping=lock, admin=admin_actor is not None
     )
     address_updated_at = saved_address.updated_at if saved_address else None
     address_version = _store_address_version(saved_address, address)
@@ -498,7 +555,8 @@ def calculate_store_quote(
                 raise StoreOrderError(
                     "store_requote_required", context={"reason": "shipping_address_changed"}
                 )
-    membership = _active_membership_for_user(user, lock=lock)
+    membership_day = timezone.localdate() if user and user.is_authenticated else None
+    membership = _active_membership_for_user(user, lock=lock, as_of=membership_day)
 
     if lock:
         offers = list(
@@ -520,8 +578,12 @@ def calculate_store_quote(
         if item["use_quota"] and products[item["product_id"]].csa_quota_group_id
     }
     if lock and membership and group_ids:
-        ensure_due_cycles(membership)
-    quota_rows = _available_quota_rows(membership, group_ids, lock=lock) if membership else []
+        ensure_due_cycles(membership, as_of=membership_day)
+    quota_rows = (
+        _available_quota_rows(membership, group_ids, lock=lock, as_of=membership_day)
+        if membership
+        else []
+    )
     quota_by_group = defaultdict(list)
     for quota, available in quota_rows:
         quota_by_group[quota.product_snapshot.product_id].append([quota, available])
@@ -560,12 +622,16 @@ def calculate_store_quote(
                     "quota_quantity": quota_quantity,
                 },
             )
-        cash_subtotal = cash_quantity * product.retail_price_vnd
+        cash_subtotal = line_subtotal_vnd(
+            product.sale_mode, cash_quantity, product.retail_price_vnd
+        )
         subtotal += cash_subtotal
         line_values.append(
             (position, item, product, quota_quantity, cash_quantity, cash_subtotal, reservations)
         )
 
+    if subtotal > MAX_STORE_ORDER_AMOUNT_VND:
+        raise StoreOrderError("store_order_amount_out_of_range")
     coupon = draft_coupon
     if coupon is None and payload.get("coupon_code") is not None:
         coupon = coupon_for_code(payload["coupon_code"], lock=lock)
@@ -590,6 +656,8 @@ def calculate_store_quote(
     free_shipping = benefit is not None
     shipping_fee = 0 if free_shipping else area.shipping_fee_vnd
     total = subtotal - discount + shipping_fee
+    if total > MAX_STORE_ORDER_AMOUNT_VND:
+        raise StoreOrderError("store_order_amount_out_of_range")
     if snapshot is not None:
         snapshot["total_vnd"] = total
     quote_material = {
@@ -636,6 +704,7 @@ def calculate_store_quote(
         "address": address,
         "address_updated_at": address_updated_at,
         "address_version": address_version,
+        "membership_day": membership_day,
         "line_values": line_values,
         "subtotal": subtotal,
         "shipping_fee": shipping_fee,
@@ -677,8 +746,26 @@ def preview_store_voucher(*, user, payload, draft_coupon=None):
                     quote["inventory"].maximum(product.pk)
                 ),
                 "expected_quota_quantity": quota_quantity,
+                **(
+                    {
+                        "expected_sale_configuration_fingerprint": item[
+                            "expected_sale_configuration_fingerprint"
+                        ]
+                    }
+                    if "expected_sale_configuration_fingerprint" in item
+                    else {}
+                ),
+                **(
+                    {
+                        "sale_mode": product.sale_mode,
+                        "price_basis_quantity": price_basis_quantity(product.sale_mode),
+                        "cash_subtotal_vnd": str(cash_subtotal),
+                    }
+                    if "sale_mode" in item
+                    else {}
+                ),
             }
-            for _, item, product, quota_quantity, *_ in quote["line_values"]
+            for _, item, product, quota_quantity, _, cash_subtotal, _ in quote["line_values"]
         ],
     }
 
@@ -715,13 +802,21 @@ def _store_line_snapshots(product, locale):
     return {
         "sku_snapshot": product.sku,
         "name_snapshot": translation.name if translation else product.sku,
+        "sale_mode_snapshot": product.sale_mode,
         "unit_size_snapshot": product.unit_size,
         "unit_label_snapshot": product.unit_label_vi if locale == "vi" else product.unit_label_en,
     }
 
 
 def _create_store_checkout(
-    *, user, payload, key, fingerprint, admin_actor=None, confirm_admin_quote=None
+    *,
+    user,
+    payload,
+    key,
+    fingerprint,
+    admin_actor=None,
+    claim_admin_receipt=None,
+    confirm_admin_quote=None,
 ):
     # Both creation entry points hold the catalog mutex inside their transaction.
     check_expected = admin_actor is None
@@ -748,8 +843,24 @@ def _create_store_checkout(
         if admin_actor is None and (not user or not user.is_authenticated)
         else None
     )
+    receipt = None
+    if claim_admin_receipt:
+        # The unique receipt key may block. Sample the decision clock after it is claimed.
+        receipt, created = claim_admin_receipt()
+        if not created:
+            return StoreOrder.objects.get(pk=receipt.resource_id), None, False
     now = timezone.now()
+    if quote["coupon"] is not None:
+        check_coupon_availability(coupon=quote["coupon"], scope="store", now=now)
     validate_delivery_date(quote["delivery_date"], now=now)
+    if quote["membership_day"] is not None and quote["membership_day"] != timezone.localdate(now):
+        # Membership eligibility and quota cycles can change while a later lock is pending.
+        reason = (
+            "quota_changed"
+            if any(item["use_quota"] for item in payload["lines"])
+            else "total_changed"
+        )
+        raise StoreOrderError("store_requote_required", context={"reason": reason})
     # A batch date or effective hold deadline can change while waiting for payment config.
     products = {item[2].pk: item[2] for item in line_values}
     inventory = inventory_capacity(products, now=now)
@@ -770,13 +881,8 @@ def _create_store_checkout(
         )
     if benefit:
         benefit["decided_at"] = now.isoformat()
-    receipt = None
     if confirm_admin_quote:
-        receipt, created = confirm_admin_quote(
-            {**quote, "free_shipping": benefit is not None, "inventory": inventory}
-        )
-        if not created:
-            return StoreOrder.objects.get(pk=receipt.resource_id), None, False
+        confirm_admin_quote({**quote, "free_shipping": benefit is not None, "inventory": inventory})
     order = StoreOrder.objects.create(
         id=order_id,
         reference_code=_reference_code(),
@@ -986,7 +1092,19 @@ def _lock_order_quotas(order):
     list(MembershipCycleQuota.objects.select_for_update().filter(pk__in=quota_ids).order_by("pk"))
 
 
-def verify_order_access(order, *, user=None, guest_token=""):
+def require_order_contract(order, contract_version, *, lines=None):
+    if contract_version != 1:
+        return
+    has_weight = (
+        order.lines.filter(sale_mode_snapshot=SaleMode.WEIGHT).exists()
+        if lines is None
+        else any(line.sale_mode_snapshot == SaleMode.WEIGHT for line in lines)
+    )
+    if has_weight:
+        require_weight_contract(SaleMode.WEIGHT, contract_version)
+
+
+def verify_order_access(order, *, user=None, guest_token="", contract_version=None):
     if order.buyer_user_id:
         if not user or not user.is_authenticated or order.buyer_user_id != user.pk:
             raise StoreOrderError("store_order_not_found")
@@ -994,17 +1112,22 @@ def verify_order_access(order, *, user=None, guest_token=""):
         order.guest_access_token_hash, _hash(guest_token)
     ):
         raise StoreOrderError("store_order_not_found")
+    require_order_contract(order, contract_version)
 
 
-def report_store_transfer(*, order_id, user, guest_token=""):
+def report_store_transfer(*, order_id, user, guest_token="", contract_version=None):
     order = StoreOrder.objects.get(pk=order_id)
-    verify_order_access(order, user=user, guest_token=guest_token)
+    verify_order_access(
+        order, user=user, guest_token=guest_token, contract_version=contract_version
+    )
     order, expired = expire_order_if_needed(order.pk)
     if expired:
         raise StoreOrderError("store_order_expired")
     with transaction.atomic():
         order = StoreOrder.objects.select_for_update().get(pk=order_id)
-        verify_order_access(order, user=user, guest_token=guest_token)
+        verify_order_access(
+            order, user=user, guest_token=guest_token, contract_version=contract_version
+        )
         _lock_cancellation_resources(order, actor=user)
         now = timezone.now()
         if _expire_locked_order(order, now=now):
@@ -1041,7 +1164,7 @@ def report_store_transfer(*, order_id, user, guest_token=""):
 
 
 def cancel_pending_store_order(
-    *, order_id, user, guest_token, idempotency_key, request_refund=False
+    *, order_id, user, guest_token, idempotency_key, request_refund=False, contract_version=None
 ):
     order, expired = _cancel_pending_store_order_atomic(
         order_id=order_id,
@@ -1049,6 +1172,7 @@ def cancel_pending_store_order(
         guest_token=guest_token,
         idempotency_key=idempotency_key,
         request_refund=request_refund,
+        contract_version=contract_version,
     )
     if expired:
         raise StoreOrderError("store_order_expired")
@@ -1057,10 +1181,12 @@ def cancel_pending_store_order(
 
 @transaction.atomic
 def _cancel_pending_store_order_atomic(
-    *, order_id, user, guest_token, idempotency_key, request_refund=False
+    *, order_id, user, guest_token, idempotency_key, request_refund=False, contract_version=None
 ):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
-    verify_order_access(order, user=user, guest_token=guest_token)
+    verify_order_access(
+        order, user=user, guest_token=guest_token, contract_version=contract_version
+    )
     fingerprint = request_fingerprint({"request_refund": True} if request_refund else {})
     if _action_replay(order, "buyer_cancel", idempotency_key, fingerprint):
         return order, False
@@ -1158,9 +1284,11 @@ def _open_refund_request(order, actor):
 
 
 @transaction.atomic
-def request_store_refund(*, order_id, user, guest_token, idempotency_key):
+def request_store_refund(*, order_id, user, guest_token, idempotency_key, contract_version=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
-    verify_order_access(order, user=user, guest_token=guest_token)
+    verify_order_access(
+        order, user=user, guest_token=guest_token, contract_version=contract_version
+    )
     fingerprint = request_fingerprint({})
     if _action_replay(order, "request_refund", idempotency_key, fingerprint):
         return order
@@ -1182,8 +1310,9 @@ def request_store_refund(*, order_id, user, guest_token, idempotency_key):
 
 
 @transaction.atomic
-def close_store_refund_request(*, order_id, actor, idempotency_key, reason):
+def close_store_refund_request(*, order_id, actor, idempotency_key, reason, contract_version=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     reason = reason.strip()
     fingerprint = request_fingerprint({"reason": reason})
     if _action_replay(order, "close_refund_request", idempotency_key, fingerprint):
@@ -1358,9 +1487,10 @@ def source_inventory(order, *, lines=None):
             farm_id = batch.farm_product.farm_id
             available = farm_quantities.get(farm_id, 0)
             if farm_id == suggested_farm_id:
-                suggested_batches.append(
-                    (batch.pk, min(batch.remaining_units, STORE_LEGACY_ALLOCATION_MAX_QUANTITY))
-                )
+                quantity = batch.remaining_units
+                if line.sale_mode_snapshot == SaleMode.UNIT:
+                    quantity = min(quantity, STORE_LEGACY_ALLOCATION_MAX_QUANTITY)
+                suggested_batches.append((batch.pk, quantity))
             candidates.append(
                 {
                     "line_id": str(line.pk),
@@ -1417,7 +1547,7 @@ def _consume_reserved_quota(order, actor):
     reservations = list(
         StoreQuotaReservation.objects.select_for_update()
         .filter(line__order=order, released_at__isnull=True, consumed_at__isnull=True)
-        .select_related("cycle_quota__cycle__membership__customer", "cycle_quota__product_snapshot")
+        .select_related("cycle_quota__cycle__membership", "cycle_quota__product_snapshot")
         .order_by("cycle_quota__cycle__sequence", "cycle_quota_id")
     )
     if not reservations:
@@ -1426,7 +1556,6 @@ def _consume_reserved_quota(order, actor):
     usage = MembershipUsageOrder.objects.create(
         store_order=order,
         membership=membership,
-        customer=membership.customer,
         idempotency_key=uuid.uuid4(),
         note=f"Store order {order.reference_code}",
         created_by=actor,
@@ -1584,8 +1713,11 @@ def _validate_approval_plan(
 
 
 @transaction.atomic
-def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations, sources):
+def _approve_store_order_atomic(
+    *, order_id, actor, idempotency_key, allocations, sources, contract_version=None
+):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     if sources is None:
         # Old receipts hash the ordered allocation array, including mixed-Farm sales.
         fingerprint = request_fingerprint({"allocations": allocations})
@@ -1606,6 +1738,10 @@ def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations
     if csa and csa.state not in ("locked", "confirmed"):
         raise StoreOrderError("store_order_state_conflict")
     lines = {line.pk: line for line in order.lines.select_for_update().all()}
+    if sources is None and any(
+        line.sale_mode_snapshot == SaleMode.WEIGHT for line in lines.values()
+    ):
+        raise StoreOrderError("store_order_invalid")
     product_ids = {line.product_id for line in lines.values()}
     # Lock Product -> Membership -> FarmProduct -> Farm -> stock batch -> quota rows.
     if sources is None:
@@ -1692,7 +1828,9 @@ def _approve_store_order_atomic(*, order_id, actor, idempotency_key, allocations
     return order, False
 
 
-def approve_store_order(*, order_id, actor, idempotency_key, allocations=None, sources=None):
+def approve_store_order(
+    *, order_id, actor, idempotency_key, allocations=None, sources=None, contract_version=None
+):
     if (sources is None) == (allocations is None):
         raise StoreOrderError("store_order_invalid")
     order, expired = _approve_store_order_atomic(
@@ -1701,6 +1839,7 @@ def approve_store_order(*, order_id, actor, idempotency_key, allocations=None, s
         idempotency_key=idempotency_key,
         allocations=allocations,
         sources=sources,
+        contract_version=contract_version,
     )
     if expired:
         raise StoreOrderError("store_order_expired")
@@ -1878,13 +2017,16 @@ def _cancel_resources(order, actor, reason):
     _release_reservations(order, reason)
 
 
-def cancel_store_order(*, order_id, actor, idempotency_key, reason, reconciliation_note=None):
+def cancel_store_order(
+    *, order_id, actor, idempotency_key, reason, reconciliation_note=None, contract_version=None
+):
     order, expired = _cancel_store_order_atomic(
         order_id=order_id,
         actor=actor,
         idempotency_key=idempotency_key,
         reason=reason,
         reconciliation_note=reconciliation_note,
+        contract_version=contract_version,
     )
     if expired:
         raise StoreOrderError("store_order_expired")
@@ -1893,11 +2035,12 @@ def cancel_store_order(*, order_id, actor, idempotency_key, reason, reconciliati
 
 @transaction.atomic
 def _cancel_store_order_atomic(
-    *, order_id, actor, idempotency_key, reason, reconciliation_note=None
+    *, order_id, actor, idempotency_key, reason, reconciliation_note=None, contract_version=None
 ):
     if not reason.strip():
         raise StoreOrderError("store_cancellation_reason_required")
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     note = (reconciliation_note or "").strip()
     # Keep the accepted historical fingerprint: omitted and explicit blank notes
     # have always shared the same request identity.
@@ -1951,8 +2094,9 @@ def _cancel_store_order_atomic(
 
 
 @transaction.atomic
-def record_store_payment(*, order_id, actor, idempotency_key, note=""):
+def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_version=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     fingerprint = request_fingerprint({"note": note.strip()})
     if _action_replay(order, "record_payment", idempotency_key, fingerprint):
         return order
@@ -2025,8 +2169,11 @@ def record_store_payment(*, order_id, actor, idempotency_key, note=""):
 
 
 @transaction.atomic
-def refund_store_order(*, order_id, actor, idempotency_key, amount_vnd, note):
+def refund_store_order(
+    *, order_id, actor, idempotency_key, amount_vnd, note, contract_version=None
+):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     fingerprint = request_fingerprint({"amount_vnd": amount_vnd, "note": note.strip()})
     if _action_replay(order, "refund", idempotency_key, fingerprint):
         return order
@@ -2064,8 +2211,9 @@ def refund_store_order(*, order_id, actor, idempotency_key, amount_vnd, note):
 
 
 @transaction.atomic
-def deliver_store_order(*, order_id, actor, idempotency_key):
+def deliver_store_order(*, order_id, actor, idempotency_key, contract_version=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     fingerprint = request_fingerprint({})
     if _action_replay(order, "deliver", idempotency_key, fingerprint):
         return order
@@ -2109,8 +2257,9 @@ def restock_unavailable_reason(order, batch, remaining, *, as_of=None):
 
 
 @transaction.atomic
-def restock_store_order(*, order_id, actor, idempotency_key, allocations):
+def restock_store_order(*, order_id, actor, idempotency_key, allocations, contract_version=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
     fingerprint = request_fingerprint({"allocations": allocations})
     if _action_replay(order, "restock", idempotency_key, fingerprint):
         return order
@@ -2121,9 +2270,9 @@ def restock_store_order(*, order_id, actor, idempotency_key, allocations):
         raise StoreOrderError("store_restock_state_conflict")
     rows = {
         item.pk: item
-        for item in _order_stock_allocations(order).filter(
-            pk__in=allocation_ids, line__product_id=F("batch__farm_product__product_id")
-        )
+        for item in _order_stock_allocations(order)
+        .select_related("line")
+        .filter(pk__in=allocation_ids, line__product_id=F("batch__farm_product__product_id"))
     }
     if len(rows) != len(allocation_ids):
         raise StoreOrderError("store_restock_invalid")
@@ -2141,7 +2290,12 @@ def restock_store_order(*, order_id, actor, idempotency_key, allocations):
         unavailable_reason = restock_unavailable_reason(
             order, batches[allocation.batch_id], remaining, as_of=today
         )
-        if item["quantity"] > remaining or unavailable_reason:
+        limit = (
+            MAX_BASE_QUANTITY
+            if allocation.line.sale_mode_snapshot == SaleMode.WEIGHT
+            else STORE_LEGACY_ALLOCATION_MAX_QUANTITY
+        )
+        if not 1 <= item["quantity"] <= min(remaining, limit) or unavailable_reason:
             raise StoreOrderError(
                 "store_restock_invalid",
                 context={"allocation_id": str(allocation.pk), "reason": unavailable_reason},

@@ -412,9 +412,7 @@ def test_phone_auth_and_completion_have_translated_labels(
     email_input = re.search(r'<input\b[^>]*\sname="email"[^>]*>', signup_content)
     assert email_input
     assert not re.search(r"\srequired(?=\s|=|/?>)", email_input[0])
-    user = User.objects.create_user(
-        name="Pending", login_phone_number="0901234567", locale=language
-    )
+    user = User.objects.create_user(name="Member", login_phone_number="0901234567", locale=language)
     client.force_login(user, backend="identity.backends.CoreAuthenticationBackend")
     response = client.get("/account/complete")
     completion = response.content.decode()

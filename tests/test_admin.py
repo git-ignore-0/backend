@@ -308,8 +308,8 @@ def test_admin_lifecycle_action_requires_change_permission(
     assert response.status_code == (302 if can_change else 200)
     active_user.refresh_from_db()
     assert active_user.status == (target_status if can_change else initial_status)
-    assert IdentityEvent.objects.filter(user=active_user, type=event_type).count() == int(
-        can_change
+    assert IdentityEvent.objects.filter(user=active_user, type=event_type).count() == (
+        int(can_change) + int(event_type == "user.activated")
     )
     assert AuditLog.objects.filter(user=active_user, action=audit_action).count() == int(can_change)
     assert (f'value="{action}"'.encode() in changelist.content) == can_change

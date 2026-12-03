@@ -2,6 +2,7 @@ import re
 
 from rest_framework import serializers
 
+from commerce.sale_quantity import MAX_BASE_QUANTITY
 from commerce.serializers import StrictSerializer
 from farms.models import FarmSupplyRequest
 from farms.serializers import (
@@ -11,6 +12,7 @@ from farms.serializers import (
     FarmProductQuerySerializer,
     JSONIntegerField,
     JSONUUIDField,
+    StockSaleModeSerializer,
 )
 
 
@@ -28,7 +30,7 @@ class ProductIdentityField(serializers.RegexField):
         return super().to_internal_value(data)
 
 
-class FarmerSupplyItemSerializer(StrictSerializer):
+class FarmerSupplyItemSerializer(StockSaleModeSerializer):
     product_id = JSONUUIDField()
     expected_link_id = JSONUUIDField()
     expected_generation = JSONIntegerField(min_value=1, max_value=2_147_483_647)
@@ -36,7 +38,7 @@ class FarmerSupplyItemSerializer(StrictSerializer):
     expected_product_identity = ProductIdentityField(
         regex=r"\A[0-9a-f]{64}\Z", trim_whitespace=False, required=False
     )
-    quantity_units = JSONIntegerField(min_value=1, max_value=2_147_483_647)
+    quantity_units = JSONIntegerField(min_value=1, max_value=MAX_BASE_QUANTITY)
 
 
 class FarmerSupplyWriteSerializer(BulkStockBatchWriteSerializer):

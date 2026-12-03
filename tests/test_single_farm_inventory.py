@@ -7,12 +7,11 @@ import pytest
 from django.utils import timezone
 
 from commerce.inventory import _add_recovery_options, _pack_holds, _partition_assigned
-from commerce.models import CatalogTreeLock, StoreStockReservation
+from commerce.models import StoreStockReservation
 from commerce.serializers import StoreCheckoutSerializer
 from commerce.store_orders import StoreOrderError, create_store_checkout, preview_store_voucher
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from tests.test_csa_rounds import context as context
-from tests.test_csa_rounds import save
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
@@ -263,23 +262,20 @@ def test_checkout_rejects_bool_quantity_at_service_boundary(store_product, payme
 
 @pytest.mark.django_db(transaction=True)
 def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
-    store_product, payment_settings, context
+    store_product,
+    active_user,
+    empty_user_csa_schema_reverse,
 ):
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 
     from memberships.models import CSAStockHold
-
-    # Store persistence crosses the migration boundary; CSA schema is rolled back
-    # alongside it so the test also exercises its independent migration graph.
-    CatalogTreeLock.objects.get_or_create(pk=1)
-    order, _, _ = create_store_checkout(
-        user=None, payload=checkout_payload(store_product, quantity=3)
+    from tests.historical_csa_helpers import (
+        legacy_membership,
+        legacy_selection,
+        legacy_store_history,
     )
-    hold = StoreStockReservation.objects.get(line__order=order)
-    original_assignment = hold.farm_id
-    csa_hold = save(context, quantity=2).stock_holds.get()
-    assert csa_hold.farm_id is not None
+
     latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     legacy = [
         ("commerce", "0016_product_version"),
@@ -288,7 +284,16 @@ def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
     try:
         executor = MigrationExecutor(connection)
         executor.migrate(legacy)
-        apps = executor.loader.project_state(legacy).apps
+        apps = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
+        membership, quota = legacy_membership(apps, user=active_user, product=store_product)
+        order, hold = legacy_store_history(apps, user=None, product=store_product)
+        selected = legacy_selection(apps, membership=membership, quota=quota, product=store_product)
+        csa_hold = apps.get_model("memberships", "CSAStockHold").objects.get(selection=selected)
+        # There is a real supplying Farm, but old records contain no assignment;
+        # the new nullable columns must not invent one during upgrade.
+        assert store_product.farm_offers.get().farm_id is not None
         for app, model in [("commerce", "StoreStockReservation"), ("memberships", "CSAStockHold")]:
             fields = {field.name for field in apps.get_model(app, model)._meta.get_fields()}
             assert "farm" not in fields
@@ -305,7 +310,9 @@ def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
         assert preserved_csa.quantity == csa_hold.quantity
         assert preserved_csa.selection_id == csa_hold.selection_id
         assert preserved_csa.farm_id is None
-        assert original_assignment is not None
+        from memberships.models import Membership
+
+        assert Membership.objects.get(pk=membership.pk).user_id == active_user.pk
     finally:
         MigrationExecutor(connection).migrate(latest)
 

@@ -23,7 +23,13 @@ class UserManager(BaseUserManager):
             raise ValueError("Email or login phone number is required")
         user.set_password(password)
         user.full_clean(exclude={"password"})
-        user.save(using=self._db)
+        from identity.models import AccountStatus
+        from identity.services import create_active_account
+
+        if user.status == AccountStatus.ACTIVE:
+            create_active_account(user, using=self._db)
+        else:
+            user.save(using=self._db)
         return user
 
     def create_superuser(self, email: str, password: str, **extra_fields):
