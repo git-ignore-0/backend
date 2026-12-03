@@ -336,6 +336,10 @@ class StoreSaleLineSerializer(StrictSerializer):
         if self.context.get("commerce_contract") == 2:
             fields["sale_mode"] = serializers.ChoiceField(choices=SaleMode.choices)
             fields["quantity"] = StoreOrderQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
+            if self.context.get("guard_sale_configuration"):
+                fields["expected_sale_configuration_fingerprint"] = serializers.RegexField(
+                    r"\A[0-9a-f]{64}\Z", min_length=64, max_length=64, trim_whitespace=False
+                )
         return fields
 
 

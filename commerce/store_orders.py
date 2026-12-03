@@ -13,7 +13,7 @@ from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
-from commerce.contract import require_weight_contract
+from commerce.contract import require_weight_contract, sale_configuration_fingerprint
 from commerce.inventory import (
     WAITING_STATES,
     active_stock_batches,
@@ -510,6 +510,21 @@ def calculate_store_quote(
         lock=lock,
         include_unavailable_ids=admin_actor is not None,
     )
+    for item in requested:
+        expected = item.get("expected_sale_configuration_fingerprint")
+        if expected is None:
+            continue
+        product = products[item["product_id"]]
+        if expected != sale_configuration_fingerprint(product):
+            reason = (
+                "sale_mode_changed"
+                if item["sale_mode"] != product.sale_mode
+                else "sale_configuration_changed"
+            )
+            raise StoreOrderError(
+                "store_requote_required",
+                context={"reason": reason, "product_id": str(product.pk)},
+            )
     # Match Product -> identity -> address/quota. Shared identity locks allow
     # actor FK writes while cancellation/approval already holds Membership.
     if lock and admin_actor is not None:
@@ -731,6 +746,15 @@ def preview_store_voucher(*, user, payload, draft_coupon=None):
                     quote["inventory"].maximum(product.pk)
                 ),
                 "expected_quota_quantity": quota_quantity,
+                **(
+                    {
+                        "expected_sale_configuration_fingerprint": item[
+                            "expected_sale_configuration_fingerprint"
+                        ]
+                    }
+                    if "expected_sale_configuration_fingerprint" in item
+                    else {}
+                ),
                 **(
                     {
                         "sale_mode": product.sale_mode,

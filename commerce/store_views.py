@@ -20,7 +20,7 @@ from commerce.admin_store_orders import (
     create_admin_store_order,
     quote_admin_store_order,
 )
-from commerce.contract import commerce_contract
+from commerce.contract import commerce_contract, store_purchase_serializer_context
 from commerce.models import (
     StoreGuestLookupSession,
     StoreOrder,
@@ -449,7 +449,7 @@ class SelfStoreVoucherPreviewView(StoreAPIView):
 
     def post(self, request):
         serializer = StoreVoucherPreviewSerializer(
-            data=request.data, context={"commerce_contract": commerce_contract(request)}
+            data=request.data, context=store_purchase_serializer_context(request)
         )
         serializer.is_valid(raise_exception=True)
         try:
@@ -480,7 +480,7 @@ class PublicStoreQuoteView(StoreAPIView):
         if error_response := public_store_scope_error(request):
             return error_response
         serializer = StoreQuoteSerializer(
-            data=request.data, context={"commerce_contract": commerce_contract(request)}
+            data=request.data, context=store_purchase_serializer_context(request)
         )
         serializer.is_valid(raise_exception=True)
         try:
@@ -497,7 +497,7 @@ class PublicStoreCheckoutView(StoreAPIView):
         if error_response := public_store_scope_error(request):
             return error_response
         serializer = StoreCheckoutSerializer(
-            data=request.data, context={"commerce_contract": commerce_contract(request)}
+            data=request.data, context=store_purchase_serializer_context(request)
         )
         if hasattr(request.data, "get") and "delivery_date" not in request.data:
             # Requests created before delivery dates were introduced must replay

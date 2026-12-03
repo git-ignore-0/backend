@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 
+from commerce.contract import sale_configuration_fingerprint
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
     PUBLIC_STORE_MAX_PRICE_VND,
@@ -217,7 +218,10 @@ def public_product_payload(product, request, locale, *, detail=False, contract_v
         "short_description": translation.short_description,
         "retail_price_vnd": product.retail_price_vnd,
         **(
-            product_quantity_payload(product, available_quantity=product.available_quantity)
+            {
+                **product_quantity_payload(product, available_quantity=product.available_quantity),
+                "sale_configuration_fingerprint": sale_configuration_fingerprint(product),
+            }
             if contract_version == 2
             else {"available_quantity": inventory_wire_quantity(product.available_quantity)}
         ),
