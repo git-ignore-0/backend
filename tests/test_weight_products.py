@@ -11,9 +11,11 @@ from django.core.management import call_command
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
 from commerce import services
+from commerce.contract import CommerceContractError
 from commerce.models import (
     CatalogTreeLock,
     Product,
@@ -28,6 +30,7 @@ from memberships.models import CSASelection, CSASelectionLine, CSAStockHold
 from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_commerce_catalog_api import product_payload
 from tests.test_csa_rounds import context as context
+from tests.test_farm_bulk_supply import bulk_payload, bulk_url
 from tests.test_farmer_supply_requests import farmer_client, link_url, supply_payload
 from tests.test_public_store_catalog_api import (
     make_category,
@@ -213,7 +216,11 @@ def test_sale_mode_conversion_round_trips_preserve_product_and_farm(
         assert product.csa_quota_group_id is None and product.csa_quota_cost == 0
         assert Product.objects.count() == 1 and not FarmProductStockBatch.objects.exists()
         assert list(product.translations.values()) == translations
-        assert FarmProduct.objects.values().get(pk=source.pk) == source_before
+        source_after = FarmProduct.objects.values().get(pk=source.pk)
+        assert source_after["version"] == source_before["version"] + version
+        assert {k: v for k, v in source_after.items() if k not in {"version", "updated_at"}} == {
+            k: v for k, v in source_before.items() if k not in {"version", "updated_at"}
+        }
         after = Product.objects.values().get(pk=product.pk)
         changed = {
             "sale_mode",
@@ -396,6 +403,7 @@ def test_sale_mode_conversion_dependency_blocks_capability_and_patch(
     cap = admin_api.get(url, **V2).json()["data"]["capabilities"]["edit_sale_mode"]
     assert cap["allowed"] is False
     assert any(r["code"] == code and r["id"] == str(ref.pk) for r in cap["reasons"])
+    source_before = FarmProduct.objects.values().get(pk=source.pk)
     response = admin_api.patch(
         url,
         {**conversion_payload("weight"), "csa_quota_group_id": None, "csa_quota_cost": 0},
@@ -405,6 +413,7 @@ def test_sale_mode_conversion_dependency_blocks_capability_and_patch(
     assert response.status_code == 409, response.json()
     assert response.json()["errors"][0]["code"] == "product_sale_mode_locked"
     assert Product.objects.values().get(pk=product.pk) == before
+    assert FarmProduct.objects.values().get(pk=source.pk) == source_before
 
 
 @pytest.mark.parametrize("kind", ["selection", "active_hold", "historical_hold"])
@@ -609,8 +618,6 @@ def test_sale_mode_conversion_service_copies_input_and_rechecks_contract(convert
     original = body.copy()
     services.update_product(actor=None, product=product, payload=body, version=version)
     assert body == original
-    from commerce.contract import CommerceContractError
-
     with pytest.raises(CommerceContractError):
         services.update_product(
             actor=None, product=product, payload={"retail_price_vnd": 777}, contract_version=1
@@ -710,6 +717,162 @@ def test_sale_mode_normal_update_preserves_identity_guard_precedence(
     )
     assert response.status_code == 409, response.json()
     assert response.json()["errors"][0]["code"] == "product_unit_in_use"
+
+
+def test_sale_mode_normal_update_keeps_csa_hold_error_precedence(admin_api, context):
+    user, product, _, round_, _ = context
+    csa_rounds.save_selection(
+        round_id=round_.pk, user=user, lines=[{"product_id": product.pk, "quantity": 1}]
+    )
+    response = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{product.pk}",
+        {"unit_label_en": "pack", "csa_quota_cost": 2},
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 409, response.json()
+    assert response.json()["errors"][0]["code"] == "product_csa_hold_in_use"
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+@pytest.mark.parametrize("batch_kind", ["single", "bulk"])
+def test_sale_mode_round_trip_rejects_stale_batch_revision(
+    admin_api, convertible_product, initial_mode, batch_kind
+):
+    product = convertible_product
+    if initial_mode == "weight":
+        product.sale_mode, product.min_order_quantity = "weight", 100
+        product.save()
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    if batch_kind == "single":
+        body = batch_intent(source, 10, initial_mode)
+        url = f"{source_url(source)}/batches"
+    else:
+        body = bulk_payload([source])
+        body["items"][0]["sale_mode"] = initial_mode
+        url = bulk_url(source.farm_id)
+    product_url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    target = "weight" if initial_mode == "unit" else "unit"
+    for mode, version in [(target, 1), (initial_mode, 2)]:
+        response = admin_api.patch(
+            product_url, conversion_payload(mode, version=version), format="json", **V2
+        )
+        assert response.status_code == 200, response.json()
+    response = admin_api.post(url, body, format="json", **V2)
+    assert response.status_code == 409, response.json()
+    assert response.json()["errors"][0]["code"] == "farm_product_version_conflict"
+    source.refresh_from_db()
+    assert source.version == 3 and not source.stock_batches.exists()
+    if batch_kind == "single":
+        body["expected_version"] = 3
+    else:
+        body["items"][0]["expected_version"] = 3
+    created = admin_api.post(url, body, format="json", **V2)
+    assert created.status_code == 201, created.json()
+    assert source.stock_batches.get().quantity_units == 10
+
+
+def test_sale_mode_revision_changes_only_on_successful_conversion(
+    admin_api, convertible_product, django_capture_on_commit_callbacks
+):
+    product = convertible_product
+    active = product.farm_offers.create(
+        farm=Farm.objects.create(name_vi="Farm A", name_en="Farm A"), version=3, supply_generation=2
+    )
+    removed = product.farm_offers.create(
+        farm=Farm.objects.create(name_vi="Farm B", name_en="Farm B"),
+        version=7,
+        supply_generation=9,
+        is_active=False,
+        removed_at=timezone.now(),
+    )
+    other = make_product("other-product", product.category)
+    unrelated = FarmProduct.objects.create(product=other, farm=active.farm, version=5)
+    before = {row["id"]: row for row in FarmProduct.objects.values()}
+    product_url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    normal = admin_api.patch(
+        product_url, {"sale_mode": "unit", "retail_price_vnd": 99000}, format="json", **V2
+    )
+    assert normal.status_code == 200, normal.json()
+    assert {row["id"]: row for row in FarmProduct.objects.values()} == before
+    with django_capture_on_commit_callbacks() as callbacks:
+        rejected = admin_api.patch(
+            product_url,
+            {**conversion_payload("weight", version=2), "primary_image_id": None},
+            format="json",
+            **V2,
+        )
+    assert rejected.status_code == 400 and "primary_image_id" in rejected.json()
+    assert not callbacks
+    assert {row["id"]: row for row in FarmProduct.objects.values()} == before
+    converted = admin_api.patch(
+        product_url, conversion_payload("weight", version=2), format="json", **V2
+    )
+    assert converted.status_code == 200, converted.json()
+    for source, version in [(active, 4), (removed, 8), (unrelated, 5)]:
+        after = FarmProduct.objects.values().get(pk=source.pk)
+        assert after["version"] == version
+        assert {k: v for k, v in after.items() if k not in {"version", "updated_at"}} == {
+            k: v for k, v in before[source.pk].items() if k not in {"version", "updated_at"}
+        }
+    snapshot = {row["id"]: row for row in FarmProduct.objects.values()}
+    stale = admin_api.patch(product_url, conversion_payload("unit", version=2), format="json", **V2)
+    assert stale.status_code == 409 and stale.json()["errors"][0]["code"] == "version_conflict"
+    assert {row["id"]: row for row in FarmProduct.objects.values()} == snapshot
+    assert not FarmProductStockBatch.objects.exists()
+
+
+def test_sale_mode_revision_rolls_back_with_late_product_failure(
+    convertible_product, monkeypatch, django_capture_on_commit_callbacks
+):
+    product = convertible_product
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    before_product = Product.objects.values().get(pk=product.pk)
+    before_source = FarmProduct.objects.values().get(pk=source.pk)
+
+    def fail_translations(*args, **kwargs):
+        raise ValidationError({"translations": "Translation write failed."})
+
+    monkeypatch.setattr(services, "_save_translations", fail_translations)
+    with django_capture_on_commit_callbacks() as callbacks:
+        with pytest.raises(ValidationError):
+            services.update_product(
+                actor=None,
+                product=product,
+                version=1,
+                payload={
+                    "sale_mode": "weight",
+                    "retail_price_vnd": 120000,
+                    "min_order_quantity": 200,
+                },
+            )
+    assert Product.objects.values().get(pk=product.pk) == before_product
+    assert FarmProduct.objects.values().get(pk=source.pk) == before_source
+    assert not callbacks
+
+
+@pytest.mark.parametrize("contract_version", [1, 2])
+def test_sale_mode_delete_service_rechecks_locked_contract(
+    admin_api, convertible_product, contract_version, django_capture_on_commit_callbacks
+):
+    stale = convertible_product
+    image_id = stale.primary_image_id
+    converted = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{stale.pk}", conversion_payload("weight"), format="json", **V2
+    )
+    assert converted.status_code == 200, converted.json()
+    with django_capture_on_commit_callbacks() as callbacks:
+        if contract_version == 1:
+            with pytest.raises(CommerceContractError):
+                services.delete_product(actor=None, product=stale, contract_version=1)
+        else:
+            services.delete_product(actor=None, product=stale, contract_version=2)
+    assert Product.objects.filter(pk=stale.pk).exists() == (contract_version == 1)
+    from content.models import MediaAsset
+
+    assert MediaAsset.objects.filter(pk=image_id).exists() == (contract_version == 1)
+    # Successful deletion schedules media-file cleanup and Store revalidation.
+    assert len(callbacks) == (0 if contract_version == 1 else 2)
 
 
 def test_weight_feature_switch_blocks_create_and_activation_but_allows_discontinuing(

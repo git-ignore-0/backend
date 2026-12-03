@@ -670,3 +670,27 @@ def test_mysql_sale_mode_conversion_first_rejects_waiting_legacy_writer(
         and not FarmSupplyRequest.objects.exists()
         and not StoreOrder.objects.exists()
     )
+
+
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_legacy_delete_recheck_locked_contract(
+    farm_admin_api, convertible_product, conversion_first
+):
+    product = convertible_product
+    converted, deleted = run_in_lock_order(
+        lambda: convert(farm_admin_api, product),
+        lambda: farm_admin_api.delete(f"/api/v1/admin/store-products/{product.pk}", format="json"),
+        left_first=conversion_first,
+    )
+    converted, deleted = converted.result(), deleted.result()
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert deleted.status_code == 409, deleted.data
+        assert deleted.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        product.refresh_from_db()
+        assert product.sale_mode == "weight" and product.version == 2
+        assert product.primary_image_id is not None
+    else:
+        assert deleted.status_code == 204, deleted.data
+        assert converted.status_code == 404, converted.data
+        assert not Product.objects.filter(pk=product.pk).exists()

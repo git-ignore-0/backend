@@ -401,14 +401,12 @@ def _identity_lock_references(product):
     return reasons
 
 
-def _has_pending_supply_request(product, *, with_reason=False):
+def _pending_supply_request_reason(product):
     from farms.models import FarmSupplyRequest, FarmSupplyRequestItem
 
     rows = FarmSupplyRequestItem.objects.filter(
         source__product=product, request__status=FarmSupplyRequest.Status.PENDING
     )
-    if not with_reason:
-        return rows.exists()
     ref = rows.order_by("pk").values("request_id", "request__code").first()
     return (
         {
@@ -448,7 +446,7 @@ def _sale_mode_lock_references(product, *, identity, csa):
         ) or _csa_round_reason(product.csastockhold_set, "csa_history")
         if history:
             reasons.append(history)
-    pending = _has_pending_supply_request(product, with_reason=True)
+    pending = _pending_supply_request_reason(product)
     if pending:
         reasons.append(pending)
     return reasons
@@ -497,7 +495,7 @@ def product_capabilities(product, *, include_sale_mode=False):
     pending = (
         any(r["code"] == "pending_supply_request" for r in sale_mode)
         if include_sale_mode
-        else _has_pending_supply_request(product)
+        else _pending_supply_request_reason(product) is not None
     )
     return {
         "edit_identity": {
@@ -565,23 +563,20 @@ def update_product(*, actor, product, payload, version=None, contract_version=2)
     previous_slug = product.slug
     if "sku" in data:
         data["sku"] = data["sku"].strip().upper()
-    changes_identity = any(
-        field in data and data[field] != getattr(product, field)
-        for field in PRODUCT_IDENTITY_FIELDS
-    )
-    changes_csa = any(
-        field in data and data[field] != getattr(product, field) for field in PRODUCT_CSA_FIELDS
-    )
-    if (changes_identity or changes_csa) and (
-        hold if changes_sale_mode else _product_stock_holds(product).exists()
-    ):
-        raise CatalogConflict("product_csa_hold_in_use")
-    if changes_identity and (
-        identity
-        if changes_sale_mode
-        else (_identity_lock_references(product) or _has_pending_supply_request(product))
-    ):
-        raise CatalogConflict("product_unit_in_use")
+    if not changes_sale_mode:
+        changes_identity = any(
+            field in data and data[field] != getattr(product, field)
+            for field in PRODUCT_IDENTITY_FIELDS
+        )
+        changes_csa = any(
+            field in data and data[field] != getattr(product, field) for field in PRODUCT_CSA_FIELDS
+        )
+        if (changes_identity or changes_csa) and _product_stock_holds(product).exists():
+            raise CatalogConflict("product_csa_hold_in_use")
+        if changes_identity and (
+            _identity_lock_references(product) or _pending_supply_request_reason(product)
+        ):
+            raise CatalogConflict("product_unit_in_use")
     translations = prepare_product_translations(data.pop("translations", None), instance=product)
     previous_image = product.primary_image
     requested_category_id = data.pop("category_id", product.category_id)
@@ -628,6 +623,10 @@ def update_product(*, actor, product, payload, version=None, contract_version=2)
         product.save()
     except IntegrityError as error:
         raise ValidationError({"sku": "SKU or slug is already in use."}) from error
+    if changes_sale_mode:
+        for source in product.farm_offers.select_for_update().order_by("pk"):
+            source.version += 1
+            source.save(update_fields=["version", "updated_at"])
     _save_translations(ProductTranslation, "product", product, translations)
     if previous_image and previous_image.pk != product.primary_image_id:
         delete_orphan_media_asset(asset_id=previous_image.pk, storage_prefix="products")
@@ -679,8 +678,9 @@ def transition_product(*, actor, product_id, expected_status, target_status, ver
 
 
 @transaction.atomic
-def delete_product(*, actor, product, version=None):
+def delete_product(*, actor, product, version=None, contract_version=2):
     product = Product.objects.select_for_update().get(pk=product.pk)
+    require_weight_contract(product.sale_mode, contract_version)
     _check_product_version(product, version)
     image_id = product.primary_image_id
     slug = product.slug

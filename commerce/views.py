@@ -764,11 +764,17 @@ class AdminProductViewSet(viewsets.ViewSet):
 
     def destroy(self, request, pk=None):
         product = get_object_or_404(Product, pk=pk)
-        require_weight_contract(product.sale_mode, commerce_contract(request))
+        contract_version = commerce_contract(request)
+        require_weight_contract(product.sale_mode, contract_version)
         serializer = ProductVersionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            delete_product(actor=request.user, product=product, **serializer.validated_data)
+            delete_product(
+                actor=request.user,
+                product=product,
+                contract_version=contract_version,
+                **serializer.validated_data,
+            )
         except Product.DoesNotExist as error:
             raise NotFound() from error
         except CatalogConflict as error:
