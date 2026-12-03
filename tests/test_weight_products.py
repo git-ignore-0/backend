@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 from io import StringIO
 from json import loads
@@ -8,15 +9,26 @@ import pytest
 from django.apps import apps
 from django.core.management import call_command
 from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import CatalogTreeLock, Product, StoreOrder, StoreStockReservation
-from farms.models import FarmProductStockBatch
+from commerce import services
+from commerce.models import (
+    CatalogTreeLock,
+    Product,
+    StoreOrder,
+    StoreOrderLine,
+    StoreStockReservation,
+)
+from farms.models import Farm, FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
 from farms.preflight import validate_lifecycle_preflight
 from memberships import csa_rounds
+from memberships.models import CSASelection, CSASelectionLine, CSAStockHold
 from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_commerce_catalog_api import product_payload
 from tests.test_csa_rounds import context as context
+from tests.test_farmer_supply_requests import farmer_client, link_url, supply_payload
 from tests.test_public_store_catalog_api import (
     make_category,
     make_image,
@@ -25,9 +37,11 @@ from tests.test_public_store_catalog_api import (
 )
 from tests.test_store_delivery import checkout_body, member_client
 from tests.test_store_delivery import companion as companion
+from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
+from tests.test_weight_farms import batch_intent, source_url
 
 pytestmark = pytest.mark.django_db
 ADMIN_PRODUCTS = "/api/v1/admin/store-products"
@@ -102,7 +116,7 @@ def test_weight_product_minimum_requires_a_positive_json_integer(
     assert not Product.objects.exists()
 
 
-def test_weight_product_rejects_quota_and_cannot_change_mode_or_minimum(
+def test_weight_product_rejects_quota_and_keeps_minimum_immutable_without_conversion(
     admin_api, settings, weight_payload
 ):
     settings.COMMERCE_WEIGHT_ENABLED = True
@@ -141,6 +155,561 @@ def test_weight_product_rejects_quota_and_cannot_change_mode_or_minimum(
     assert admin_api.patch(url, {"sale_mode": "unit"}, format="json").status_code == 409
     product = Product.objects.get(sku="PORK")
     assert (product.sale_mode, product.min_order_quantity, product.version) == ("weight", 100, 1)
+
+
+def conversion_payload(mode, *, version=1):
+    data = {"version": version, "sale_mode": mode, "retail_price_vnd": "120000"}
+    if mode == "weight":
+        return {**data, "min_order_quantity": 200}
+    return {**data, "unit_size": "500.000", "unit_label_vi": "g", "unit_label_en": "g"}
+
+
+@pytest.fixture
+def convertible_product(settings):
+    settings.COMMERCE_WEIGHT_ENABLED = True
+    CatalogTreeLock.objects.get_or_create(pk=1)
+    return make_product("convertible", make_category("convertible"))
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+@pytest.mark.parametrize("status", ["draft", "active", "discontinued"])
+def test_sale_mode_conversion_round_trips_preserve_product_and_farm(
+    admin_api, convertible_product, initial_mode, status, django_capture_on_commit_callbacks
+):
+    product = convertible_product
+    product.status = status
+    product.is_active = status != "discontinued"
+    product.is_published = status == "active"
+    if initial_mode == "weight":
+        product.sale_mode, product.min_order_quantity = "weight", 100
+    product.save()
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    source_before = FarmProduct.objects.values().get(pk=source.pk)
+    before = Product.objects.values().get(pk=product.pk)
+    translations = list(product.translations.values())
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    old_caps = admin_api.get(url).json()["data"]["capabilities"] if initial_mode == "unit" else None
+    assert "edit_sale_mode" not in (old_caps or {})
+    for version in range(1, 5):
+        mode = "weight" if product.sale_mode == "unit" else "unit"
+        with django_capture_on_commit_callbacks() as callbacks:
+            response = admin_api.patch(
+                url, conversion_payload(mode, version=version), format="json", **V2
+            )
+        assert response.status_code == 200, response.json()
+        assert len(callbacks) == 1
+        product.refresh_from_db()
+        data = response.json()["data"]
+        assert product.sale_mode == data["sale_mode"] == mode
+        assert product.version == data["version"] == version + 1
+        assert product.retail_price_vnd == 120000
+        assert product.min_order_quantity == (200 if mode == "weight" else None)
+        assert product.unit_size == Decimal("1.000" if mode == "weight" else "500.000")
+        assert product.unit_label_vi == product.unit_label_en == ("kg" if mode == "weight" else "g")
+        assert data["min_order_quantity"] == (200 if mode == "weight" else 1)
+        assert data["price_basis_quantity"] == (1000 if mode == "weight" else 1)
+        assert data["capabilities"]["edit_sale_mode"] == {"allowed": True, "reasons": []}
+        assert data["capabilities"]["delete"]["allowed"] is False
+        assert product.csa_quota_group_id is None and product.csa_quota_cost == 0
+        assert Product.objects.count() == 1 and not FarmProductStockBatch.objects.exists()
+        assert list(product.translations.values()) == translations
+        assert FarmProduct.objects.values().get(pk=source.pk) == source_before
+        after = Product.objects.values().get(pk=product.pk)
+        changed = {
+            "sale_mode",
+            "min_order_quantity",
+            "unit_size",
+            "unit_label_vi",
+            "unit_label_en",
+            "retail_price_vnd",
+            "version",
+            "updated_at",
+        }
+        assert {k: v for k, v in after.items() if k not in changed} == {
+            k: v for k, v in before.items() if k not in changed
+        }
+
+
+@pytest.mark.parametrize(
+    "mode,field",
+    [
+        ("weight", "version"),
+        ("weight", "retail_price_vnd"),
+        ("weight", "min_order_quantity"),
+        ("unit", "version"),
+        ("unit", "retail_price_vnd"),
+        ("unit", "unit_size"),
+        ("unit", "unit_label_vi"),
+        ("unit", "unit_label_en"),
+    ],
+)
+def test_sale_mode_conversion_requires_explicit_new_fields(
+    admin_api, convertible_product, mode, field
+):
+    product = convertible_product
+    if mode == "unit":
+        product.sale_mode, product.min_order_quantity = "weight", 100
+        product.save()
+    before = Product.objects.values().get(pk=product.pk)
+    body = conversion_payload(mode)
+    del body[field]
+    response = admin_api.patch(f"{ADMIN_PRODUCTS}/{product.pk}", body, format="json", **V2)
+    assert response.status_code == 400, response.json()
+    assert field in response.json()
+    assert Product.objects.values().get(pk=product.pk) == before
+
+
+@pytest.mark.parametrize("mode", ["unit", "weight"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("retail_price_vnd", 0),
+        ("retail_price_vnd", -1),
+        ("retail_price_vnd", 9223372036854775808),
+        ("csa_quota_cost", 1),
+        ("sale_mode", "bad"),
+    ],
+)
+def test_sale_mode_conversion_invalid_shared_fields(
+    admin_api, convertible_product, mode, field, value
+):
+    product = convertible_product
+    if mode == "unit":
+        product.sale_mode, product.min_order_quantity = "weight", 100
+        product.save()
+    before = Product.objects.values().get(pk=product.pk)
+    response = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{product.pk}",
+        {**conversion_payload(mode), field: value},
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 400, response.json()
+    assert field in response.json()
+    assert Product.objects.values().get(pk=product.pk) == before
+
+
+@pytest.mark.parametrize("minimum", [0, -1, 2147483648, 1.5, "200", True, None])
+def test_sale_mode_conversion_invalid_weight_minimum(admin_api, convertible_product, minimum):
+    response = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{convertible_product.pk}",
+        {**conversion_payload("weight"), "min_order_quantity": minimum},
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 400
+    assert "min_order_quantity" in response.json()
+    convertible_product.refresh_from_db()
+    assert convertible_product.version == 1 and convertible_product.sale_mode == "unit"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("unit_size", "0"),
+        ("unit_size", "1.0001"),
+        ("unit_size", "10000000"),
+        ("unit_label_vi", ""),
+        ("unit_label_en", " "),
+        ("min_order_quantity", 200),
+    ],
+)
+def test_sale_mode_conversion_invalid_unit_configuration(
+    admin_api, convertible_product, field, value
+):
+    product = convertible_product
+    product.sale_mode, product.min_order_quantity = "weight", 100
+    product.save()
+    response = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{product.pk}",
+        {**conversion_payload("unit"), field: value},
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 400, response.json()
+    assert field in response.json()
+    product.refresh_from_db()
+    assert product.sale_mode == "weight" and product.version == 1
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "active",
+        "expired",
+        "cancelled",
+        "legacy_supply",
+        "quota",
+        "pending_review",
+        "delivered",
+        "cancelled_order",
+    ],
+)
+def test_sale_mode_conversion_dependency_blocks_capability_and_patch(
+    admin_api, convertible_product, blocker
+):
+    product = convertible_product
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    assert admin_api.get(url, **V2).json()["data"]["capabilities"]["edit_sale_mode"]["allowed"]
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    today = timezone.localdate()
+    code = "stock_batch"
+    if blocker in {"active", "expired", "cancelled"}:
+        day = today - timedelta(days=3) if blocker == "expired" else today
+        ref = source.stock_batches.create(
+            start_date=day,
+            end_date=day,
+            quantity_units=1,
+            cancelled_at=timezone.now() if blocker == "cancelled" else None,
+        )
+    elif blocker == "legacy_supply":
+        ref = LegacyFarmWeeklySupply.objects.create(
+            farm_product=source, week_start=today, quantity_units=0
+        )
+        code = "legacy_supply"
+    elif blocker == "quota":
+        ref = make_quota_group()
+        product.csa_quota_group, product.csa_quota_cost = ref, 1
+        product.save()
+        code = "csa_quota"
+    else:
+        ref = StoreOrder.objects.create(
+            reference_code="BLOCKER",
+            create_idempotency_key=uuid4(),
+            status="cancelled" if blocker == "cancelled_order" else blocker,
+            subtotal_vnd=1,
+            shipping_fee_vnd=0,
+            total_vnd=1,
+        )
+        StoreOrderLine.objects.create(
+            order=ref,
+            product=product,
+            position=0,
+            unit_size_snapshot=1,
+            unit_price_vnd_snapshot=1,
+            quantity=1,
+            cash_quantity=1,
+            cash_subtotal_vnd=1,
+        )
+        code = "store_order"
+    before = Product.objects.values().get(pk=product.pk)
+    cap = admin_api.get(url, **V2).json()["data"]["capabilities"]["edit_sale_mode"]
+    assert cap["allowed"] is False
+    assert any(r["code"] == code and r["id"] == str(ref.pk) for r in cap["reasons"])
+    response = admin_api.patch(
+        url,
+        {**conversion_payload("weight"), "csa_quota_group_id": None, "csa_quota_cost": 0},
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 409, response.json()
+    assert response.json()["errors"][0]["code"] == "product_sale_mode_locked"
+    assert Product.objects.values().get(pk=product.pk) == before
+
+
+@pytest.mark.parametrize("kind", ["selection", "active_hold", "historical_hold"])
+def test_sale_mode_conversion_csa_history_without_other_blockers(
+    admin_api, convertible_product, context, kind
+):
+    _, _, membership, round_, _ = context
+    product = convertible_product
+    selection = CSASelection.objects.create(
+        round=round_,
+        membership=membership,
+        state="cancelled" if kind != "active_hold" else "selecting",
+    )
+    if kind == "selection":
+        CSASelectionLine.objects.create(
+            selection=selection, product=product, quantity=1, snapshot={}
+        )
+    else:
+        CSAStockHold.objects.create(selection=selection, product=product, quantity=1)
+    code = "csa_hold" if kind == "active_hold" else "csa_history"
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    cap = admin_api.get(url, **V2).json()["data"]["capabilities"]["edit_sale_mode"]
+    assert cap == {
+        "allowed": False,
+        "reasons": [{"code": code, "id": str(round_.pk), "label": round_.name}],
+    }
+    before = Product.objects.values().get(pk=product.pk)
+    assert (
+        admin_api.patch(url, conversion_payload("weight"), format="json", **V2).json()["errors"][0][
+            "code"
+        ]
+        == "product_sale_mode_locked"
+    )
+    assert Product.objects.values().get(pk=product.pk) == before
+
+
+def test_sale_mode_conversion_pending_and_rejected_supply_history(admin_api, convertible_product):
+    product = convertible_product
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    farmer = farmer_client(admin_api.post(link_url(source), {}, format="json"))
+    body = supply_payload([source])
+    submitted = farmer.post("/api/v1/farmer/supply-requests", body, format="json")
+    assert submitted.status_code == 201, submitted.json()
+    entry = submitted.json()["data"]
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    cap = admin_api.get(url, **V2).json()["data"]["capabilities"]["edit_sale_mode"]
+    assert cap == {
+        "allowed": False,
+        "reasons": [{"code": "pending_supply_request", "id": entry["id"], "label": entry["code"]}],
+    }
+    before = Product.objects.values().get(pk=product.pk)
+    rejected = admin_api.patch(url, conversion_payload("weight"), format="json", **V2)
+    assert rejected.status_code == 409
+    assert rejected.json()["errors"][0]["code"] == "product_sale_mode_locked"
+    assert Product.objects.values().get(pk=product.pk) == before
+    decision = admin_api.post(
+        f"/api/v1/admin/farm-supply-requests/{entry['id']}/reject",
+        {"idempotency_key": str(uuid4()), "reason": "Not supplied"},
+        format="json",
+    )
+    assert decision.status_code == 200, decision.json()
+    history_url = f"/api/v1/farmer/supply-requests/{entry['id']}"
+    history = farmer.get(history_url).json()
+    assert (
+        admin_api.patch(url, conversion_payload("weight"), format="json", **V2).status_code == 200
+    )
+    assert farmer.get(history_url).json() == history
+    replay = farmer.post("/api/v1/farmer/supply-requests", body, format="json")
+    assert replay.status_code == 200 and replay.json()["data"]["id"] == entry["id"]
+    stale = farmer.post(
+        "/api/v1/farmer/supply-requests", {**body, "idempotency_key": str(uuid4())}, format="json"
+    )
+    assert stale.status_code == 409
+    assert stale.json()["errors"][0]["code"] == "commerce_contract_upgrade_required"
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+def test_sale_mode_conversion_stale_farm_checkout_and_public_projection(
+    admin_api, convertible_product, initial_mode, payment_settings
+):
+    product = convertible_product
+    if initial_mode == "weight":
+        product.sale_mode, product.min_order_quantity = "weight", 100
+        product.save()
+    old_price = product.retail_price_vnd
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    farmer = farmer_client(admin_api.post(link_url(source), {}, format="json"))
+    supply = supply_payload([source])
+    supply["items"][0]["sale_mode"] = initial_mode
+    batch = batch_intent(source, 2000, initial_mode)
+    checkout = guest_payload(
+        product, quantity=200 if initial_mode == "weight" else 1, expected_available=0
+    )
+    checkout["lines"][0]["sale_mode"] = initial_mode
+    target = "weight" if initial_mode == "unit" else "unit"
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    assert admin_api.patch(url, conversion_payload(target), format="json", **V2).status_code == 200
+    stale_supply = farmer.post("/api/v1/farmer/supply-requests", supply, format="json", **V2)
+    assert stale_supply.status_code == 409, stale_supply.json()
+    assert stale_supply.json()["errors"][0]["code"] == "product_identity_changed"
+    stale_batch = admin_api.post(f"{source_url(source)}/batches", batch, format="json", **V2)
+    assert (
+        stale_batch.status_code == 409
+        and stale_batch.json()["errors"][0]["code"] == "product_identity_changed"
+    )
+    stale_checkout = APIClient().post(
+        "/api/v1/public/store-checkouts", checkout, format="json", **V2
+    )
+    assert stale_checkout.status_code == 409, stale_checkout.json()
+    assert stale_checkout.json()["errors"][0]["context"]["reason"] == "sale_mode_changed"
+    assert not StoreOrder.objects.exists() and not source.stock_batches.exists()
+    product.refresh_from_db()
+    catalog = APIClient().get(f"{PUBLIC_PRODUCTS}/{product.slug}?locale=vi", **V2).json()["data"]
+    assert catalog["sale_mode"] == target and catalog["available_quantity"] == 0
+    assert catalog["min_order_quantity"] == (200 if target == "weight" else 1)
+    assert catalog["price_basis_quantity"] == (1000 if target == "weight" else 1)
+    assert catalog["unit_label"] == ("kg" if target == "weight" else "g")
+    minimum_price = 24000 if target == "weight" else 120000
+    for price, expected in [(minimum_price, 1), (minimum_price - 1, 0)]:
+        filtered = APIClient().get(f"{PUBLIC_PRODUCTS}?locale=vi&price_max={price}", **V2)
+        assert filtered.status_code == 200
+        assert filtered.json()["meta"]["total"] == expected
+    # A round trip restores neither price nor unit configuration. Existing checkout
+    # expected pricing still protects a stale cart even though the mode matches again.
+    assert (
+        admin_api.patch(
+            url, conversion_payload(initial_mode, version=2), format="json", **V2
+        ).status_code
+        == 200
+    )
+    assert old_price != 120000
+    price_conflict = APIClient().post(
+        "/api/v1/public/store-checkouts", checkout, format="json", **V2
+    )
+    assert price_conflict.status_code == 409
+    assert price_conflict.json()["errors"][0]["context"]["reason"] == "price_changed"
+    source.refresh_from_db()
+    created = admin_api.post(
+        f"{source_url(source)}/batches",
+        batch_intent(source, 2000, initial_mode),
+        format="json",
+        **V2,
+    )
+    assert created.status_code == 201, created.json()
+    product.refresh_from_db()
+    catalog = APIClient().get(f"{PUBLIC_PRODUCTS}/{product.slug}?locale=vi", **V2).json()["data"]
+    assert catalog["available_quantity"] == 2000
+    assert source.stock_batches.get().quantity_units == 2000
+
+
+def test_sale_mode_conversion_csa_payload_version_flag_and_atomic_validation(
+    admin_api, convertible_product, settings, django_capture_on_commit_callbacks
+):
+    product = convertible_product
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    before = Product.objects.values().get(pk=product.pk)
+    settings.COMMERCE_WEIGHT_ENABLED = False
+    response = admin_api.patch(url, conversion_payload("weight"), format="json", **V2)
+    assert (
+        response.status_code == 409
+        and response.json()["errors"][0]["code"] == "commerce_weight_disabled"
+    )
+    settings.COMMERCE_WEIGHT_ENABLED = True
+    group = make_quota_group()
+    for body, field in [
+        (
+            {**conversion_payload("weight"), "csa_quota_group_id": str(group.pk)},
+            "csa_quota_group_id",
+        ),
+        ({**conversion_payload("weight"), "primary_image_id": None}, "primary_image_id"),
+    ]:
+        with django_capture_on_commit_callbacks() as callbacks:
+            response = admin_api.patch(url, body, format="json", **V2)
+        assert response.status_code == 400 and field in response.json()
+        assert Product.objects.values().get(pk=product.pk) == before
+        assert not callbacks
+    assert (
+        admin_api.patch(url, conversion_payload("weight"), format="json", **V2).status_code == 200
+    )
+    response = admin_api.patch(url, conversion_payload("unit", version=1), format="json", **V2)
+    assert (
+        response.status_code == 409 and response.json()["errors"][0]["code"] == "version_conflict"
+    )
+    response = admin_api.patch(
+        url,
+        {
+            **conversion_payload("unit", version=2),
+            "csa_quota_group_id": str(group.pk),
+            "csa_quota_cost": 1,
+        },
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 400 and "csa_quota_group_id" in response.json()
+
+
+def test_sale_mode_conversion_service_copies_input_and_rechecks_contract(convertible_product):
+    product = convertible_product
+    body = conversion_payload("weight")
+    body["retail_price_vnd"] = 120000
+    version = body.pop("version")
+    original = body.copy()
+    services.update_product(actor=None, product=product, payload=body, version=version)
+    assert body == original
+    from commerce.contract import CommerceContractError
+
+    with pytest.raises(CommerceContractError):
+        services.update_product(
+            actor=None, product=product, payload={"retail_price_vnd": 777}, contract_version=1
+        )
+    product.refresh_from_db()
+    assert product.retail_price_vnd == 120000 and product.version == 2
+
+
+def test_sale_mode_capability_reuses_dependency_queries_and_stays_out_of_lists(
+    admin_api, convertible_product
+):
+    with CaptureQueriesContext(connection) as queries:
+        caps = services.product_capabilities(convertible_product, include_sale_mode=True)
+    sql = [q["sql"].lower() for q in queries]
+    for table in [
+        "farms_farmproductstockbatch",
+        "farms_legacyfarmweeklysupply",
+        "commerce_storeorderline",
+        "farms_farmsupplyrequestitem",
+        "memberships_csaselectionline",
+    ]:
+        assert sum(f'from "{table}"' in s or f"from `{table}`" in s for s in sql) == 1
+    assert caps["edit_sale_mode"] == {"allowed": True, "reasons": []}
+    legacy = services.product_capabilities(convertible_product)
+    assert {k: v for k, v in caps.items() if k != "edit_sale_mode"} == legacy
+    for url in [ADMIN_PRODUCTS, f"{PUBLIC_PRODUCTS}?locale=vi"]:
+        with CaptureQueriesContext(connection) as queries:
+            response = admin_api.get(url, **V2)
+        assert response.status_code == 200
+        assert "capabilities" not in response.json()["data"][0]
+        assert not any("farms_farmsupplyrequestitem" in q["sql"].lower() for q in queries)
+
+
+def test_sale_mode_normal_updates_and_weight_normalization(
+    admin_api, convertible_product, settings
+):
+    product = convertible_product
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    response = admin_api.patch(
+        url,
+        {
+            **conversion_payload("weight"),
+            "unit_size": "5.000",
+            "unit_label_vi": "ignored",
+            "unit_label_en": "ignored",
+        },
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 200, response.json()
+    assert response.json()["data"]["unit_size"] == "1.000"
+    assert response.json()["data"]["unit_label_en"] == "kg"
+    for body in [
+        {"sale_mode": "weight"},
+        {"retail_price_vnd": 100000},
+        {
+            "translations": [
+                {"locale": "en", "name": "Changed name"},
+                {"locale": "vi", "name": "Tên mới"},
+            ]
+        },
+    ]:
+        response = admin_api.patch(url, body, format="json", **V2)
+        assert response.status_code == 200, response.json()
+    product.refresh_from_db()
+    version = product.version
+    response = admin_api.patch(
+        url, {"sale_mode": "weight", "min_order_quantity": 500}, format="json", **V2
+    )
+    assert response.status_code == 400 and "min_order_quantity" in response.json()
+    product.refresh_from_db()
+    assert product.version == version and product.min_order_quantity == 200
+    settings.COMMERCE_WEIGHT_ENABLED = False
+    response = admin_api.patch(
+        url, conversion_payload("unit", version=version), format="json", **V2
+    )
+    assert response.status_code == 200, response.json()
+    assert response.json()["data"]["sale_mode"] == "unit"
+    names = {item["locale"]: item["name"] for item in response.json()["data"]["translations"]}
+    assert names["en"] == "Changed name"
+
+
+def test_sale_mode_normal_update_preserves_identity_guard_precedence(
+    admin_api, convertible_product
+):
+    product = convertible_product
+    product.sale_mode, product.min_order_quantity = "weight", 100
+    product.save()
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    today = timezone.localdate()
+    source.stock_batches.create(start_date=today, end_date=today, quantity_units=100)
+    response = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{product.pk}",
+        {"unit_label_en": "pack", "min_order_quantity": 500},
+        format="json",
+        **V2,
+    )
+    assert response.status_code == 409, response.json()
+    assert response.json()["errors"][0]["code"] == "product_unit_in_use"
 
 
 def test_weight_feature_switch_blocks_create_and_activation_but_allows_discontinuing(
@@ -305,7 +874,7 @@ def test_csa_existing_hold_cannot_be_reduced_or_written_as_weight(context):
         round_id=round_.pk, user=user, lines=[{"product_id": unit.pk, "quantity": 2}]
     )
     # Simulate an inconsistent linked selection through the database, bypassing
-    # the catalog service, which makes sale mode immutable.
+    # the catalog service, which rejects conversion once this product has stock.
     Product.objects.filter(pk=unit.pk).update(
         sale_mode="weight", min_order_quantity=100, csa_quota_group=None, csa_quota_cost=0
     )

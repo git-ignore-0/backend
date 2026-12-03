@@ -480,7 +480,11 @@ def product_payload(item, request, *, include_document=True, contract_version):
         "status": item.status,
         "version": item.version,
         **legacy_product_flags(item.status),
-        **({"capabilities": product_capabilities(item)} if include_document else {}),
+        **(
+            {"capabilities": product_capabilities(item, include_sale_mode=contract_version == 2)}
+            if include_document
+            else {}
+        ),
         "translations": _translations(item, include_document=include_document),
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
@@ -708,7 +712,13 @@ class AdminProductViewSet(viewsets.ViewSet):
         try:
             data = dict(serializer.validated_data)
             version = data.pop("version", None)
-            update_product(actor=request.user, product=product, payload=data, version=version)
+            update_product(
+                actor=request.user,
+                product=product,
+                payload=data,
+                version=version,
+                contract_version=contract_version,
+            )
         except Product.DoesNotExist as error:
             raise NotFound() from error
         except CatalogConflict as error:

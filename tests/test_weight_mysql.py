@@ -27,11 +27,15 @@ from tests.test_admin_store_order_creation import order_body
 from tests.test_farmer_supply_requests import farmer_client, link_url, supply_payload
 from tests.test_farms_api import farm_admin_api as farm_admin_api
 from tests.test_product_lifecycle_locking import run_in_lock_order
+from tests.test_public_store_catalog_api import make_quota_group
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 from tests.test_store_workflow_api import admin as admin
+from tests.test_weight_farms import batch_intent, source_url
+from tests.test_weight_products import conversion_payload
+from tests.test_weight_products import convertible_product as convertible_product
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -412,3 +416,257 @@ def test_mysql_weight_fulfillment_survives_sales_switch_off(
         assert refunded["refund_amount_vnd"] == "120000"
         assert refunded["payment_status"] == "refunded"
         assert StoreStockMovement.objects.get(kind="restock").quantity == 2_000
+
+
+@pytest.fixture
+def conversion_source(convertible_product):
+    return FarmProduct.objects.create(
+        product=convertible_product,
+        farm=Farm.objects.create(name_vi="Farm", name_en="Farm"),
+    )
+
+
+def set_conversion_initial_mode(source, mode):
+    source.product.sale_mode = mode
+    source.product.min_order_quantity = 100 if mode == "weight" else None
+    source.product.save(update_fields=["sale_mode", "min_order_quantity"])
+
+
+def convert(client, product):
+    target = "weight" if product.sale_mode == "unit" else "unit"
+    return client.patch(
+        f"/api/v1/admin/store-products/{product.pk}",
+        conversion_payload(target),
+        format="json",
+        **CONTRACT_V2,
+    )
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_batch_creation(
+    farm_admin_api, conversion_source, initial_mode, conversion_first
+):
+    source = conversion_source
+    set_conversion_initial_mode(source, initial_mode)
+    body = batch_intent(source, 2000, initial_mode)
+    converted, stocked = run_in_lock_order(
+        lambda: convert(farm_admin_api, source.product),
+        lambda: farm_admin_api.post(
+            f"{source_url(source)}/batches", body, format="json", **CONTRACT_V2
+        ),
+        left_first=conversion_first,
+    )
+    converted, stocked = converted.result(), stocked.result()
+    source.product.refresh_from_db()
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert stocked.status_code == 409, stocked.data
+        assert stocked.data["errors"][0]["code"] == "product_identity_changed"
+        assert not source.stock_batches.exists()
+    else:
+        assert stocked.status_code == 201, stocked.data
+        assert converted.status_code == 409, converted.data
+        assert converted.data["errors"][0]["code"] == "product_sale_mode_locked"
+        assert source.product.sale_mode == initial_mode and source.product.version == 1
+        assert source.stock_batches.get().quantity_units == 2000
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_pending_supply(
+    farm_admin_api, conversion_source, initial_mode, conversion_first
+):
+    source = conversion_source
+    set_conversion_initial_mode(source, initial_mode)
+    farmer = farmer_client(farm_admin_api.post(link_url(source), {}, format="json"))
+    body = supply_payload([source])
+    body["items"][0]["sale_mode"] = initial_mode
+    converted, submitted = run_in_lock_order(
+        lambda: convert(farm_admin_api, source.product),
+        lambda: farmer.post("/api/v1/farmer/supply-requests", body, format="json", **CONTRACT_V2),
+        left_first=conversion_first,
+    )
+    converted, submitted = converted.result(), submitted.result()
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert submitted.status_code == 409, submitted.data
+        assert submitted.data["errors"][0]["code"] == "product_identity_changed"
+        assert not FarmSupplyRequest.objects.exists()
+    else:
+        assert submitted.status_code == 201, submitted.data
+        assert converted.status_code == 409, converted.data
+        assert converted.data["errors"][0]["code"] == "product_sale_mode_locked"
+        assert FarmSupplyRequest.objects.get().status == "pending"
+        source.product.refresh_from_db()
+        assert source.product.sale_mode == initial_mode and source.product.version == 1
+    assert not source.stock_batches.exists()
+
+
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_csa_configuration(
+    farm_admin_api, conversion_source, conversion_first
+):
+    product = conversion_source.product
+    group = make_quota_group()
+    converted, configured = run_in_lock_order(
+        lambda: convert(farm_admin_api, product),
+        lambda: farm_admin_api.patch(
+            f"/api/v1/admin/store-products/{product.pk}",
+            {"csa_quota_group_id": str(group.pk), "csa_quota_cost": 1},
+            format="json",
+            **CONTRACT_V2,
+        ),
+        left_first=conversion_first,
+        lock_model=CatalogTreeLock,
+    )
+    converted, configured = converted.result(), configured.result()
+    product.refresh_from_db()
+    assert product.version == 2
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert configured.status_code == 400, configured.data
+        assert product.sale_mode == "weight" and product.csa_quota_group_id is None
+    else:
+        assert configured.status_code == 200, configured.data
+        assert converted.status_code == 409, converted.data
+        assert converted.data["errors"][0]["code"] == "version_conflict"
+        assert product.sale_mode == "unit" and product.csa_quota_group_id == group.pk
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_order_creation(
+    farm_admin_api, conversion_source, initial_mode, conversion_first, supported_area
+):
+    source = conversion_source
+    set_conversion_initial_mode(source, initial_mode)
+    product = source.product
+    body = order_body(product, kind="historical", quantity=200 if initial_mode == "weight" else 1)
+    body["lines"][0]["sale_mode"] = initial_mode
+    quote = farm_admin_api.post(f"{ADMIN_ORDERS}/quote", body, format="json", **CONTRACT_V2)
+    assert quote.status_code == 200, quote.data
+    payload = {
+        **body,
+        "confirmation": quote.data["data"]["confirmation"],
+        "idempotency_key": str(uuid4()),
+    }
+    converted, ordered = run_in_lock_order(
+        lambda: convert(farm_admin_api, product),
+        lambda: farm_admin_api.post(ADMIN_ORDERS, payload, format="json", **CONTRACT_V2),
+        left_first=conversion_first,
+    )
+    converted, ordered = converted.result(), ordered.result()
+    product.refresh_from_db()
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert ordered.status_code == 409, ordered.data
+        assert ordered.data["errors"][0]["context"]["reason"] == "sale_mode_changed"
+        assert not StoreOrder.objects.exists()
+    else:
+        assert ordered.status_code == 201, ordered.data
+        assert converted.status_code == 409, converted.data
+        assert converted.data["errors"][0]["code"] == "product_sale_mode_locked"
+        assert product.sale_mode == initial_mode and product.version == 1
+        assert StoreOrder.objects.get().lines.get().sale_mode_snapshot == initial_mode
+
+
+@pytest.mark.parametrize("second_conversion", [True, False])
+def test_mysql_sale_mode_conversion_competing_same_version(
+    farm_admin_api, conversion_source, second_conversion
+):
+    product = conversion_source.product
+    first, second = run_in_lock_order(
+        lambda: convert(farm_admin_api, product),
+        lambda: (
+            convert(farm_admin_api, product)
+            if second_conversion
+            else farm_admin_api.patch(
+                f"/api/v1/admin/store-products/{product.pk}",
+                {"version": 1, "retail_price_vnd": 99000},
+                format="json",
+                **CONTRACT_V2,
+            )
+        ),
+        left_first=True,
+        lock_model=CatalogTreeLock,
+    )
+    assert first.result().status_code == 200
+    response = second.result()
+    assert response.status_code == 409, response.data
+    assert response.data["errors"][0]["code"] == "version_conflict"
+    product.refresh_from_db()
+    assert product.sale_mode == "weight" and product.version == 2
+
+
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_legacy_patch_recheck_locked_contract(
+    farm_admin_api, conversion_source, conversion_first
+):
+    product = conversion_source.product
+    converted, legacy = run_in_lock_order(
+        lambda: convert(farm_admin_api, product),
+        lambda: farm_admin_api.patch(
+            f"/api/v1/admin/store-products/{product.pk}", {"retail_price_vnd": 99000}, format="json"
+        ),
+        left_first=conversion_first,
+        lock_model=CatalogTreeLock,
+    )
+    converted, legacy = converted.result(), legacy.result()
+    product.refresh_from_db()
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert legacy.status_code == 409, legacy.data
+        assert legacy.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        assert product.sale_mode == "weight" and product.retail_price_vnd == 120000
+    else:
+        assert legacy.status_code == 200, legacy.data
+        assert converted.status_code == 409, converted.data
+        assert converted.data["errors"][0]["code"] == "version_conflict"
+        assert product.sale_mode == "unit" and product.retail_price_vnd == 99000
+    assert product.version == 2
+
+
+@pytest.mark.parametrize("legacy_kind", ["batch", "supply", "checkout"])
+def test_mysql_sale_mode_conversion_first_rejects_waiting_legacy_writer(
+    farm_admin_api, conversion_source, legacy_kind, payment_settings
+):
+    source = conversion_source
+    if legacy_kind == "batch":
+        body = batch_intent(source, 1, "unit")
+        del body["sale_mode"]
+
+        def operation():
+            return farm_admin_api.post(f"{source_url(source)}/batches", body, format="json")
+
+        lock_model = Product
+    elif legacy_kind == "supply":
+        farmer = farmer_client(farm_admin_api.post(link_url(source), {}, format="json"))
+        body = supply_payload([source])
+
+        def operation():
+            return farmer.post("/api/v1/farmer/supply-requests", body, format="json")
+
+        lock_model = Product
+    else:
+        body = guest_payload(source.product, expected_available=0)
+
+        def operation():
+            return APIClient().post(CHECKOUT, body, format="json")
+
+        lock_model = CatalogTreeLock
+    converted, legacy = run_in_lock_order(
+        lambda: convert(farm_admin_api, source.product),
+        operation,
+        left_first=True,
+        lock_model=lock_model,
+    )
+    assert converted.result().status_code == 200
+    response = legacy.result()
+    assert response.status_code == 409, response.data
+    assert response.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
+    assert (
+        not source.stock_batches.exists()
+        and not FarmSupplyRequest.objects.exists()
+        and not StoreOrder.objects.exists()
+    )
