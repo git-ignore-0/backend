@@ -1,7 +1,8 @@
 import secrets
 
 from django.db import IntegrityError, transaction
-from django.db.models import Case, F, IntegerField, Sum, When
+from django.db.models import BigIntegerField, Case, Sum, When
+from django.db.models.functions import Cast
 from django.utils import timezone
 
 from referrals.models import (
@@ -126,18 +127,24 @@ def assign_referrer(*, referee, code: str) -> Referral:
         raise ReferralAlreadyAssigned("A referrer has already been assigned") from error
 
 
+def point_balance_expression(*, relation=None):
+    prefix = f"{relation}__" if relation else ""
+    direction = f"{prefix}direction"
+    # Cast before negating the unsigned amount column on MySQL.
+    amount = Cast(f"{prefix}amount", BigIntegerField())
+    return Sum(
+        Case(
+            When(**{direction: PointDirection.CREDIT}, then=amount),
+            When(**{direction: PointDirection.DEBIT}, then=-amount),
+            default=0,
+            output_field=BigIntegerField(),
+        ),
+        default=0,
+    )
+
+
 def point_balance(user) -> int:
-    result = user.point_transactions.aggregate(
-        balance=Sum(
-            Case(
-                When(direction=PointDirection.CREDIT, then=F("amount")),
-                When(direction=PointDirection.DEBIT, then=-F("amount")),
-                default=0,
-                output_field=IntegerField(),
-            )
-        )
-    )["balance"]
-    return result or 0
+    return user.point_transactions.aggregate(balance=point_balance_expression())["balance"]
 
 
 @transaction.atomic

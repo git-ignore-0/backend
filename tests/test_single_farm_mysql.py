@@ -360,7 +360,7 @@ def test_approval_switch_and_target_source_lifecycle_are_atomic(
 
 @pytest.mark.parametrize("restock_first", [True, False], ids=["restock-first", "checkout-first"])
 def test_checkout_and_historical_restock_share_farm_capacity(
-    context, allocated_selection, restock_first
+    context, allocated_selection, payment_settings, restock_first
 ):
     actor, product, *_ = context
     cancelled = cancel_native_order(allocated_selection, actor)

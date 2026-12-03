@@ -1337,7 +1337,9 @@ def test_legacy_request_without_terms_cannot_be_approved(admin_api, request_fact
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_approve_creates_exactly_one_membership(active_user, request_factory):
+def test_concurrent_approve_creates_exactly_one_membership(
+    active_user, request_factory, csa_terms_documents
+):
     item = request_factory()
     barrier = threading.Barrier(3)
     outcomes = []
@@ -1374,7 +1376,9 @@ def test_concurrent_approve_creates_exactly_one_membership(active_user, request_
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_approve_and_reject_have_one_terminal_winner(active_user, request_factory):
+def test_concurrent_approve_and_reject_have_one_terminal_winner(
+    active_user, request_factory, csa_terms_documents
+):
     item = request_factory()
     barrier = threading.Barrier(3)
     outcomes = []

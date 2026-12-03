@@ -10,7 +10,7 @@ from django.core.management import call_command
 from django.db import connection
 from rest_framework.test import APIClient
 
-from commerce.models import Product, StoreOrder, StoreStockReservation
+from commerce.models import CatalogTreeLock, Product, StoreOrder, StoreStockReservation
 from farms.models import FarmProductStockBatch
 from farms.preflight import validate_lifecycle_preflight
 from memberships import csa_rounds
@@ -38,6 +38,7 @@ V2 = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
 
 @pytest.fixture
 def weight_payload():
+    CatalogTreeLock.objects.get_or_create(pk=1)
     category = make_category("meat")
     return {
         **product_payload(category.pk, image_id=str(make_image("pork").pk)),
@@ -218,7 +219,9 @@ def test_legacy_product_keeps_shape_and_weight_public_visibility_is_versioned(
     assert weight["available_quantity"] == weight["max_order_quantity"] == 2000
     assert weight["price_basis_quantity"] == 1000
     assert public.get(first_page, HTTP_X_NFV_COMMERCE_CONTRACT="3").status_code == 400
-    assert admin_api.get(ADMIN_PRODUCTS).status_code == 409
+    legacy_admin = admin_api.get(ADMIN_PRODUCTS)
+    assert legacy_admin.status_code == 409
+    assert legacy_admin.headers["Cache-Control"] == "private, no-store"
     assert admin_api.get(ADMIN_PRODUCTS, **V2).status_code == 200
     categories_url = f"{PUBLIC_CATEGORIES}?locale=vi"
     assert [row["slug"] for row in public.get(categories_url).json()["data"]] == ["vegetables"]

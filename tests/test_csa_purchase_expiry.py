@@ -372,7 +372,9 @@ def test_command_dry_run_does_not_change_requests(request_factory):
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_expire_and_confirm_have_one_terminal_winner(request_factory):
+def test_concurrent_expire_and_confirm_have_one_terminal_winner(
+    request_factory, csa_terms_documents
+):
     item, owner = request_factory()
     make_due(item)
     barrier = threading.Barrier(3)
@@ -418,7 +420,9 @@ def test_concurrent_expire_and_confirm_have_one_terminal_winner(request_factory)
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_expire_and_approve_create_no_domain_objects(request_factory, active_user):
+def test_concurrent_expire_and_approve_create_no_domain_objects(
+    request_factory, active_user, csa_terms_documents
+):
     item, _owner = request_factory(status=CSAPurchaseRequestStatus.PAYMENT_CONFIRMED)
     make_due(item)
     barrier = threading.Barrier(3)
@@ -573,7 +577,9 @@ def test_failed_nonexpired_confirmation_rolls_back_reported_payment(request_fact
     reason="Requires native row locks; SQLite cannot prove expiry concurrency",
 )
 @pytest.mark.django_db(transaction=True)
-def test_two_owner_confirmations_persist_one_expiry_transition(request_factory):
+def test_two_owner_confirmations_persist_one_expiry_transition(
+    request_factory, csa_terms_documents
+):
     from concurrent.futures import ThreadPoolExecutor
 
     item, owner = request_factory()

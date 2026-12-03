@@ -471,7 +471,7 @@ def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(
 )
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_plan_deactivation_cannot_create_request_with_stale_active_plan(
-    post_purchase, catalog, payment_settings, purchase_payload
+    post_purchase, catalog, payment_settings, csa_terms_documents, purchase_payload
 ):
     plan = make_plan(catalog[1])
     locked = threading.Event()

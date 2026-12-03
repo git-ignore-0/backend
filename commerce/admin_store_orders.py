@@ -277,15 +277,17 @@ def create_admin_store_order(*, actor, payload):
         _confirm_quote, actor=actor, intent=intent, confirmation=payload["confirmation"]
     )
     snapshot_locale = intent["locale"] if intent.get("include_line_snapshot") else None
+    receipt_claimed = False
 
     def claim_receipt():
-        return claim_creation_receipt(
+        nonlocal receipt_claimed
+        receipt, receipt_claimed = claim_creation_receipt(
             actor=actor, action=CREATION_ACTION, key=key, fingerprint=fingerprint
         )
+        return receipt, receipt_claimed
 
     def accept_new_quote(quote):
         confirm(_retail_preview(quote, snapshot_locale))
-        return claim_receipt()
 
     try:
         if intent["kind"] == "historical":
@@ -314,6 +316,7 @@ def create_admin_store_order(*, actor, payload):
                 key=uuid4(),
                 fingerprint=fingerprint,
                 admin_actor=actor,
+                claim_admin_receipt=claim_receipt,
                 confirm_admin_quote=accept_new_quote,
             )
             receipt = order.admin_creation_receipt
@@ -325,8 +328,9 @@ def create_admin_store_order(*, actor, payload):
     except User.DoesNotExist as error:
         raise StoreOrderError("store_buyer_not_found") from error
     except StoreOrderError:
-        # A conflicting request can commit while this one waits for domain locks.
-        if receipt := find_receipt():
+        # Before claiming the key, a concurrent writer may have committed a receipt.
+        # Our own provisional receipt will roll back with the rejected order.
+        if not receipt_claimed and (receipt := find_receipt()):
             return receipt, False
         raise
 

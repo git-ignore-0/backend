@@ -28,6 +28,7 @@ from memberships.purchases import (
 )
 from tests.csa_helpers import ensure_published_csa_terms
 from tests.test_csa_payment_quotes import catalog as catalog
+from tests.test_farm_lifecycle_locking import second_product_at_same_farm
 from tests.test_shared_store_vouchers import checkout_body, preview
 from tests.test_shared_store_vouchers import context as context
 from tests.test_store_orders import (
@@ -39,6 +40,7 @@ from tests.test_store_orders import (
 from tests.test_store_orders import (
     supported_area as supported_area,
 )
+from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
 
 pytestmark = pytest.mark.django_db
 
@@ -140,7 +142,9 @@ def test_store_releases_and_allows_same_uuid_in_csa(context, active_user, catalo
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
 @pytest.mark.parametrize("branches", [("store", "store"), ("csa", "csa"), ("csa", "store")])
-def test_mysql_last_voucher_use_across_csa_and_store(context, catalog, active_user, branches):
+def test_mysql_last_voucher_use_across_csa_and_store(
+    context, catalog, active_user, store_product, branches
+):
     _, voucher, payload = context
     CSACoupon.objects.filter(pk=voucher.pk).update(usage_limit=1)
     voucher.refresh_from_db()
@@ -160,13 +164,23 @@ def test_mysql_last_voucher_use_across_csa_and_store(context, catalog, active_us
     )
     users = [active_user, second]
     operations = []
+    second_product_id = None
+    if branches == ("store", "store"):
+        # Isolate voucher contention from stock requotes on a shared product.
+        second_product_id = second_product_at_same_farm(store_product).farm_product.product_id
     for user, branch in zip(users, branches, strict=True):
         if branch == "csa":
             operations.append((branch, user, csa_quote(catalog, user, voucher)))
         else:
             from commerce.serializers import StoreVoucherPreviewSerializer
 
-            serializer = StoreVoucherPreviewSerializer(data=payload)
+            quote_payload = payload
+            if user == second and second_product_id:
+                quote_payload = {
+                    **payload,
+                    "lines": [{**payload["lines"][0], "product_id": str(second_product_id)}],
+                }
+            serializer = StoreVoucherPreviewSerializer(data=quote_payload)
             serializer.is_valid(raise_exception=True)
             quote = preview_store_voucher(user=user, payload=serializer.validated_data)
             body = checkout_body(quote, voucher.code)
@@ -612,7 +626,7 @@ def test_checkout_identity_uses_shared_lock(active_user, monkeypatch, vendor, cl
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
 def test_mysql_checkout_and_quota_cancel_by_same_user_do_not_deadlock(
-    active_user, access_token, store_product, payment_settings, supported_area, monkeypatch
+    active_user, access_token, store_product, payment_settings, zero_shipping_fee, monkeypatch
 ):
     from commerce import store_orders
     from commerce.serializers import StoreCheckoutSerializer
@@ -626,12 +640,14 @@ def test_mysql_checkout_and_quota_cancel_by_same_user_do_not_deadlock(
     attach_active_membership(active_user, store_product)
     data = create_review_quota_checkout(active_user, access_token, store_product)
     order = approve_review_order(data, active_user)
+    # Use an independent Product so checkout can reach the shared User lock
+    # while cancellation holds the original Product and Membership locks.
+    checkout_product = second_product_at_same_farm(store_product).farm_product.product
     serializer = StoreCheckoutSerializer(
         data=quota_checkout_payload(
-            store_product,
+            checkout_product,
             ShippingAddress.objects.get(user=active_user),
             quantity=1,
-            expected_available=9,
         )
     )
     serializer.is_valid(raise_exception=True)

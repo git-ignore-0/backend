@@ -167,10 +167,10 @@ def request_fingerprint(payload):
     return _hash(json.dumps(_jsonable(material), sort_keys=True, separators=(",", ":")))
 
 
-def _active_membership_for_user(user, *, lock=False):
+def _active_membership_for_user(user, *, lock=False, as_of=None):
     if not user or not user.is_authenticated:
         return None
-    today = timezone.localdate()
+    today = as_of or timezone.localdate()
     rows = Membership.objects
     if lock:
         rows = rows.select_for_update()
@@ -305,8 +305,10 @@ def _validate_address(payload, *, require_shipping=True, lock_shipping=False):
     }, area
 
 
-def _address_for_checkout(user, guest, *, lock=True, admin=False, historical=False):
-    validation = {"require_shipping": not historical, "lock_shipping": lock and admin}
+def _address_for_checkout(
+    user, guest, *, lock=True, lock_shipping=False, admin=False, historical=False
+):
+    validation = {"require_shipping": not historical, "lock_shipping": lock_shipping}
     if user and user.is_authenticated:
         addresses = ShippingAddress.objects
         # The locking callers already hold a shared User lock. Fetch the
@@ -347,25 +349,25 @@ def _store_address_version(address, snapshot):
         )
 
 
-def _available_quota_rows(membership, group_ids, *, lock=True):
+def _available_quota_rows(membership, group_ids, *, lock=True, as_of):
     rows = [
         (row, available)
         for row, _reserved, available, _current, _available_for_order in quota_availability_rows(
             membership,
             product_ids=group_ids,
             lock=lock,
+            as_of=as_of,
         )
         if row.remaining_units > 0
     ]
     if not lock:
         # Project not-yet-materialized paid cycles without creating records.
-        today = timezone.localdate()
         existing = set(membership.cycles.values_list("sequence", flat=True))
-        for sequence in range(1, due_cycle_count(membership, as_of=today) + 1):
+        for sequence in range(1, due_cycle_count(membership, as_of=as_of) + 1):
             start = add_months(membership.start_date, sequence - 1)
             end = min(add_months(membership.start_date, sequence), membership.end_date)
             if sequence in existing or (
-                membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and end <= today
+                membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and end <= as_of
             ):
                 continue
             cycle = MembershipCycle(
@@ -515,7 +517,7 @@ def calculate_store_quote(
     elif lock and user and user.is_authenticated:
         _lock_checkout_identity(user)
     address, area, saved_address = _address_for_checkout(
-        user, payload.get("guest"), lock=lock, admin=admin_actor is not None
+        user, payload.get("guest"), lock=lock, lock_shipping=lock, admin=admin_actor is not None
     )
     address_updated_at = saved_address.updated_at if saved_address else None
     address_version = _store_address_version(saved_address, address)
@@ -538,7 +540,8 @@ def calculate_store_quote(
                 raise StoreOrderError(
                     "store_requote_required", context={"reason": "shipping_address_changed"}
                 )
-    membership = _active_membership_for_user(user, lock=lock)
+    membership_day = timezone.localdate() if user and user.is_authenticated else None
+    membership = _active_membership_for_user(user, lock=lock, as_of=membership_day)
 
     if lock:
         offers = list(
@@ -560,8 +563,12 @@ def calculate_store_quote(
         if item["use_quota"] and products[item["product_id"]].csa_quota_group_id
     }
     if lock and membership and group_ids:
-        ensure_due_cycles(membership)
-    quota_rows = _available_quota_rows(membership, group_ids, lock=lock) if membership else []
+        ensure_due_cycles(membership, as_of=membership_day)
+    quota_rows = (
+        _available_quota_rows(membership, group_ids, lock=lock, as_of=membership_day)
+        if membership
+        else []
+    )
     quota_by_group = defaultdict(list)
     for quota, available in quota_rows:
         quota_by_group[quota.product_snapshot.product_id].append([quota, available])
@@ -608,8 +615,7 @@ def calculate_store_quote(
             (position, item, product, quota_quantity, cash_quantity, cash_subtotal, reservations)
         )
 
-    versioned = any("sale_mode" in item for item in requested)
-    if versioned and subtotal > MAX_STORE_ORDER_AMOUNT_VND:
+    if subtotal > MAX_STORE_ORDER_AMOUNT_VND:
         raise StoreOrderError("store_order_amount_out_of_range")
     coupon = draft_coupon
     if coupon is None and payload.get("coupon_code") is not None:
@@ -635,7 +641,7 @@ def calculate_store_quote(
     free_shipping = benefit is not None
     shipping_fee = 0 if free_shipping else area.shipping_fee_vnd
     total = subtotal - discount + shipping_fee
-    if versioned and total > MAX_STORE_ORDER_AMOUNT_VND:
+    if total > MAX_STORE_ORDER_AMOUNT_VND:
         raise StoreOrderError("store_order_amount_out_of_range")
     if snapshot is not None:
         snapshot["total_vnd"] = total
@@ -683,6 +689,7 @@ def calculate_store_quote(
         "address": address,
         "address_updated_at": address_updated_at,
         "address_version": address_version,
+        "membership_day": membership_day,
         "line_values": line_values,
         "subtotal": subtotal,
         "shipping_fee": shipping_fee,
@@ -778,7 +785,14 @@ def _store_line_snapshots(product, locale):
 
 
 def _create_store_checkout(
-    *, user, payload, key, fingerprint, admin_actor=None, confirm_admin_quote=None
+    *,
+    user,
+    payload,
+    key,
+    fingerprint,
+    admin_actor=None,
+    claim_admin_receipt=None,
+    confirm_admin_quote=None,
 ):
     # Both creation entry points hold the catalog mutex inside their transaction.
     check_expected = admin_actor is None
@@ -805,10 +819,24 @@ def _create_store_checkout(
         if admin_actor is None and (not user or not user.is_authenticated)
         else None
     )
+    receipt = None
+    if claim_admin_receipt:
+        # The unique receipt key may block. Sample the decision clock after it is claimed.
+        receipt, created = claim_admin_receipt()
+        if not created:
+            return StoreOrder.objects.get(pk=receipt.resource_id), None, False
     now = timezone.now()
     if quote["coupon"] is not None:
         check_coupon_availability(coupon=quote["coupon"], scope="store", now=now)
     validate_delivery_date(quote["delivery_date"], now=now)
+    if quote["membership_day"] is not None and quote["membership_day"] != timezone.localdate(now):
+        # Membership eligibility and quota cycles can change while a later lock is pending.
+        reason = (
+            "quota_changed"
+            if any(item["use_quota"] for item in payload["lines"])
+            else "total_changed"
+        )
+        raise StoreOrderError("store_requote_required", context={"reason": reason})
     # A batch date or effective hold deadline can change while waiting for payment config.
     products = {item[2].pk: item[2] for item in line_values}
     inventory = inventory_capacity(products, now=now)
@@ -829,13 +857,8 @@ def _create_store_checkout(
         )
     if benefit:
         benefit["decided_at"] = now.isoformat()
-    receipt = None
     if confirm_admin_quote:
-        receipt, created = confirm_admin_quote(
-            {**quote, "free_shipping": benefit is not None, "inventory": inventory}
-        )
-        if not created:
-            return StoreOrder.objects.get(pk=receipt.resource_id), None, False
+        confirm_admin_quote({**quote, "free_shipping": benefit is not None, "inventory": inventory})
     order = StoreOrder.objects.create(
         id=order_id,
         reference_code=_reference_code(),

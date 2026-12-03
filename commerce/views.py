@@ -546,6 +546,9 @@ class AdminProductViewSet(viewsets.ViewSet):
     permission_classes = [IsWebsiteAdmin]
     lookup_value_converter = "uuid"
 
+    def handle_exception(self, exc):
+        return no_store(super().handle_exception(exc))
+
     def list(self, request):
         contract_version = commerce_contract(request)
         if "creation_key" in request.query_params:

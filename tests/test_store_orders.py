@@ -13,6 +13,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from commerce.models import (
+    CatalogTreeLock,
     Category,
     CategoryTranslation,
     Product,
@@ -103,6 +104,7 @@ def payment_settings(monkeypatch):
 
 @pytest.fixture
 def store_product():
+    CatalogTreeLock.objects.get_or_create(pk=1)
     category = Category.objects.create(slug="vegetables", is_active=True)
     CategoryTranslation.objects.bulk_create(
         [
@@ -1895,7 +1897,7 @@ def test_concurrent_store_checkouts_cannot_overreserve_stock(store_product, paym
 )
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_store_checkouts_cannot_overreserve_quota(
-    active_user, access_token, store_product
+    active_user, access_token, store_product, zero_shipping_fee
 ):
     attach_active_membership(active_user, store_product)
     address = ShippingAddress.objects.get(user=active_user)

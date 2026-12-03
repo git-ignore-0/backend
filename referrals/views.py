@@ -1,7 +1,6 @@
 from allauth.account.models import EmailAddress
 from django.db import transaction
-from django.db.models import Case, Exists, F, IntegerField, OuterRef, Prefetch, Q, Sum, Value, When
-from django.db.models.functions import Coalesce
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -33,7 +32,6 @@ from identity.models import AccountStatus, User
 from memberships.models import Membership
 from memberships.summaries import csa_summaries_for, with_csa_representative
 from referrals.models import (
-    PointDirection,
     PointTransaction,
     RedemptionRequest,
     Referral,
@@ -73,6 +71,7 @@ from referrals.services import (
     ensure_referral_account,
     mark_redemption_contacted,
     point_balance,
+    point_balance_expression,
     reject_redemption,
     reorder_rewards,
 )
@@ -425,26 +424,6 @@ class SelfRedemptionViewSet(viewsets.ViewSet):
         )
 
 
-def balance_expression():
-    return Coalesce(
-        Sum(
-            Case(
-                When(
-                    point_transactions__direction=PointDirection.CREDIT,
-                    then=F("point_transactions__amount"),
-                ),
-                When(
-                    point_transactions__direction=PointDirection.DEBIT,
-                    then=-F("point_transactions__amount"),
-                ),
-                default=Value(0),
-                output_field=IntegerField(),
-            )
-        ),
-        0,
-    )
-
-
 def admin_user_csa_fields(user):
     # Historical MemberProfile location only, never canonical assignment input.
     profile = getattr(user, "member_profile", None)
@@ -468,7 +447,7 @@ class AdminUserListView(AdminAccountPasswordAPIView):
             User.objects.select_related("member_profile")
             .defer("note")
             .annotate(
-                points_balance=balance_expression(),
+                points_balance=point_balance_expression(relation="point_transactions"),
                 has_csa_membership=Exists(Membership.objects.filter(user_id=OuterRef("pk"))),
             )
             .prefetch_related(

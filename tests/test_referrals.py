@@ -459,6 +459,16 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
         format="json",
     )
     assert too_large.status_code == 400
+    debit = admin_api.post(
+        f"/api/v1/admin/users/{target.pk}/points",
+        {"direction": "debit", "amount": 20, "message": "Đổi rau củ theo mùa"},
+        format="json",
+    )
+    assert debit.status_code == 201, debit.data
+    assert debit.json()["data"]["balance"] == 30
+    listed = admin_api.get("/api/v1/admin/users", {"search": "912345"})
+    assert listed.status_code == 200, listed.data
+    assert listed.json()["data"][0]["points_balance"] == 30
 
 
 @pytest.mark.django_db

@@ -43,8 +43,8 @@ from farms.views import conflict, no_store, reauthorize_farm_admin, sale_mode_fi
 Status = FarmSupplyRequest.Status
 
 
-def _validated(serializer_type, data):
-    serializer = serializer_type(data=data)
+def _validated(serializer_type, data, *, context=None):
+    serializer = serializer_type(data=data, context=context or {})
     serializer.is_valid(raise_exception=True)
     return serializer.validated_data
 
@@ -209,7 +209,11 @@ class FarmerSupplyListView(FarmerView):
 
     def post(self, request):
         _query(request)
-        data = _validated(FarmerSupplyWriteSerializer, request.data)
+        data = _validated(
+            FarmerSupplyWriteSerializer,
+            request.data,
+            context={"contract_version": self.contract_version},
+        )
         try:
             entry, created = submit_supply_request(
                 farm_id=self.farm.pk,

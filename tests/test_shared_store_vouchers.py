@@ -337,6 +337,38 @@ def test_admin_store_preview_uses_owner_cart_and_keeps_csa_conditions_off_store(
     assert response.json()["errors"] == [{"code": "coupon_csa_conditions_not_allowed"}]
 
 
+def test_legacy_admin_voucher_preview_of_weight_product_is_private(
+    context, active_user, access_token, weight_product
+):
+    client, voucher, payload = context
+    active_user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    access_token.scope = "profile email content:manage"
+    access_token.save(update_fields=["scope"])
+    body = {
+        "delivery_date": payload["delivery_date"],
+        "code": "DRAFT",
+        "application_scope": "store",
+        "discount_type": "fixed",
+        "discount_value": "30000",
+        "starts_at": voucher.starts_at.isoformat(),
+        "expires_at": voucher.expires_at.isoformat(),
+        "target": "store",
+        "store_user_id": str(active_user.pk),
+        "lines": [{"product_id": str(weight_product.pk), "quantity": 535, "use_quota": False}],
+    }
+    url = "/api/v1/admin/vouchers/preview"
+    response = client.post(url, body, format="json")
+    assert response.status_code == 409, response.data
+    assert response.json() == {"errors": [{"code": "commerce_contract_upgrade_required"}]}
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+    body["lines"][0]["sale_mode"] = "weight"
+    upgraded = client.post(url, body, format="json", **WEIGHT_CONTRACT)
+    assert upgraded.status_code == 200, upgraded.data
+    assert upgraded.json()["data"]["subtotal_vnd"] == "96568"
+    assert not StoreOrder.objects.exists()
+
+
 def test_expired_voucher_replay_checks_owner_before_live_validation(
     context, active_user, access_token
 ):

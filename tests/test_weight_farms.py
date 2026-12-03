@@ -15,6 +15,7 @@ from tests.test_farms_api import farm_admin_api as farm_admin_api
 pytestmark = pytest.mark.django_db
 
 V2 = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
+V1_HEADERS = ({}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "1"})
 
 
 @pytest.fixture
@@ -77,6 +78,57 @@ def test_batch_v2_rejects_non_integer_or_out_of_range_quantities(farm_admin_api,
     assert response.status_code == 400
     assert "quantity_units" in response.json()
     assert not source.stock_batches.exists()
+
+
+@pytest.mark.parametrize("headers", V1_HEADERS, ids=("default", "explicit-v1"))
+def test_batch_create_v1_rejects_sale_mode(farm_admin_api, headers):
+    source = FarmProduct.objects.create(farm=make_farm(), product=make_product())
+    response = farm_admin_api.post(
+        f"{source_url(source)}/batches", batch_intent(source, 10, "unit"), format="json", **headers
+    )
+    assert response.status_code == 400, response.content
+    assert "sale_mode" in response.json()
+    assert not source.stock_batches.exists()
+
+
+@pytest.mark.parametrize("headers", V1_HEADERS, ids=("default", "explicit-v1"))
+def test_batch_update_v1_rejects_sale_mode(farm_admin_api, headers):
+    source = FarmProduct.objects.create(farm=make_farm(), product=make_product())
+    today = timezone.localdate()
+    batch = source.stock_batches.create(start_date=today, end_date=today, quantity_units=10)
+    response = farm_admin_api.patch(
+        f"{source_url(source)}/batches/{batch.pk}",
+        {"version": batch.version, "quantity_units": 8, "sale_mode": "unit"},
+        format="json",
+        **headers,
+    )
+    assert response.status_code == 400, response.content
+    assert "sale_mode" in response.json()
+    batch.refresh_from_db()
+    assert batch.quantity_units == 10
+
+
+@pytest.mark.parametrize("headers", V1_HEADERS, ids=("default", "explicit-v1"))
+def test_bulk_batch_v1_rejects_sale_mode(farm_admin_api, headers):
+    source = FarmProduct.objects.create(farm=make_farm(), product=make_product())
+    payload = bulk_payload([source])
+    payload["items"][0]["sale_mode"] = "unit"
+    response = farm_admin_api.post(bulk_url(source.farm_id), payload, format="json", **headers)
+    assert response.status_code == 400, response.content
+    assert "sale_mode" in response.json()["items"]["0"]
+    assert not source.stock_batches.exists()
+
+
+@pytest.mark.parametrize("headers", V1_HEADERS, ids=("default", "explicit-v1"))
+def test_farmer_submit_v1_rejects_sale_mode(farm_admin_api, headers):
+    source = FarmProduct.objects.create(farm=make_farm(), product=make_product())
+    farmer = farmer_client(farm_admin_api.post(link_url(source), {}, format="json"))
+    payload = supply_payload([source])
+    payload["items"][0]["sale_mode"] = "unit"
+    response = farmer.post(f"{FARMER}/supply-requests", payload, format="json", **headers)
+    assert response.status_code == 400, response.content
+    assert "sale_mode" in response.json()["items"]["0"]
+    assert not FarmSupplyRequestItem.objects.exists()
 
 
 def test_weight_batch_create_patch_cancel_and_v1_gate(farm_admin_api, weight_source):

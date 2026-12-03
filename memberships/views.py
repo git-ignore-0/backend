@@ -1978,6 +1978,9 @@ class AdminCouponActivationView(APIView):
 class AdminCouponPreviewView(APIView):
     permission_classes = [IsWebsiteAdmin]
 
+    def handle_exception(self, exc):
+        return no_store(super().handle_exception(exc))
+
     @transaction.atomic
     def post(self, request):
         serializer = AdminCouponPreviewSerializer(

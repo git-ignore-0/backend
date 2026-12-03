@@ -73,23 +73,20 @@ def with_public_product_details(products, *, detail=False):
 def public_category_queryset(*, contract_version=None):
     leaf_ids = set(
         Product.objects.filter(_public_product_filter(contract_version=contract_version))
+        .order_by()
         .values_list("category_id", flat=True)
         .distinct()
     )
     if not leaf_ids:
         return Category.objects.none()
-    categories = list(
-        Category.objects.filter(is_active=True)
-        .select_related("parent__parent")
-        .prefetch_related("translations")
+    active_parent_by_id = dict(
+        Category.objects.filter(is_active=True).order_by().values_list("id", "parent_id")
     )
-    by_id = {category.pk: category for category in categories}
     visible_ids = set()
     for category_id in leaf_ids:
-        category = by_id.get(category_id)
-        while category is not None and category.is_active:
-            visible_ids.add(category.pk)
-            category = category.parent
+        while category_id in active_parent_by_id and category_id not in visible_ids:
+            visible_ids.add(category_id)
+            category_id = active_parent_by_id[category_id]
     return Category.objects.filter(pk__in=visible_ids).prefetch_related("translations")
 
 

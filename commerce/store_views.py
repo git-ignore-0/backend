@@ -91,6 +91,11 @@ def no_store(response):
     return response
 
 
+class StoreAPIView(APIView):
+    def handle_exception(self, exc):
+        return no_store(super().handle_exception(exc))
+
+
 def store_error(error):
     if error.code == "store_payment_unavailable":
         http_status = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -439,7 +444,7 @@ def order_list_page(rows, *, page, page_size, now, contract_version, admin=False
     return items
 
 
-class SelfStoreVoucherPreviewView(APIView):
+class SelfStoreVoucherPreviewView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def post(self, request):
@@ -454,7 +459,7 @@ class SelfStoreVoucherPreviewView(APIView):
         return no_store(Response({"data": data}))
 
 
-class PublicStoreDeliveryDatesView(APIView):
+class PublicStoreDeliveryDatesView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
@@ -468,7 +473,7 @@ class PublicStoreDeliveryDatesView(APIView):
             return store_error(error)
 
 
-class PublicStoreQuoteView(APIView):
+class PublicStoreQuoteView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -485,7 +490,7 @@ class PublicStoreQuoteView(APIView):
         return no_store(Response({"data": data}))
 
 
-class PublicStoreCheckoutView(APIView):
+class PublicStoreCheckoutView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -524,7 +529,7 @@ class PublicStoreCheckoutView(APIView):
         )
 
 
-class PublicStoreTransferReportView(APIView):
+class PublicStoreTransferReportView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def post(self, request, order_id):
@@ -546,7 +551,7 @@ class PublicStoreTransferReportView(APIView):
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class PublicStoreOrderCancelView(APIView):
+class PublicStoreOrderCancelView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def post(self, request, order_id):
@@ -572,7 +577,7 @@ class PublicStoreOrderCancelView(APIView):
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class PublicStoreRefundRequestView(APIView):
+class PublicStoreRefundRequestView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def post(self, request, order_id):
@@ -597,7 +602,7 @@ class PublicStoreRefundRequestView(APIView):
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class SelfStoreOrderListView(APIView):
+class SelfStoreOrderListView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request):
@@ -626,7 +631,7 @@ class SelfStoreOrderListView(APIView):
         )
 
 
-class SelfStoreOrderDetailView(APIView):
+class SelfStoreOrderDetailView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request, order_id):
@@ -638,7 +643,7 @@ class SelfStoreOrderDetailView(APIView):
         )
 
 
-class SelfStoreBuyAgainView(APIView):
+class SelfStoreBuyAgainView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request, order_id):
@@ -692,7 +697,7 @@ class SelfStoreBuyAgainView(APIView):
         return no_store(Response({"data": {"order_id": str(order.pk), "lines": result}}))
 
 
-class AdminStoreOrderListView(APIView):
+class AdminStoreOrderListView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def finalize_response(self, request, response, *args, **kwargs):
@@ -796,7 +801,7 @@ def store_creation_response(request, receipt, *, created):
     )
 
 
-class AdminStoreOrderCloseCreationView(APIView):
+class AdminStoreOrderCloseCreationView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request):
@@ -807,7 +812,7 @@ class AdminStoreOrderCloseCreationView(APIView):
         return store_creation_response(request, receipt, created=False)
 
 
-class AdminStoreOrderQuoteView(APIView):
+class AdminStoreOrderQuoteView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request):
@@ -822,7 +827,7 @@ class AdminStoreOrderQuoteView(APIView):
         return no_store(Response({"data": quote}))
 
 
-class AdminStoreOrderDetailView(APIView):
+class AdminStoreOrderDetailView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def get(self, request, order_id):
@@ -864,7 +869,7 @@ def _admin_action_response(request, order, *, action, idempotency_key):
     )
 
 
-class AdminStoreOrderApproveView(APIView):
+class AdminStoreOrderApproveView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
@@ -903,7 +908,7 @@ class GuestLookupThrottle(SimpleRateThrottle):
         return "10/min"
 
 
-class PublicStoreOrderLookupView(APIView):
+class PublicStoreOrderLookupView(StoreAPIView):
     permission_classes = [AllowAny]
     throttle_classes = [GuestLookupThrottle]
 
@@ -943,7 +948,7 @@ class PublicStoreOrderLookupView(APIView):
         return response
 
 
-class PublicStoreOrderLookupCurrentView(APIView):
+class PublicStoreOrderLookupCurrentView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
@@ -964,7 +969,7 @@ class PublicStoreOrderLookupCurrentView(APIView):
         return no_store(Response({"data": order_payload(session.order, request=request)}))
 
 
-class PublicStoreOrderDetailView(APIView):
+class PublicStoreOrderDetailView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def get(self, request, order_id):
@@ -987,7 +992,7 @@ class PublicStoreOrderDetailView(APIView):
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class AdminStoreOrderCancelView(APIView):
+class AdminStoreOrderCancelView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
@@ -1016,7 +1021,7 @@ class AdminStoreOrderCancelView(APIView):
         )
 
 
-class AdminStoreOrderRecordPaymentView(APIView):
+class AdminStoreOrderRecordPaymentView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
@@ -1044,7 +1049,7 @@ class AdminStoreOrderRecordPaymentView(APIView):
         )
 
 
-class AdminStoreOrderRefundView(APIView):
+class AdminStoreOrderRefundView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
@@ -1071,7 +1076,7 @@ class AdminStoreOrderRefundView(APIView):
         )
 
 
-class AdminStoreRefundRequestCloseView(APIView):
+class AdminStoreRefundRequestCloseView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
@@ -1099,7 +1104,7 @@ class AdminStoreRefundRequestCloseView(APIView):
         )
 
 
-class AdminStoreOrderDeliverView(APIView):
+class AdminStoreOrderDeliverView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
@@ -1126,7 +1131,7 @@ class AdminStoreOrderDeliverView(APIView):
         )
 
 
-class AdminStoreOrderRestockView(APIView):
+class AdminStoreOrderRestockView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):

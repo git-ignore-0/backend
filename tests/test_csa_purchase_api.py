@@ -889,7 +889,7 @@ def test_user_cannot_confirm_non_pending_request_again(
 )
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_create_cannot_create_two_open_requests(
-    purchase_user, package_and_option, payment_settings
+    purchase_user, package_and_option, payment_settings, csa_terms_documents
 ):
     package, option = package_and_option
     barrier = threading.Barrier(3)

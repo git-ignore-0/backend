@@ -269,10 +269,29 @@ def test_sale_mode_migration_preserves_legacy_quantity_money_and_action_identity
 
 
 @pytest.mark.django_db(transaction=True)
-def test_sale_mode_migration_blocks_rollback_with_weight_data(store_product):
+@pytest.mark.parametrize("weight_record", ["product", "order_line"])
+def test_sale_mode_migration_blocks_rollback_with_weight_data(
+    store_product, payment_settings, weight_record
+):
+    CatalogTreeLock.objects.get_or_create(pk=1)
     store_product.sale_mode = "weight"
     store_product.min_order_quantity = 100
-    store_product.save(update_fields=["sale_mode", "min_order_quantity"])
+    store_product.unit_label_en = store_product.unit_label_vi = "kg"
+    store_product.save(
+        update_fields=["sale_mode", "min_order_quantity", "unit_label_en", "unit_label_vi"]
+    )
+    if weight_record == "order_line":
+        store_product.farm_offers.get().stock_batches.update(quantity_units=3000)
+        payload = guest_payload(store_product, quantity=2235, expected_available=3000)
+        payload["lines"][0]["sale_mode"] = "weight"
+        payload["expected_total_vnd"] = 130_575
+        response = APIClient().post(CHECKOUT, payload, format="json", **CONTRACT_V2)
+        assert response.status_code == 201, response.data
+        # Model a database recovery that restores a catalog separately from the ledger.
+        Product.objects.filter(pk=store_product.pk).update(
+            sale_mode="unit", min_order_quantity=None
+        )
+        assert not Product.objects.filter(sale_mode="weight").exists()
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
@@ -280,7 +299,15 @@ def test_sale_mode_migration_blocks_rollback_with_weight_data(store_product):
     try:
         with pytest.raises(RuntimeError, match="WEIGHT data"):
             executor.migrate(prior)
-        assert Product.objects.get(pk=store_product.pk).sale_mode == "weight"
+        if weight_record == "product":
+            assert Product.objects.get(pk=store_product.pk).sale_mode == "weight"
+        else:
+            line = StoreOrderLine.objects.get()
+            assert (line.sale_mode_snapshot, line.quantity, line.cash_subtotal_vnd) == (
+                "weight",
+                2235,
+                100_575,
+            )
         assert EXPANDED in MigrationExecutor(connection).loader.applied_migrations
     finally:
         MigrationExecutor(connection).migrate(latest)

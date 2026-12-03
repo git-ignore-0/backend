@@ -85,11 +85,18 @@ class FarmQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
 
 
-class StockBatchWriteSerializer(StrictSerializer):
+class StockSaleModeSerializer(StrictSerializer):
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get("contract_version", 1) == 2:
+            fields["sale_mode"] = serializers.ChoiceField(choices=SaleMode.choices, required=False)
+        return fields
+
+
+class StockBatchWriteSerializer(StockSaleModeSerializer):
     start_date = serializers.DateField()
     end_date = serializers.DateField()
     quantity_units = StockQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
-    sale_mode = serializers.ChoiceField(choices=SaleMode.choices, required=False)
 
 
 # Match the existing Store multi-line write bound; reject, never split a transaction.
@@ -178,12 +185,11 @@ class FarmProductHistoryQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
 
 
-class StockBatchUpdateSerializer(StrictSerializer):
+class StockBatchUpdateSerializer(StockSaleModeSerializer):
     version = serializers.IntegerField(min_value=1)
     start_date = serializers.DateField(required=False)
     end_date = serializers.DateField(required=False)
     quantity_units = StockQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY, required=False)
-    sale_mode = serializers.ChoiceField(choices=SaleMode.choices, required=False)
 
     def validate(self, data):
         data = super().validate(data)
@@ -225,10 +231,9 @@ class GrowthTrackerUpdateSerializer(GrowthTrackerWriteSerializer):
         return data
 
 
-class BulkStockBatchItemSerializer(FarmProductRevisionSerializer):
+class BulkStockBatchItemSerializer(StockSaleModeSerializer, FarmProductRevisionSerializer):
     product_id = serializers.UUIDField()
     quantity_units = JSONIntegerField(min_value=1, max_value=MAX_BASE_QUANTITY)
-    sale_mode = serializers.ChoiceField(choices=SaleMode.choices, required=False)
 
 
 class BulkStockBatchWriteSerializer(StrictSerializer):

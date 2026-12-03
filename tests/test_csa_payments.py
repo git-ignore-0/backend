@@ -742,6 +742,7 @@ def test_contract_version_database_rejects_duplicate_invalid_number_and_negative
 @pytest.mark.skipif(
     connection.vendor == "sqlite", reason="SQLite lacks row-level select_for_update"
 )
+@pytest.mark.usefixtures("csa_terms_documents")
 def test_concurrent_confirmation_creates_only_one_new_version(approved_request, active_user):
     item, membership = approved_request
     barrier = threading.Barrier(3)

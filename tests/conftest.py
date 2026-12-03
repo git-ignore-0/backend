@@ -20,6 +20,13 @@ def default_supported_shipping_area(db):
 
 
 @pytest.fixture
+def csa_terms_documents(db):
+    from tests.csa_helpers import ensure_published_csa_terms
+
+    ensure_published_csa_terms()
+
+
+@pytest.fixture
 def active_user(db):
     user = User.objects.create_user(
         email="member@example.com",

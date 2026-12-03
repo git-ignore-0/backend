@@ -11,6 +11,7 @@ from django.utils import timezone
 from oauth2_provider.models import AccessToken
 from rest_framework.test import APIClient
 
+from commerce.models import CatalogTreeLock
 from content.models import ContentAuditLog
 from farms.models import Farm, FarmProductStockBatch, FarmSupplyRequest
 from identity.models import AccountStatus, User
@@ -38,6 +39,8 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def isolate_side_effects(settings):
+    # Transactional tests flush migration seed rows between cases.
+    CatalogTreeLock.objects.get_or_create(pk=1)
     settings.CONTENT_FRONTEND_REVALIDATE_URL = ""
     settings.CACHES = {
         "default": {

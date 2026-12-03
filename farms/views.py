@@ -837,7 +837,9 @@ class AdminFarmBulkCreationView(AdminFarmCommerceView):
         return self.receipt_response(receipt, created=False)
 
     def post(self, request, farm_id):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=request.data, context={"contract_version": self.contract_version}
+        )
         serializer.is_valid(raise_exception=True)
         try:
             receipt, created = self.write(

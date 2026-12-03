@@ -13,11 +13,13 @@ from rest_framework.test import APIClient
 from commerce.models import (
     CatalogTreeLock,
     Product,
+    ShippingProvinceRule,
     StoreOrder,
     StoreStockAllocation,
     StoreStockMovement,
     StoreStockReservation,
 )
+from commerce.shipping import save_shipping_settings
 from commerce.store_orders import expire_order_if_needed
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch, FarmSupplyRequest
@@ -133,6 +135,47 @@ def test_mysql_weight_checkouts_serialize_single_farm_capacity(weight_stock, pay
     )
     assert response.status_code == 200, response.data
     assert APIClient().get(catalog, **CONTRACT_V2).json()["data"]["max_order_quantity"] == 2_000
+
+
+def test_mysql_weight_checkout_waits_for_shipping_rate_change(
+    weight_stock, payment_settings, supported_area
+):
+    product, _ = weight_stock
+    ShippingProvinceRule.objects.get_or_create(
+        province_code=supported_area.province_code,
+        defaults={"default_shipping_fee_vnd": 30_000, "is_active": True},
+    )
+
+    def change_fee():
+        return save_shipping_settings(
+            province_code=supported_area.province_code,
+            data={
+                "default_shipping_fee_vnd": 40_000,
+                "is_active": True,
+                "overrides": [
+                    {
+                        "ward_code": supported_area.ward_code,
+                        "shipping_fee_vnd": 40_000,
+                        "is_active": True,
+                    }
+                ],
+            },
+        )
+
+    _, checkout = run_in_lock_order(
+        change_fee,
+        lambda: post_weight_checkout(checkout_payload(product)),
+        left_first=True,
+        lock_model=ShippingProvinceRule,
+    )
+    response = checkout.result()
+    assert response.status_code == 409, response.data
+    error = response.json()["errors"][0]
+    assert error["code"] == "store_requote_required"
+    assert error["context"]["reason"] == "total_changed"
+    assert error["context"]["shipping_fee_vnd"] == 40_000
+    assert not StoreOrder.objects.exists()
+    assert not StoreStockReservation.objects.exists()
 
 
 def test_mysql_weight_same_key_checkout_replays_once(weight_stock, payment_settings):

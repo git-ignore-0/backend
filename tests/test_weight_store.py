@@ -1,20 +1,28 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from uuid import uuid4
 
 import pytest
+from django.db.models import QuerySet
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from commerce.models import (
     MAX_STORE_ORDER_AMOUNT_VND,
     CatalogTreeLock,
     Product,
+    ShippingAddress,
     StoreOrder,
+    StorePaymentStatus,
+    StoreQuotaReservation,
     StoreStockMovement,
     StoreStockReservation,
 )
+from commerce.store_delivery import VIETNAM
+from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
+from memberships.models import MembershipPaymentSettings
 from tests.test_admin_store_order_creation import order_body
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import attach_active_membership, guest_payload, quota_checkout_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -66,6 +74,79 @@ def test_weight_calculation_rounds_once_per_line():
     assert line_subtotal_vnd("weight", 535, 180_500) == 96_568
     assert line_subtotal_vnd("weight", 1500, 180_500) == 270_750
     assert line_subtotal_vnd("weight", 1000, 9_007_199_254_740_991) == 9_007_199_254_740_991
+
+
+def test_mixed_checkout_requotes_when_quota_day_changes_waiting_for_payment(
+    active_user, access_token, store_product, payment_settings, supported_area, monkeypatch
+):
+    CatalogTreeLock.objects.get_or_create(pk=1)
+    today = timezone.localdate()
+    tomorrow = today + timedelta(days=1)
+    clock = datetime.combine(today, time(23, 59, 59), VIETNAM)
+    active_user.login_phone_number = "0901234567"
+    active_user.save(update_fields=["login_phone_number"])
+    membership = attach_active_membership(active_user, store_product)
+    membership.cycles.update(end_date=tomorrow)
+    weight = Product.objects.create(
+        category=store_product.category,
+        sku="QUOTA-CLOCK-WEIGHT",
+        slug="quota-clock-weight",
+        sale_mode="weight",
+        min_order_quantity=100,
+        unit_size=1,
+        unit_label_vi="kg",
+        unit_label_en="kg",
+        retail_price_vnd=180_500,
+        status="active",
+        is_published=True,
+    )
+    source = FarmProduct.objects.create(product=weight, farm=store_product.farm_offers.get().farm)
+    FarmProductStockBatch.objects.create(
+        farm_product=source, start_date=today, end_date=tomorrow, quantity_units=1500
+    )
+    access_token.expires = clock + timedelta(hours=1)
+    access_token.save(update_fields=["expires"])
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    address = ShippingAddress.objects.get(user=active_user)
+    payload = quota_checkout_payload(store_product, address, quantity=1)
+    payload.update(
+        delivery_date=tomorrow.isoformat(),
+        expected_shipping_fee_vnd=30_000,
+        expected_total_vnd=126_568,
+    )
+    payload["lines"][0]["sale_mode"] = "unit"
+    payload["lines"].append(
+        {
+            "product_id": str(weight.pk),
+            "quantity": 535,
+            "sale_mode": "weight",
+            "use_quota": False,
+            "expected_unit_price_vnd": 180_500,
+            "expected_available_quantity": 1500,
+            "expected_quota_quantity": 0,
+        }
+    )
+    fetch_all = QuerySet._fetch_all
+
+    def fetch_with_payment_wait(queryset):
+        nonlocal clock
+        fetch_all(queryset)
+        if queryset.model is MembershipPaymentSettings and queryset.query.select_for_update:
+            clock += timedelta(seconds=2)
+
+    monkeypatch.setattr(QuerySet, "_fetch_all", fetch_with_payment_wait)
+    response = client.post(
+        "/api/v1/public/store-checkouts", payload, format="json", **WEIGHT_CONTRACT
+    )
+    assert response.status_code == 409, response.data
+    assert response.json()["errors"] == [
+        {"code": "store_requote_required", "context": {"reason": "quota_changed"}}
+    ]
+    assert not StoreOrder.objects.exists()
+    assert not StoreQuotaReservation.objects.exists()
+    assert not StoreStockReservation.objects.exists()
 
 
 def test_order_collection_validates_contract_even_when_empty(admin):
@@ -193,6 +274,97 @@ def test_weight_quote_rejects_total_above_client_money_range(
     assert not StoreStockReservation.objects.exists()
 
 
+@pytest.mark.parametrize("overflow", [False, True])
+def test_v1_unit_checkout_respects_safe_total_for_payment_qr(
+    client, admin, store_product, supported_area, payment_settings, overflow
+):
+    total = MAX_STORE_ORDER_AMOUNT_VND + int(overflow)
+    supported_area.shipping_fee_vnd = total - store_product.retail_price_vnd
+    supported_area.save(update_fields=["shipping_fee_vnd"])
+    body = guest_payload(store_product, quantity=1)
+    body.update(expected_shipping_fee_vnd=supported_area.shipping_fee_vnd, expected_total_vnd=total)
+    quoted = client.post(
+        "/api/v1/public/store-quotes",
+        {
+            "guest": body["guest"],
+            "delivery_date": body["delivery_date"].isoformat(),
+            "lines": [{"product_id": str(store_product.pk), "quantity": 1, "use_quota": False}],
+        },
+        content_type="application/json",
+    )
+    created = client.post("/api/v1/public/store-checkouts", body, content_type="application/json")
+    if overflow:
+        for response in (quoted, created):
+            assert response.status_code == 400, response.data
+            assert response.json()["errors"] == [{"code": "store_order_amount_out_of_range"}]
+        assert not StoreOrder.objects.exists()
+        assert not StoreStockReservation.objects.exists()
+        return
+    assert quoted.status_code == 200, quoted.data
+    assert created.status_code == 201, created.data
+    order = created.json()["data"]
+    approved = admin.post(
+        f"/api/v1/admin/store-orders/{order['id']}/approve",
+        {
+            "idempotency_key": str(uuid4()),
+            "sources": [
+                {
+                    "line_id": order["lines"][0]["id"],
+                    "farm_id": str(store_product.farm_offers.get().farm_id),
+                }
+            ],
+        },
+        format="json",
+    )
+    assert approved.status_code == 200, approved.data
+    assert approved.json()["data"]["payment"]["qr_payload"]["amount"] == total
+
+
+def test_zero_total_weight_order_allocates_and_delivers_without_payment(
+    client, admin, weight_product, supported_area
+):
+    supported_area.shipping_fee_vnd = 0
+    supported_area.save(update_fields=["shipping_fee_vnd"])
+    weight_product.min_order_quantity = 1
+    weight_product.retail_price_vnd = 400
+    weight_product.save(update_fields=["min_order_quantity", "retail_price_vnd"])
+    body = guest_payload(weight_product, quantity=1, expected_available=2000)
+    body["lines"][0].update(sale_mode="weight", expected_unit_price_vnd=400)
+    body.update(expected_shipping_fee_vnd=0, expected_total_vnd=0)
+    created = client.post(
+        "/api/v1/public/store-checkouts", body, content_type="application/json", **WEIGHT_CONTRACT
+    )
+    assert created.status_code == 201, created.data
+    order = created.json()["data"]
+    assert order["lines"][0]["cash_subtotal_vnd"] == order["total_vnd"] == "0"
+    assert order["payment"] is None
+    assert order["payment_status"] == StorePaymentStatus.NOT_REQUIRED
+    url = f"/api/v1/admin/store-orders/{order['id']}"
+    approved = admin.post(
+        f"{url}/approve",
+        {
+            "idempotency_key": str(uuid4()),
+            "sources": [
+                {
+                    "line_id": order["lines"][0]["id"],
+                    "farm_id": str(weight_product.farm_offers.get().farm_id),
+                }
+            ],
+        },
+        format="json",
+        **WEIGHT_CONTRACT,
+    )
+    assert approved.status_code == 200, approved.data
+    assert approved.json()["data"]["status"] == "pending_delivery"
+    assert StoreStockMovement.objects.get().quantity == 1
+    delivered = admin.post(
+        f"{url}/deliver", {"idempotency_key": str(uuid4())}, format="json", **WEIGHT_CONTRACT
+    )
+    assert delivered.status_code == 200, delivered.data
+    assert delivered.json()["data"]["status"] == "delivered"
+    assert delivered.json()["data"]["payment_status"] == StorePaymentStatus.NOT_REQUIRED
+
+
 def test_mixed_order_has_fixed_total_and_weight_allocation(
     client, admin, weight_product, payment_settings
 ):
@@ -290,6 +462,41 @@ def test_historical_admin_weight_uses_historical_rate_and_no_stock(admin, weight
     assert not StoreStockMovement.objects.exists()
 
 
+def test_admin_weight_checkout_rechecks_delivery_date_after_receipt_claim(
+    admin, weight_product, payment_settings, monkeypatch
+):
+    from commerce import admin_store_orders
+
+    today = timezone.localdate()
+    clock = datetime.combine(today, time(23, 59, 59), VIETNAM)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    url = "/api/v1/admin/store-orders"
+    body = order_body(weight_product, quantity=535)
+    body["lines"][0]["sale_mode"] = "weight"
+    quoted = admin.post(f"{url}/quote", body, format="json", **WEIGHT_CONTRACT)
+    assert quoted.status_code == 200, quoted.data
+    payload = {
+        **body,
+        "confirmation": quoted.data["data"]["confirmation"],
+        "idempotency_key": str(uuid4()),
+    }
+    claim = admin_store_orders.claim_creation_receipt
+
+    def claim_after_midnight(**kwargs):
+        nonlocal clock
+        receipt = claim(**kwargs)
+        clock += timedelta(seconds=2)
+        return receipt
+
+    monkeypatch.setattr(admin_store_orders, "claim_creation_receipt", claim_after_midnight)
+    response = admin.post(url, payload, format="json", **WEIGHT_CONTRACT)
+    assert response.status_code == 400, response.data
+    assert response.json()["errors"][0]["code"] == "store_delivery_date_invalid"
+    assert not StoreOrder.objects.exists()
+    assert not StoreStockReservation.objects.exists()
+    assert not AdminCreationReceipt.objects.exists()
+
+
 def test_weight_source_suggestion_covers_a_line_above_legacy_allocation_cap(
     client, admin, weight_product, payment_settings
 ):
@@ -335,7 +542,11 @@ def test_legacy_weight_order_read_leaves_expiry_for_a_compatible_request(
     url = f"/api/v1/public/store-orders/{order.pk}"
     access = {"HTTP_X_STORE_ACCESS_TOKEN": data["guest_access_token"]}
 
-    assert client.get(url, **access).status_code == 409
+    legacy = client.get(url, **access)
+    assert legacy.status_code == 409
+    assert legacy.json() == {"errors": [{"code": "commerce_contract_upgrade_required"}]}
+    assert legacy.headers["Cache-Control"] == "private, no-store"
+    assert legacy.headers["Pragma"] == "no-cache"
     order.refresh_from_db()
     assert order.status == "pending_review"
     assert StoreStockReservation.objects.get().released_at is None
