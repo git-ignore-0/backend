@@ -571,14 +571,16 @@ def update_product(*, actor, product, payload, version=None, contract_version=2)
         missing = sorted(required - set(data))
         if missing:
             raise ValidationError({key: "This field is required." for key in missing})
-        if data.get("csa_quota_group_id") is not None:
-            raise ValidationError(
-                {"csa_quota_group_id": "Sale mode changes require a retail product."}
-            )
-        if data.get("csa_quota_cost", 0) != 0:
-            raise ValidationError({"csa_quota_cost": "Sale mode changes require a retail product."})
-        data.update(csa_quota_group_id=None, csa_quota_cost=0)
         if data["sale_mode"] == SaleMode.WEIGHT:
+            if data.get("csa_quota_group_id") is not None:
+                raise ValidationError(
+                    {"csa_quota_group_id": "Sale mode changes require a retail product."}
+                )
+            if data.get("csa_quota_cost", 0) != 0:
+                raise ValidationError(
+                    {"csa_quota_cost": "Sale mode changes require a retail product."}
+                )
+            data.update(csa_quota_group_id=None, csa_quota_cost=0)
             data.update(WEIGHT_LISTING_UNIT)
         else:
             if data.get("min_order_quantity") is not None:

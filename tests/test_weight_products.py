@@ -586,6 +586,7 @@ def test_sale_mode_conversion_csa_payload_version_flag_and_atomic_validation(
             {**conversion_payload("weight"), "csa_quota_group_id": str(group.pk)},
             "csa_quota_group_id",
         ),
+        ({**conversion_payload("weight"), "csa_quota_cost": 1}, "csa_quota_cost"),
         ({**conversion_payload("weight"), "primary_image_id": None}, "primary_image_id"),
     ]:
         with django_capture_on_commit_callbacks() as callbacks:
@@ -610,7 +611,51 @@ def test_sale_mode_conversion_csa_payload_version_flag_and_atomic_validation(
         format="json",
         **V2,
     )
-    assert response.status_code == 400 and "csa_quota_group_id" in response.json()
+    assert response.status_code == 200, response.json()
+    data = response.json()["data"]
+    product.refresh_from_db()
+    assert product.sale_mode == data["sale_mode"] == "unit"
+    assert product.version == data["version"] == 3
+    assert product.csa_quota_group_id == group.pk
+    assert data["csa_quota_group_id"] == str(group.pk)
+    assert product.csa_quota_cost == data["csa_quota_cost"] == 1
+    assert not data["capabilities"]["edit_sale_mode"]["allowed"]
+    assert [r["code"] for r in data["capabilities"]["edit_sale_mode"]["reasons"]] == ["csa_quota"]
+
+
+@pytest.mark.parametrize(
+    "group_state,cost,field",
+    [
+        ("active", None, "csa_quota_cost"),
+        (None, 1, "csa_quota_cost"),
+        ("active", "0.10", "csa_quota_cost"),
+        ("inactive", 1, "csa_quota_group_id"),
+    ],
+)
+def test_weight_to_unit_conversion_rejects_invalid_csa_atomically(
+    admin_api, convertible_product, django_capture_on_commit_callbacks, group_state, cost, field
+):
+    product = convertible_product
+    product.sale_mode, product.min_order_quantity = "weight", 200
+    product.save()
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    before = Product.objects.values().get(pk=product.pk)
+    body = conversion_payload("unit")
+    if group_state:
+        group = make_quota_group()
+        if group_state == "inactive":
+            group.is_active = False
+            group.save(update_fields=["is_active"])
+        body["csa_quota_group_id"] = str(group.pk)
+    if cost is not None:
+        body["csa_quota_cost"] = cost
+    with django_capture_on_commit_callbacks() as callbacks:
+        response = admin_api.patch(f"{ADMIN_PRODUCTS}/{product.pk}", body, format="json", **V2)
+
+    assert response.status_code == 400 and field in response.json(), response.json()
+    assert Product.objects.values().get(pk=product.pk) == before
+    assert FarmProduct.objects.get(pk=source.pk).version == source.version
+    assert not callbacks
 
 
 def test_sale_mode_conversion_service_copies_input_and_rechecks_contract(convertible_product):
