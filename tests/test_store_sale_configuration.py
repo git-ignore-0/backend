@@ -19,7 +19,7 @@ from tests.test_farm_source_lifecycle import intent, values
 from tests.test_product_lifecycle_locking import run_in_lock_order
 from tests.test_public_store_catalog_api import make_image, make_quota_group
 from tests.test_store_delivery import member_client
-from tests.test_store_orders import attach_active_membership, guest_payload
+from tests.test_store_orders import attach_active_membership, guest_payload, make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -148,13 +148,12 @@ def test_round_trip_requires_requote_with_same_price_and_stock(
 
 
 @pytest.mark.parametrize("field", ["unit_label_vi", "unit_label_en", "min_order_quantity"])
-def test_stale_configuration_is_rejected_before_quantity_validation(store_product, field, settings):
-    product = store_product
+def test_stale_configuration_is_rejected_before_quantity_validation(field, settings):
     if field == "min_order_quantity":
         settings.COMMERCE_WEIGHT_ENABLED = True
-        product.sale_mode = "weight"
-        product.min_order_quantity = 2
-        product.save(update_fields=["sale_mode", "min_order_quantity"])
+        product = make_store_product(sale_mode="weight", min_order_quantity=2)
+    else:
+        product = make_store_product()
     client = APIClient()
     request = quote_request(product, catalog_product(client, product))
     checkout = checkout_from_quote(client, request)

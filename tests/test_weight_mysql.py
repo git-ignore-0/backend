@@ -10,6 +10,7 @@ from django.db import connection, connections
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from commerce import public_catalog
 from commerce.models import (
     CatalogTreeLock,
     Product,
@@ -28,12 +29,11 @@ from tests.test_farmer_supply_requests import farmer_client, link_url, supply_pa
 from tests.test_farms_api import farm_admin_api as farm_admin_api
 from tests.test_product_lifecycle_locking import run_in_lock_order
 from tests.test_public_store_catalog_api import make_quota_group
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import guest_payload, make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
-from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 from tests.test_store_workflow_api import admin as admin
-from tests.test_weight_farms import batch_intent, source_url
+from tests.test_weight_farms import assert_weight_snapshot, batch_intent, source_url
 from tests.test_weight_products import conversion_payload
 from tests.test_weight_products import convertible_product as convertible_product
 
@@ -48,24 +48,21 @@ ADMIN_ORDERS = "/api/v1/admin/store-orders"
 
 
 @pytest.fixture
-def weight_stock(settings, store_product):
+def weight_stock(settings):
     settings.COMMERCE_WEIGHT_ENABLED = True
-    CatalogTreeLock.objects.get_or_create(pk=1)
-    store_product.sale_mode = "weight"
-    store_product.min_order_quantity = 100
-    store_product.save(update_fields=["sale_mode", "min_order_quantity"])
-    batch_a = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-    batch_a.quantity_units = 2_000
-    batch_a.save(update_fields=["quantity_units"])
+    product = make_store_product(sale_mode="weight", min_order_quantity=100, quantity=2_000)
+    batch_a = FarmProductStockBatch.objects.get(farm_product__product=product)
     farm_b = Farm.objects.create(name_vi="Nông trại B", name_en="Farm B")
-    offer_b = FarmProduct.objects.create(farm=farm_b, product=store_product)
-    FarmProductStockBatch.objects.create(
+    offer_b = FarmProduct.objects.create(farm=farm_b, product=product)
+    batch_b = FarmProductStockBatch.objects.create(
         farm_product=offer_b,
         start_date=batch_a.start_date,
         end_date=batch_a.end_date,
         quantity_units=1_500,
     )
-    return store_product, batch_a
+    assert_weight_snapshot(batch_a)
+    assert_weight_snapshot(batch_b)
+    return product, batch_a
 
 
 def post_weight_checkout(payload):
@@ -694,3 +691,154 @@ def test_mysql_sale_mode_conversion_and_legacy_delete_recheck_locked_contract(
         assert deleted.status_code == 204, deleted.data
         assert converted.status_code == 404, converted.data
         assert not Product.objects.filter(pk=product.pk).exists()
+
+
+@pytest.mark.parametrize("conversion_first", [True, False])
+def test_mysql_sale_mode_conversion_and_legacy_transition_recheck_locked_contract(
+    farm_admin_api, convertible_product, conversion_first
+):
+    product = convertible_product
+    converted, transitioned = mysql_catalog_race(
+        lambda: convert(farm_admin_api, product),
+        lambda: farm_admin_api.post(
+            f"/api/v1/admin/store-products/{product.pk}/transition",
+            {"expected_status": "active", "target_status": "discontinued"},
+            format="json",
+        ),
+        left_first=conversion_first,
+    )
+    product.refresh_from_db()
+    assert product.version == 2
+    if conversion_first:
+        assert converted.status_code == 200, converted.data
+        assert transitioned.status_code == 409, transitioned.data
+        assert transitioned.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        assert (product.status, product.sale_mode) == ("active", "weight")
+    else:
+        assert transitioned.status_code == 200, transitioned.data
+        assert converted.status_code == 409, converted.data
+        assert converted.data["errors"][0]["code"] == "version_conflict"
+        assert (product.status, product.sale_mode) == ("discontinued", "unit")
+
+
+def convert_and_stock(source, admin_client):
+    product = source.product
+    response = convert(admin_client, product)
+    assert response.status_code == 200, response.data
+    source.refresh_from_db()
+    mode = source.product.sale_mode
+    response = admin_client.post(
+        f"{source_url(source)}/batches",
+        batch_intent(source, 1_250 if mode == "weight" else 10, mode),
+        format="json",
+        **CONTRACT_V2,
+    )
+    assert response.status_code == 201, response.data
+
+
+def commit_during_read(operation):
+    def write():
+        try:
+            return operation()
+        finally:
+            connections["default"].close()
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT @@transaction_isolation")
+        assert cursor.fetchone()[0] == "READ-COMMITTED"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(write).result(timeout=15)
+
+
+@pytest.mark.parametrize(
+    ("initial_mode", "endpoint", "headers"),
+    [("unit", "detail", CONTRACT_V2), ("weight", "list", CONTRACT_V2), ("unit", "detail", {})],
+    ids=["detail-weight", "list-unit", "legacy-detail"],
+)
+def test_mysql_catalog_rereads_converted_product_before_returning_stock(
+    monkeypatch, conversion_source, farm_admin_api, initial_mode, endpoint, headers
+):
+    source = conversion_source
+    product = source.product
+    set_conversion_initial_mode(source, initial_mode)
+    read_capacity = public_catalog.inventory_capacity
+    changed = False
+
+    def capacity(*args, **kwargs):
+        nonlocal changed
+        if not changed:
+            changed = True
+            commit_during_read(lambda: convert_and_stock(source, farm_admin_api))
+        return read_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(public_catalog, "inventory_capacity", capacity)
+    url = "/api/v1/public/store-products"
+    if endpoint == "detail":
+        url += f"/{product.slug}"
+    response = APIClient().get(url, {"locale": "vi"}, **headers)
+    assert changed
+    if not headers:
+        assert response.status_code == 404, response.data
+        return
+    assert response.status_code == 200, response.data
+    data = response.data["data"]
+    if endpoint == "list":
+        (data,) = data
+    expected = ("weight", 1_250) if initial_mode == "unit" else ("unit", 10)
+    assert (data["sale_mode"], data["available_quantity"]) == expected
+    assert data["max_order_quantity"] == expected[1]
+
+
+@pytest.mark.parametrize("headers", [{}, CONTRACT_V2], ids=["legacy", "v2"])
+def test_mysql_farm_batch_page_rechecks_source_and_compatibility_after_conversion(
+    conversion_source, farm_admin_api, headers
+):
+    source = conversion_source
+    if not headers:
+        today = timezone.localdate()
+        FarmProductStockBatch.objects.create(
+            farm_product=source, start_date=today, end_date=today, quantity_units=10
+        )
+        source.is_active = False
+        source.removed_at = timezone.now()
+        source.save(update_fields=["is_active", "removed_at"])
+    old_version = source.version
+    changed = False
+    reader = APIClient()
+    reader.credentials(**farm_admin_api._credentials)
+
+    def convert_source():
+        if headers:
+            convert_and_stock(source, farm_admin_api)
+            return
+        product = source.product
+        assert convert(farm_admin_api, product).status_code == 200
+        product.refresh_from_db()
+        response = farm_admin_api.patch(
+            f"/api/v1/admin/store-products/{product.pk}",
+            conversion_payload("unit", version=product.version),
+            format="json",
+            **CONTRACT_V2,
+        )
+        assert response.status_code == 200, response.data
+
+    def convert_after_compatibility(execute, sql, params, many, context):
+        nonlocal changed
+        if not changed and "COUNT(" in sql and FarmProductStockBatch._meta.db_table in sql:
+            changed = True
+            commit_during_read(convert_source)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(convert_after_compatibility):
+        response = reader.get(f"{source_url(source)}/batches", **headers)
+    assert changed
+    if not headers:
+        assert response.status_code == 409, response.data
+        assert response.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        return
+    assert response.status_code == 200, response.data
+    (row,) = response.data["data"]
+    assert row["sale_mode"] == "weight"
+    assert (row["unit_size"], row["unit_label_vi"], row["unit_label_en"]) == ("1.000", "kg", "kg")
+    assert row["source_version"] == old_version + 2
+    assert row["quantity_units"] == 1_250

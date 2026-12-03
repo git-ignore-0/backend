@@ -220,10 +220,14 @@ class PublicStoreProductDetailView(APIView):
         contract_version = commerce_contract(request)
         query = PublicStoreLocaleSerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
-        item = get_object_or_404(
-            public_product_queryset(detail=True, contract_version=contract_version), slug=slug
+        items = with_public_product_capacity(
+            public_product_queryset(detail=True, contract_version=contract_version).filter(
+                slug=slug
+            )
         )
-        with_public_product_capacity([item])
+        if not items:
+            raise NotFound()
+        (item,) = items
         return no_store(
             Response(
                 {

@@ -53,6 +53,13 @@ class CommerceContractError(APIException):
         super().__init__({"errors": [{"code": "commerce_contract_upgrade_required"}]})
 
 
+class CommerceReadConflict(APIException):
+    status_code = 409
+
+    def __init__(self):
+        super().__init__({"errors": [{"code": "version_conflict"}]})
+
+
 def require_weight_contract(sale_mode, contract_version):
     if sale_mode == SaleMode.WEIGHT and contract_version < 2:
         raise CommerceContractError()

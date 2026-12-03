@@ -70,11 +70,16 @@ def weight_payload():
 
 
 def add_weight_stock(product, unit):
+    product.refresh_from_db()
     unit_batch = FarmProductStockBatch.objects.get(farm_product__product=unit)
     offer = product.farm_offers.create(farm=unit_batch.farm_product.farm)
-    offer.stock_batches.create(
+    batch = offer.stock_batches.create(
         start_date=unit_batch.start_date, end_date=unit_batch.end_date, quantity_units=2000
     )
+    assert batch.sale_mode_snapshot == "weight"
+    assert batch.unit_size_snapshot == product.unit_size
+    assert batch.unit_label_vi_snapshot == product.unit_label_vi
+    assert batch.unit_label_en_snapshot == product.unit_label_en
 
 
 @pytest.mark.parametrize("minimum", [None, 500])

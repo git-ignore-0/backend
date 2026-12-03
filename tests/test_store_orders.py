@@ -102,8 +102,7 @@ def payment_settings(monkeypatch):
     )
 
 
-@pytest.fixture
-def store_product():
+def make_store_product(*, sale_mode="unit", min_order_quantity=None, price=45_000, quantity=10):
     CatalogTreeLock.objects.get_or_create(pk=1)
     category = Category.objects.create(slug="vegetables", is_active=True)
     CategoryTranslation.objects.bulk_create(
@@ -123,10 +122,12 @@ def store_product():
         category=category,
         sku="TOMATO",
         slug="tomato",
+        sale_mode=sale_mode,
+        min_order_quantity=min_order_quantity,
         unit_size=Decimal("1.000"),
         unit_label_vi="kg",
         unit_label_en="kg",
-        retail_price_vnd=45_000,
+        retail_price_vnd=price,
         primary_image=image,
         status="active",
         is_published=True,
@@ -144,13 +145,19 @@ def store_product():
         location_en="Dak Lak",
     )
     offer = FarmProduct.objects.create(farm=farm, product=product)
-    FarmProductStockBatch.objects.create(
-        farm_product=offer,
-        start_date=timezone.localdate() - timedelta(days=1),
-        end_date=timezone.localdate() + timedelta(days=2),
-        quantity_units=10,
-    )
+    if quantity is not None:
+        FarmProductStockBatch.objects.create(
+            farm_product=offer,
+            start_date=timezone.localdate() - timedelta(days=1),
+            end_date=timezone.localdate() + timedelta(days=2),
+            quantity_units=quantity,
+        )
     return product
+
+
+@pytest.fixture
+def store_product():
+    return make_store_product()
 
 
 def guest_payload(product, *, quantity=2, idempotency_key=None, expected_available=10):

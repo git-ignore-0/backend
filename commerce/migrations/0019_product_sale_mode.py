@@ -2,16 +2,11 @@
 
 from django.db import migrations, models
 
+from commerce.migrations._weight_rollback import assert_weight_rollback_safe
+
 
 def refuse_rollback_with_weight_data(apps, schema_editor):
-    database = schema_editor.connection.alias
-    products = apps.get_model("commerce", "Product").objects.using(database)
-    lines = apps.get_model("commerce", "StoreOrderLine").objects.using(database)
-    if (
-        products.filter(sale_mode="weight").exists()
-        or lines.filter(sale_mode_snapshot="weight").exists()
-    ):
-        raise RuntimeError("WEIGHT data requires the sale mode schema.")
+    assert_weight_rollback_safe(apps, schema_editor.connection)
 
 
 class Migration(migrations.Migration):
