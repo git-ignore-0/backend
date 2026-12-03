@@ -23,6 +23,8 @@ from commerce.models import (
     StoreOrderLine,
     StoreStockReservation,
 )
+from commerce.store_orders import active_product_stock_totals
+from farms import services as farm_services
 from farms.models import Farm, FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
 from farms.preflight import validate_lifecycle_preflight
 from memberships import csa_rounds
@@ -31,6 +33,7 @@ from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_commerce_catalog_api import product_payload
 from tests.test_csa_rounds import context as context
 from tests.test_farm_bulk_supply import bulk_payload, bulk_url
+from tests.test_farm_source_lifecycle import intent, values
 from tests.test_farmer_supply_requests import farmer_client, link_url, supply_payload
 from tests.test_public_store_catalog_api import (
     make_category,
@@ -849,6 +852,150 @@ def test_sale_mode_revision_rolls_back_with_late_product_failure(
     assert Product.objects.values().get(pk=product.pk) == before_product
     assert FarmProduct.objects.values().get(pk=source.pk) == before_source
     assert not callbacks
+
+
+@pytest.mark.parametrize("initial_mode", ["unit", "weight"])
+@pytest.mark.parametrize("readded", [False, True])
+def test_sale_mode_historical_batch_allows_conversion_without_restoring_stock(
+    admin_api, convertible_product, active_user, initial_mode, readded
+):
+    product = convertible_product
+    if initial_mode == "weight":
+        product.sale_mode, product.min_order_quantity = "weight", 100
+        product.save()
+    source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
+    batch = source.stock_batches.create(**values(1000))
+    before_batch = FarmProductStockBatch.objects.values().get(pk=batch.pk)
+    source = farm_services.remove_farm_product(**intent(source, active_user), contract_version=2)
+    if readded:
+        farm_services.readd_farm_product(
+            **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
+        )
+        source.refresh_from_db()
+    before_source = FarmProduct.objects.values().get(pk=source.pk)
+    legacy = services.product_capabilities(product)
+    caps = services.product_capabilities(product, include_sale_mode=True)
+    assert caps["edit_sale_mode"] == {"allowed": True, "reasons": []}
+    for key in ["edit_identity", "delete"]:
+        assert caps[key] == legacy[key] and caps[key]["allowed"] is False
+        assert any(r["code"] == "stock_batch" for r in caps[key]["reasons"])
+    target = "weight" if initial_mode == "unit" else "unit"
+    payload = conversion_payload(target)
+    payload["retail_price_vnd"] = 120000
+    if target == "unit":
+        payload["unit_size"] = Decimal("500.000")
+    version = payload.pop("version")
+    with CaptureQueriesContext(connection) as queries:
+        services.update_product(
+            actor=active_user, product=product, payload=payload, version=version
+        )
+    batch_queries = [
+        q["sql"].lower()
+        for q in queries
+        if any(
+            f"from {quote}farms_farmproductstockbatch{quote}" in q["sql"].lower()
+            for quote in ['"', "`"]
+        )
+    ]
+    assert len(batch_queries) == 1
+    product.refresh_from_db()
+    source.refresh_from_db()
+    after_source = FarmProduct.objects.values().get(pk=source.pk)
+    assert source.version == before_source["version"] + 1
+    assert {k: v for k, v in after_source.items() if k not in {"version", "updated_at"}} == {
+        k: v for k, v in before_source.items() if k not in {"version", "updated_at"}
+    }
+    assert FarmProductStockBatch.objects.values().get(pk=batch.pk) == before_batch
+    assert active_product_stock_totals([product.pk]).get(product.pk, 0) == 0
+    public = APIClient().get(f"{PUBLIC_PRODUCTS}/{product.slug}?locale=vi", **V2)
+    assert public.status_code == 200 and public.json()["data"]["available_quantity"] == 0
+    history = admin_api.get(f"{source_url(source)}/batches?scope=history", **V2)
+    assert history.status_code == 200, history.json()
+    historic = history.json()["data"][0]
+    assert historic["quantity_units"] == 1000 and historic["available_quantity"] == 0
+    assert historic["is_historical"] is True
+    if source.removed_at is not None:
+        farm_services.readd_farm_product(
+            **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
+        )
+        source.refresh_from_db()
+    assert active_product_stock_totals([product.pk]).get(product.pk, 0) == 0
+    farm_services.create_stock_batch(
+        **intent(source, active_user), data={**values(3), "sale_mode": target}, contract_version=2
+    )
+    assert active_product_stock_totals([product.pk]) == {product.pk: 3}
+    assert FarmProductStockBatch.objects.values().get(pk=batch.pk) == before_batch
+
+
+@pytest.mark.parametrize("current_state", ["active", "expired", "cancelled", "farm_inactive"])
+def test_sale_mode_current_generation_blocks_even_with_an_earlier_historical_batch(
+    admin_api, convertible_product, current_state
+):
+    product = convertible_product
+    removed = product.farm_offers.create(
+        farm=Farm.objects.create(name_vi="Old", name_en="Old"),
+        is_active=False,
+        removed_at=timezone.now(),
+    )
+    historic = removed.stock_batches.create(pk="00000000-0000-4000-8000-000000000001", **values(10))
+    current = product.farm_offers.create(
+        farm=Farm.objects.create(
+            name_vi="Current", name_en="Current", is_active=current_state != "farm_inactive"
+        ),
+        supply_generation=2,
+    )
+    day = (
+        timezone.localdate() - timedelta(days=3)
+        if current_state == "expired"
+        else timezone.localdate()
+    )
+    blocker = current.stock_batches.create(
+        pk="00000000-0000-4000-8000-000000000002",
+        supply_generation=2,
+        start_date=day,
+        end_date=day,
+        quantity_units=10,
+        cancelled_at=timezone.now() if current_state == "cancelled" else None,
+    )
+    caps = services.product_capabilities(product, include_sale_mode=True)
+    assert caps["edit_sale_mode"]["allowed"] is False
+    assert caps["edit_sale_mode"]["reasons"][0]["id"] == str(blocker.pk)
+    assert caps["edit_identity"]["reasons"][0]["id"] == str(historic.pk)
+    before = Product.objects.values().get(pk=product.pk)
+    response = admin_api.patch(
+        f"{ADMIN_PRODUCTS}/{product.pk}", conversion_payload("weight"), format="json", **V2
+    )
+    assert (
+        response.status_code == 409
+        and response.json()["errors"][0]["code"] == "product_sale_mode_locked"
+    )
+    assert Product.objects.values().get(pk=product.pk) == before
+
+
+def test_sale_mode_historical_batch_does_not_unlock_sku(admin_api, convertible_product):
+    product = convertible_product
+    source = product.farm_offers.create(
+        farm=Farm.objects.create(name_vi="Farm", name_en="Farm"),
+        is_active=False,
+        removed_at=timezone.now(),
+    )
+    source.stock_batches.create(**values(10))
+    url = f"{ADMIN_PRODUCTS}/{product.pk}"
+    normal = admin_api.patch(url, {"sku": "NEW-SKU"}, format="json", **V2)
+    assert normal.status_code == 409 and normal.json()["errors"][0]["code"] == "product_unit_in_use"
+    deleted = admin_api.delete(url, format="json", **V2)
+    assert deleted.status_code == 409 and deleted.json()["errors"][0]["code"] == "product_in_use"
+    response = admin_api.patch(
+        url, {**conversion_payload("weight"), "sku": "NEW-SKU"}, format="json", **V2
+    )
+    assert response.status_code == 409
+    assert response.json()["errors"][0]["code"] == "product_unit_in_use"
+    product.refresh_from_db()
+    assert product.sale_mode == "unit" and product.version == 1
+    echoed = admin_api.patch(
+        url, {**conversion_payload("weight"), "sku": product.sku.lower()}, format="json", **V2
+    )
+    assert echoed.status_code == 200, echoed.json()
 
 
 @pytest.mark.parametrize("contract_version", [1, 2])

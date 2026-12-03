@@ -361,7 +361,23 @@ def _product_stock_holds(product):
     return CSAStockHold.objects.filter(product=product, selection__in=active_stock_holds())
 
 
-def _identity_lock_references(product):
+def _farm_stock_reason(rows, code):
+    ref = (
+        rows.order_by("pk")
+        .values(
+            "id",
+            farm_id=F("farm_product__farm_id"),
+            farm_name_vi=F("farm_product__farm__name_vi"),
+            farm_name_en=F("farm_product__farm__name_en"),
+        )
+        .first()
+    )
+    return (
+        {**ref, "code": code, "id": str(ref["id"]), "farm_id": str(ref["farm_id"])} if ref else None
+    )
+
+
+def _identity_lock_references(product, *, stock_batch_filter=None):
     from farms.models import FarmProductStockBatch, LegacyFarmWeeklySupply
 
     reasons = []
@@ -369,21 +385,12 @@ def _identity_lock_references(product):
         ("stock_batch", FarmProductStockBatch),
         ("legacy_supply", LegacyFarmWeeklySupply),
     ):
-        ref = (
-            model.objects.filter(farm_product__product=product)
-            .order_by("pk")
-            .values(
-                "id",
-                farm_id=F("farm_product__farm_id"),
-                farm_name_vi=F("farm_product__farm__name_vi"),
-                farm_name_en=F("farm_product__farm__name_en"),
-            )
-            .first()
-        )
+        rows = model.objects.filter(farm_product__product=product)
+        if code == "stock_batch" and stock_batch_filter is not None:
+            rows = rows.filter(stock_batch_filter)
+        ref = _farm_stock_reason(rows, code)
         if ref:
-            reasons.append(
-                {**ref, "code": code, "id": str(ref["id"]), "farm_id": str(ref["farm_id"])}
-            )
+            reasons.append(ref)
     order = (
         StoreOrderLine.objects.filter(product=product)
         .order_by("pk")
@@ -430,7 +437,24 @@ def _csa_round_reason(rows, code):
     }
 
 
-def _sale_mode_lock_references(product, *, identity, csa):
+def _sale_mode_lock_references(product, *, csa, identity=None):
+    from farms.models import FarmProductStockBatch
+    from farms.stock import non_historical_stock_batch_q
+
+    if identity is None:
+        identity = _identity_lock_references(
+            product, stock_batch_filter=non_historical_stock_batch_q()
+        )
+    elif any(reason["code"] == "stock_batch" for reason in identity):
+        identity = [reason for reason in identity if reason["code"] != "stock_batch"]
+        batch = _farm_stock_reason(
+            FarmProductStockBatch.objects.filter(
+                non_historical_stock_batch_q(), farm_product__product=product
+            ),
+            "stock_batch",
+        )
+        if batch:
+            identity.insert(0, batch)
     reasons = [*identity, *csa]
     if product.csa_quota_group_id is not None or product.csa_quota_cost != 0:
         reasons.append(
@@ -530,10 +554,13 @@ def update_product(*, actor, product, payload, version=None, contract_version=2)
         require_weight_contract(data["sale_mode"], contract_version)
         if version is None:
             raise ValidationError({"version": "This field is required."})
-        identity = _identity_lock_references(product)
+        changes_sku = "sku" in data and data["sku"].strip().upper() != product.sku
+        identity = _identity_lock_references(product) if changes_sku else None
         hold = _csa_round_reason(_product_stock_holds(product), "csa_hold")
         if _sale_mode_lock_references(product, identity=identity, csa=[hold] if hold else []):
             raise CatalogConflict("product_sale_mode_locked")
+        if identity:
+            raise CatalogConflict("product_unit_in_use")
         required = {"retail_price_vnd"}
         if data["sale_mode"] == SaleMode.WEIGHT:
             if not settings.COMMERCE_WEIGHT_ENABLED:

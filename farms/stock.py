@@ -33,6 +33,13 @@ def is_historical_stock_batch(batch):
     return source.removed_at is not None or batch.supply_generation != source.supply_generation
 
 
+def non_historical_stock_batch_q():
+    return Q(
+        farm_product__removed_at__isnull=True,
+        supply_generation=F("farm_product__supply_generation"),
+    )
+
+
 def is_current_stock_batch(batch, *, today=None):
     return (
         not is_historical_stock_batch(batch)
@@ -42,10 +49,10 @@ def is_current_stock_batch(batch, *, today=None):
 
 
 def current_stock_batch_q(*, today):
-    return stock_batch_status_q("active", today=today) & Q(
-        farm_product__farm__is_active=True,
-        farm_product__removed_at__isnull=True,
-        supply_generation=F("farm_product__supply_generation"),
+    return (
+        stock_batch_status_q("active", today=today)
+        & Q(farm_product__farm__is_active=True)
+        & non_historical_stock_batch_q()
     )
 
 
