@@ -20,7 +20,7 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockReservation,
 )
-from commerce.store_orders import StoreOrderError, record_store_payment
+from commerce.store_orders import StoreOrderError, deliver_store_order, record_store_payment
 from content.models import AdminCreationReceipt
 from identity.admin_services import change_account_state, reset_account_password
 from identity.models import AccountStatus, AuditLog, User
@@ -434,21 +434,147 @@ def test_inline_delivery_and_account_mutation_order_the_referrer_user_lock(
     )
 
 
+def _managed_payment_order(actor, buyer, product, workflow_version):
+    body = unified_body(product, buyer=buyer, status="payment_pending")
+    body["lines"][0]["unit_price_vnd"] = 150_000
+    receipt, created = create_admin_store_order(actor=actor, payload=confirmed_payload(actor, body))
+    assert created
+    if workflow_version == 1:
+        # Recreate the persisted state of a v1 order that can be delivered before payment.
+        StoreOrder.objects.filter(pk=receipt.resource_id).update(
+            workflow_version=1, status="pending_delivery"
+        )
+        delivered = deliver_store_order(
+            order_id=receipt.resource_id, actor=actor, idempotency_key=uuid4()
+        )
+        assert delivered.payment_received_at is None
+    return receipt.resource_id
+
+
+@pytest.mark.parametrize("workflow_version", [1, 2], ids=["legacy", "v2"])
+@pytest.mark.parametrize("payment_first", [True, False], ids=["payment-first", "points-first"])
+def test_record_payment_and_protected_points_adjustment_complete(
+    order_actor,
+    admin,
+    buyer,
+    store_product,
+    payment_settings,
+    settings,
+    workflow_version,
+    payment_first,
+):
+    settings.STORE_REFERRAL_REWARDS_ENABLED = True
+    referral = assign_referrer(referee=buyer, code=order_actor.referral_account.code)
+    order_id = _managed_payment_order(order_actor, buyer, store_product, workflow_version)
+    adjust = partial(
+        admin.post,
+        f"/api/v1/admin/users/{order_actor.pk}/points",
+        {"direction": "credit", "amount": 25, "message": "Protected adjustment"},
+        format="json",
+    )
+    record = partial(
+        record_store_payment,
+        order_id=order_id,
+        actor=order_actor,
+        idempotency_key=uuid4(),
+    )
+    if payment_first and workflow_version == 1:
+        payment, points = run_in_lock_order(
+            record, adjust, left_first=True, lock_model=ReferralAccount
+        )
+    else:
+        first_lock_held, second_attempted = Event(), Event()
+
+        def payment_sql(execute, sql, params, many, context):
+            if not payment_first:
+                if (
+                    "FROM `referrals_referralaccount`" in sql and "FOR UPDATE" in sql
+                ) or sql.startswith("UPDATE `commerce_storeorder`"):
+                    second_attempted.set()
+                return execute(sql, params, many, context)
+            result = execute(sql, params, many, context)
+            if "FROM `identity_user`" in sql and "LOCK IN SHARE MODE" in sql:
+                first_lock_held.set()
+                assert second_attempted.wait(WAIT)
+            return result
+
+        def points_sql(execute, sql, params, many, context):
+            if payment_first and "FROM `identity_user`" in sql and "FOR UPDATE" in sql:
+                assert order_actor.pk.hex in params
+                second_attempted.set()
+            result = execute(sql, params, many, context)
+            if (
+                not payment_first
+                and "FROM `referrals_referralaccount`" in sql
+                and "FOR UPDATE" in sql
+            ):
+                first_lock_held.set()
+                assert second_attempted.wait(WAIT)
+            return result
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if payment_first:
+                payment = pool.submit(_mysql_worker, record, payment_sql)
+                assert first_lock_held.wait(WAIT)
+                points = pool.submit(_mysql_worker, adjust, points_sql)
+            else:
+                points = pool.submit(_mysql_worker, adjust, points_sql)
+                assert first_lock_held.wait(WAIT)
+                payment = pool.submit(_mysql_worker, record, payment_sql)
+        assert second_attempted.is_set()
+
+    for future in (payment, points):
+        future.result()  # Surface a database failure regardless of the chosen victim.
+    response = points.result()
+    assert response.status_code == 409 and response.data["errors"][0]["code"] == (
+        "account_target_protected"
+    )
+    order = StoreOrder.objects.get(pk=order_id)
+    assert order.status == ("delivered" if workflow_version == 1 else "pending_delivery")
+    assert order.payment_status == "received" and order.payment_received_by_id == order_actor.pk
+    assert order.payment_received_at == payment.result().payment_received_at
+    assert order.payment_received_at is not None
+    assert record().payment_received_at == order.payment_received_at
+    assert order.actions.filter(action="record_payment").count() == 1
+    assert StoreStockMovement.objects.get(kind="sale").quantity == 2
+    assert StoreStockAllocation.objects.get().quantity == 2
+    if workflow_version == 1:
+        reward = StoreReferralReward.objects.get(order=order, referral=referral)
+        assert reward.milestone == 100 and reward.completed_at == order.payment_received_at
+        assert reward.point_transaction_id == PointTransaction.objects.get().pk
+        assert point_balance(order_actor) == 100
+    else:
+        assert not StoreReferralReward.objects.exists()
+        assert not PointTransaction.objects.exists()
+        assert point_balance(order_actor) == 0
+
+
+@pytest.mark.parametrize(
+    ("workflow_version", "referrer_first"),
+    [(2, True), (1, True), (1, False)],
+    ids=["v2", "legacy-referrer-first", "legacy-actor-first"],
+)
 @pytest.mark.parametrize("ledger_action", ["adjust", "reject"])
-def test_managed_v2_record_payment_serializes_with_referral_ledger(
-    order_actor, admin, buyer, store_product, payment_settings, settings, ledger_action
+def test_managed_record_payment_and_referral_ledger(
+    order_actor,
+    admin,
+    buyer,
+    store_product,
+    payment_settings,
+    settings,
+    ledger_action,
+    workflow_version,
+    referrer_first,
 ):
     referrer = User.objects.create_user(
-        email="payment-referrer@example.com", name="Payee", status=AccountStatus.ACTIVE
+        id=UUID(int=5 if referrer_first else 20),
+        email="payment-referrer@example.com",
+        name="Payee",
+        status=AccountStatus.ACTIVE,
     )
     settings.STORE_REFERRAL_REWARDS_ENABLED = True
-    assign_referrer(referee=buyer, code=referrer.referral_account.code)
-    body = unified_body(store_product, buyer=buyer, status="payment_pending")
-    body["lines"][0]["unit_price_vnd"] = 150_000
-    receipt, created = create_admin_store_order(
-        actor=order_actor, payload=confirmed_payload(order_actor, body)
-    )
-    assert created
+    referral = assign_referrer(referee=buyer, code=referrer.referral_account.code)
+    order_id = _managed_payment_order(order_actor, buyer, store_product, workflow_version)
     if ledger_action == "adjust":
         ledger_write = partial(
             admin.post,
@@ -467,28 +593,67 @@ def test_managed_v2_record_payment_serializes_with_referral_ledger(
     payment_key = uuid4()
     record = partial(
         record_store_payment,
-        order_id=receipt.resource_id,
+        order_id=order_id,
         actor=order_actor,
         idempotency_key=payment_key,
     )
-    ledger, payment = run_in_lock_order(
-        ledger_write,
-        record,
-        left_first=True,
-        lock_model=ReferralAccount,
-    )
+    user_locks = []
+
+    def observe(execute, sql, params, many, context):
+        if "FROM `identity_user`" in sql and "LOCK IN SHARE MODE" in sql:
+            user_locks.append(params[0])
+        return execute(sql, params, many, context)
+
+    def capture_payment_locks():
+        with connection.execute_wrapper(observe):
+            return record()
+
+    if workflow_version == 1:
+        ledger, payment = run_in_lock_order(
+            ledger_write, capture_payment_locks, left_first=True, lock_model=ReferralAccount
+        )
+        assert user_locks == sorted([order_actor.pk.hex, referrer.pk.hex])
+    else:
+        ledger_locked, release_ledger = Event(), Event()
+
+        def pause_ledger(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if "FROM `referrals_referralaccount`" in sql and "FOR UPDATE" in sql:
+                ledger_locked.set()
+                assert release_ledger.wait(WAIT)
+            return result
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ledger = pool.submit(_mysql_worker, ledger_write, pause_ledger)
+            try:
+                assert ledger_locked.wait(WAIT)
+                payment = pool.submit(_mysql_worker, record, observe)
+                # V2 must commit while the unrelated ledger writer still holds its lock.
+                assert payment.result(timeout=WAIT).status == "pending_delivery"
+            finally:
+                release_ledger.set()
     ledger_result = ledger.result()
     if ledger_action == "adjust":
         assert ledger_result.status_code == 201, ledger_result.data
-        assert point_balance(referrer) == 25
+        balance, entries = 25, 1
     else:
         assert ledger_result[0].status == RedemptionStatus.REJECTED
-        assert point_balance(referrer) == 100
+        balance, entries = 100, 3
     order = payment.result()
-    assert order.workflow_version == 2
-    assert order.status == "pending_delivery" and order.payment_status == "received"
-    assert order.payment_received_at is not None and order.delivered_at is None
-    assert not StoreReferralReward.objects.exists()
+    assert order.workflow_version == workflow_version and order.payment_status == "received"
+    assert order.payment_received_at is not None and order.payment_received_by_id == order_actor.pk
+    if workflow_version == 1:
+        assert order.status == "delivered" and order.delivered_at is not None
+        reward = StoreReferralReward.objects.get(order=order, referral=referral)
+        assert reward.milestone == 100 and reward.completed_at == order.payment_received_at
+        balance += 100
+        entries += 1
+    else:
+        assert order.status == "pending_delivery" and order.delivered_at is None
+        assert not StoreReferralReward.objects.exists()
+    assert point_balance(referrer) == balance
+    assert PointTransaction.objects.count() == entries
     assert record().payment_received_at == order.payment_received_at
     assert order.actions.filter(action="record_payment").count() == 1
     assert StoreStockMovement.objects.get(kind="sale").quantity == 2
+    assert StoreStockAllocation.objects.get().quantity == 2

@@ -228,15 +228,22 @@ def test_legacy_and_unqualified_relations_are_skipped(order_factory, referral_pa
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("fail_after_ledger", [False, True])
+@pytest.mark.parametrize("completion_action", ["deliver", "record_payment"])
 def test_ledger_failure_rolls_back_completion_and_reward(
-    order_factory, referral_pair, monkeypatch, fail_after_ledger
+    order_factory, referral_pair, monkeypatch, fail_after_ledger, completion_action
 ):
     from commerce.models import StoreOrderAction
     from referrals import services
     from referrals.models import StoreReferralReward
 
     order = order_factory()
-    record_store_payment(order_id=order.pk, actor=referral_pair[0], idempotency_key=uuid.uuid4())
+    if completion_action == "deliver":
+        prior = record_store_payment
+        complete_action = deliver_store_order
+    else:
+        prior = deliver_store_order
+        complete_action = record_store_payment
+    before = prior(order_id=order.pk, actor=referral_pair[0], idempotency_key=uuid.uuid4())
     original = services._create_locked_point_transaction
 
     def fail(**kwargs):
@@ -247,15 +254,20 @@ def test_ledger_failure_rolls_back_completion_and_reward(
     monkeypatch.setattr(services, "_create_locked_point_transaction", fail)
     key = uuid.uuid4()
     with pytest.raises(RuntimeError, match="injected storage failure"):
-        deliver_store_order(order_id=order.pk, actor=referral_pair[0], idempotency_key=key)
+        complete_action(order_id=order.pk, actor=referral_pair[0], idempotency_key=key)
     order.refresh_from_db()
-    assert order.status == StoreOrderStatus.PENDING_DELIVERY
-    assert order.delivered_at is None
-    assert not StoreOrderAction.objects.filter(order=order, action="deliver").exists()
+    assert order.status == before.status
+    assert order.delivered_at == before.delivered_at
+    assert order.payment_status == before.payment_status
+    assert order.payment_received_at == before.payment_received_at
+    assert order.payment_received_by_id == before.payment_received_by_id
+    assert not StoreOrderAction.objects.filter(order=order, action=completion_action).exists()
     assert not StoreReferralReward.objects.exists()
     assert point_balance(referral_pair[0]) == 0
     monkeypatch.setattr(services, "_create_locked_point_transaction", original)
-    deliver_store_order(order_id=order.pk, actor=referral_pair[0], idempotency_key=key)
+    complete_action(order_id=order.pk, actor=referral_pair[0], idempotency_key=key)
+    assert StoreReferralReward.objects.get(order=order).milestone == 100
+    assert StoreOrderAction.objects.filter(order=order, action=completion_action).count() == 1
     assert point_balance(referral_pair[0]) == 100
 
 

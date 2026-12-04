@@ -21,6 +21,8 @@ from referrals.models import (
     StoreReferralReward,
 )
 
+_UNRESOLVED_REFERRAL = object()
+
 
 def store_referral_rewards_active():
     return settings.STORE_REFERRAL_REWARDS_ENABLED
@@ -56,8 +58,18 @@ def lock_store_referral_referrer(order, *, creation_actor_id=None):
 
 @transaction.atomic
 def evaluate_store_referral_reward(*, order_id, creation_actor_id=None):
-    # Re-lock for safe direct calls; commerce already owns this lock.
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    return evaluate_locked_store_referral_reward(order, creation_actor_id=creation_actor_id)
+
+
+def evaluate_locked_store_referral_reward(
+    order, *, creation_actor_id=None, locked_referral=_UNRESOLVED_REFERRAL
+):
+    """Evaluate while the caller owns the Order lock in the completion transaction.
+
+    Legacy payment passes its pre-payment lookup, including an absent referral,
+    so evaluation never has to acquire a new ledger lock after writing User FKs.
+    """
     if (
         order.status != StoreOrderStatus.DELIVERED
         or order.payment_status != StorePaymentStatus.RECEIVED
@@ -71,7 +83,9 @@ def evaluate_store_referral_reward(*, order_id, creation_actor_id=None):
             order.referral_rewards_eligible = False
             order.save(update_fields=["referral_rewards_eligible"])
         return None
-    referral = lock_store_referral_referrer(order, creation_actor_id=creation_actor_id)
+    referral = locked_referral
+    if referral is _UNRESOLVED_REFERRAL:
+        referral = lock_store_referral_referrer(order, creation_actor_id=creation_actor_id)
     if referral is None:
         return None
     existing = StoreReferralReward.objects.filter(order=order).first()

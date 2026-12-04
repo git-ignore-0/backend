@@ -18,10 +18,10 @@ from commerce.contract import require_weight_contract, sale_configuration_finger
 from commerce.inventory import (
     WAITING_STATES,
     active_stock_batches,
+    effective_store_quota_reservations,
     effective_store_stock_reservations,
     inventory_capacity,
     inventory_wire_quantity,
-    store_order_has_live_hold_deadline,
 )
 from commerce.models import (
     HISTORICAL_ORDER_PRODUCT_STATUSES,
@@ -100,6 +100,7 @@ from memberships.services import (
 )
 from memberships.voucher_usage import consume_coupon, lock_coupons, release_coupon
 from referrals.store_rewards import (
+    evaluate_locked_store_referral_reward,
     evaluate_store_referral_reward,
     lock_store_referral_referrer,
     store_referral_rewards_active,
@@ -1098,17 +1099,8 @@ def _release_reservations(order, reason):
                 and quota.cycle.end_date <= today
             ):
                 held_elsewhere = (
-                    StoreQuotaReservation.objects.filter(
-                        store_order_has_live_hold_deadline(now=now),
-                        cycle_quota_id=quota_id,
-                        released_at__isnull=True,
-                        consumed_at__isnull=True,
-                        line__order__status__in=[
-                            StoreOrderStatus.PAYMENT_PENDING,
-                            StoreOrderStatus.PENDING_REVIEW,
-                            StoreOrderStatus.PAYMENT_REVIEW,
-                        ],
-                    )
+                    effective_store_quota_reservations(now=now)
+                    .filter(cycle_quota_id=quota_id)
                     .exclude(line__order=order)
                     .aggregate(total=Round(Sum("units"), precision=2))["total"]
                     or 0
@@ -2148,7 +2140,7 @@ def _lock_cancellation_coupon(order):
         list(CouponUsage.objects.select_for_update().filter(store_order=order).order_by("pk"))
 
 
-def _lock_cancellation_resources(order, *, actor=None, lock_coupon=True):
+def _lock_cancellation_resources(order, *, actor=None):
     if not order.inventory_managed:
         if actor is not None and actor.is_authenticated:
             _lock_checkout_identity(actor)
@@ -2162,8 +2154,7 @@ def _lock_cancellation_resources(order, *, actor=None, lock_coupon=True):
     _lock_order_memberships(order)
     _lock_order_stock_sources(list(_order_stock_allocations(order)))
     _lock_order_quotas(order)
-    if lock_coupon:
-        _lock_cancellation_coupon(order)
+    _lock_cancellation_coupon(order)
 
 
 def _restocked_by_allocation(allocation_ids):
@@ -2296,10 +2287,11 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
         return order
     if order.total_vnd == 0 or order.payment_status == StorePaymentStatus.REFUNDED:
         raise StoreOrderError("store_payment_state_conflict")
-    _lock_cancellation_resources(order, actor=actor, lock_coupon=False)
-    lock_store_referral_referrer(order)
-    _lock_cancellation_coupon(order)
-    _expire_locked_order(order, now=timezone.now())
+    # Delivered orders cannot expire. A legacy payment after delivery only
+    # needs the Order and reward locks, with the ledger acquired before User FKs.
+    if order.status != StoreOrderStatus.DELIVERED:
+        _lock_cancellation_resources(order, actor=actor)
+        _expire_locked_order(order, now=timezone.now())
     return _record_locked_store_payment(
         order, actor=actor, idempotency_key=idempotency_key, fingerprint=fingerprint, note=note
     )
@@ -2330,6 +2322,16 @@ def _record_locked_store_payment(order, *, actor, idempotency_key, fingerprint, 
             context={"note": note.strip(), "amount_vnd": order.total_vnd, "already_received": True},
         )
         return order
+    completes_order = order.status == StoreOrderStatus.DELIVERED
+    locked_referral = None
+    if completes_order:
+        locked_referral = lock_store_referral_referrer(order)
+        user_ids = {actor.pk} if actor else set()
+        if locked_referral:
+            user_ids.add(locked_referral.referrer_id)
+        # Identity writers take the same User rows in UUID order.
+        for user_id in sorted(user_ids):
+            lock_user_for_shared_read(user_id)
     order.payment_received_at = order.payment_received_at or timezone.now()
     order.payment_received_by = actor
     order.payment_status = (
@@ -2364,8 +2366,8 @@ def _record_locked_store_payment(order, *, actor, idempotency_key, fingerprint, 
         actor,
         context={"note": note.strip(), "amount_vnd": order.total_vnd},
     )
-    if order.status == StoreOrderStatus.DELIVERED:
-        evaluate_store_referral_reward(order_id=order.pk)
+    if completes_order:
+        evaluate_locked_store_referral_reward(order, locked_referral=locked_referral)
     return order
 
 
