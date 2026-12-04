@@ -42,7 +42,7 @@ pytestmark = [
 LOCK_TIMEOUT = 15
 
 
-def run_in_lock_order(left, right, *, left_first, lock_model=Product):
+def run_in_lock_order(left, right, *, left_first, lock_model=Product, shared_locks=False):
     """Pause at the service's real row lock, before either request completes."""
 
     winner_has_lock = Event()
@@ -62,7 +62,10 @@ def run_in_lock_order(left, right, *, left_first, lock_model=Product):
 
             def coordinate(execute, sql, params, many, context):
                 statement = sql.upper()
-                if table_clause not in statement or "FOR UPDATE" not in statement:
+                has_lock = "FOR UPDATE" in statement or (
+                    shared_locks and "LOCK IN SHARE MODE" in statement
+                )
+                if table_clause not in statement or not has_lock:
                     return execute(sql, params, many, context)
                 if not first:
                     contender_attempted_lock.set()

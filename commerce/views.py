@@ -573,7 +573,7 @@ class AdminProductViewSet(viewsets.ViewSet):
             return self.creation_response(
                 request, receipt, created=False, contract_version=contract_version
             )
-        if {"order_kind", "product_ids"} & request.query_params.keys():
+        if {"order_kind", "inventory_managed", "product_ids"} & request.query_params.keys():
             for key, values in request.query_params.lists():
                 if len(values) > 1:
                     raise ValidationError({key: "Provide this parameter once."})
@@ -581,11 +581,15 @@ class AdminProductViewSet(viewsets.ViewSet):
         query.is_valid(raise_exception=True)
         data = query.validated_data
         rows = product_queryset(include_document=False)
-        order_kind = data.get("order_kind")
-        if order_kind == "new":
+        managed = data.get("inventory_managed")
+        if "order_kind" in data:
+            managed = data["order_kind"] == "new"
+        if managed is True:
             rows = rows.filter(_public_product_filter(contract_version=2))
-        elif order_kind == "historical":
+        elif managed is False:
             rows = rows.filter(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES)
+        if "inventory_managed" in data and contract_version < 2:
+            rows = rows.filter(sale_mode=SaleMode.UNIT)
         if "product_ids" in data:
             rows = rows.filter(pk__in=data["product_ids"])
         if search := data["search"]:
@@ -614,7 +618,7 @@ class AdminProductViewSet(viewsets.ViewSet):
             rows = rows.filter(csa_quota_group__isnull=not data["csa_eligible"])
         page = data["page"]
         page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
-        if order_kind == "new" and contract_version == 2:
+        if managed is True and contract_version == 2:
             items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
         else:
             total = rows.count()

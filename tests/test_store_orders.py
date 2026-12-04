@@ -697,7 +697,7 @@ def test_public_available_quantity_subtracts_live_reservation_and_approved_sale(
 @pytest.mark.django_db
 @pytest.mark.parametrize("lookup_phone", ["0901234567", "+84901234567"])
 def test_guest_lookup_uses_generic_failure_and_http_only_session(
-    store_product, payment_settings, lookup_phone
+    store_product, payment_settings, lookup_phone, isolated_auth_rate_limits
 ):
     payload = guest_payload(store_product)
     payload["guest"]["phone_number"] = "+84901234567"

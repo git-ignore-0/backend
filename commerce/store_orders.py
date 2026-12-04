@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F, Sum
+from django.db.models import F, Q, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
@@ -18,11 +18,13 @@ from commerce.contract import require_weight_contract, sale_configuration_finger
 from commerce.inventory import (
     WAITING_STATES,
     active_stock_batches,
+    effective_store_quota_reservations,
     effective_store_stock_reservations,
     inventory_capacity,
     inventory_wire_quantity,
 )
 from commerce.models import (
+    HISTORICAL_ORDER_PRODUCT_STATUSES,
     MAX_STORE_ORDER_AMOUNT_VND,
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     CatalogTreeLock,
@@ -98,6 +100,7 @@ from memberships.services import (
 )
 from memberships.voucher_usage import consume_coupon, lock_coupons, release_coupon
 from referrals.store_rewards import (
+    evaluate_locked_store_referral_reward,
     evaluate_store_referral_reward,
     lock_store_referral_referrer,
     store_referral_rewards_active,
@@ -108,11 +111,19 @@ NEW_PAYMENT_WINDOW = timedelta(hours=12)
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
+def delivery_end_from_date(delivery_date):
+    return datetime.combine(delivery_date + timedelta(days=1), time.min, VIETNAM)
+
+
 def delivery_end(order):
-    return datetime.combine(order.delivery_date + timedelta(days=1), time.min, VIETNAM)
+    return delivery_end_from_date(order.delivery_date)
 
 
 def _workflow_deadline(order, started_at):
+    if order.admin_creation_receipt_id is not None:
+        return None
+    if order.workflow_version == 1:
+        return started_at + REVIEW_WINDOW
     return min(started_at + NEW_PAYMENT_WINDOW, delivery_end(order))
 
 
@@ -283,15 +294,15 @@ def ensure_farm_deactivation_preserves_reservations(farm):
         raise StoreOrderError("stock_reserved")
 
 
-def _validate_address(payload, *, require_shipping=True, lock_shipping=False):
+def _validate_address(payload, *, require_shipping=True, quote_shipping=False, lock_shipping=False):
     province = payload["province_code"].strip()
     ward = payload["ward_code"].strip()
     if not province_exists(province) or ward not in dict(ward_choices(province, "vi")):
         raise StoreOrderError("store_shipping_address_invalid")
     area = None
-    if require_shipping:
+    if require_shipping or quote_shipping:
         area = active_shipping_area(province_code=province, ward_code=ward, lock=lock_shipping)
-        if area is None:
+        if require_shipping and area is None:
             raise StoreOrderError("store_shipping_area_unsupported")
     try:
         phone = normalize_vietnam_phone(payload["phone_number"])
@@ -307,9 +318,20 @@ def _validate_address(payload, *, require_shipping=True, lock_shipping=False):
 
 
 def _address_for_checkout(
-    user, guest, *, lock=True, lock_shipping=False, admin=False, historical=False
+    user,
+    guest,
+    *,
+    lock=True,
+    lock_shipping=False,
+    admin=False,
+    require_shipping=True,
+    quote_shipping=False,
 ):
-    validation = {"require_shipping": not historical, "lock_shipping": lock_shipping}
+    validation = {
+        "require_shipping": require_shipping,
+        "quote_shipping": quote_shipping,
+        "lock_shipping": lock_shipping,
+    }
     if user and user.is_authenticated:
         addresses = ShippingAddress.objects
         # The locking callers already hold a shared User lock. Fetch the
@@ -401,7 +423,7 @@ def _lock_checkout_identity(user, *, actor=None):
         lock_user_for_shared_read(account_id)
 
 
-def validate_store_sale_line(item, product, *, historical=False):
+def validate_store_sale_line(item, product, *, managed=True):
     requested_mode = item.get("sale_mode")
     require_weight_contract(product.sale_mode, 1 if requested_mode is None else 2)
     if requested_mode is not None and requested_mode != product.sale_mode:
@@ -410,14 +432,14 @@ def validate_store_sale_line(item, product, *, historical=False):
             context={"reason": "sale_mode_changed", "product_id": str(product.pk)},
         )
     if product.sale_mode == SaleMode.WEIGHT:
-        if not historical and not settings.COMMERCE_WEIGHT_ENABLED:
+        if managed and not settings.COMMERCE_WEIGHT_ENABLED:
             raise StoreOrderError("commerce_weight_disabled")
         if item.get("use_quota"):
             raise StoreOrderError(
                 "store_quota_unavailable", context={"product_id": str(product.pk)}
             )
     minimum, maximum = purchase_quantity_bounds(product)
-    if historical:
+    if not managed:
         minimum = 1
     quantity = item["quantity"]
     if type(quantity) is not int or not minimum <= quantity <= maximum:
@@ -439,7 +461,6 @@ def _check_checkout_stock(requested, products, inventory, check_expected):
         quantity = item["quantity"]
         product_id = item["product_id"]
         product = products[product_id]
-        validate_store_sale_line(item, product)
         available = inventory_wire_quantity(inventory.maximum(product_id))
         if check_expected and item["expected_unit_price_vnd"] != product.retail_price_vnd:
             raise StoreOrderError(
@@ -459,8 +480,12 @@ def _check_checkout_stock(requested, products, inventory, check_expected):
                     "available_quantity": available,
                 },
             )
-        farm_id = inventory.choose_farm(product_id, quantity)
+        farm_id = item.get("farm_id")
         if farm_id is None:
+            farm_id = inventory.choose_farm(product_id, quantity)
+        else:
+            available = inventory_wire_quantity(inventory.remaining(product_id, farm_id))
+        if farm_id is None or available < quantity:
             raise StoreOrderError(
                 "store_stock_changed",
                 context={"product_id": str(product_id), "available_quantity": available},
@@ -494,6 +519,43 @@ def _store_products(requested, *, eligible, lock, include_unavailable_ids=False)
     return products
 
 
+def _validate_store_order_dates(payload, *, now):
+    delivery_date = payload.get("delivery_date")
+    if "ordered_at" in payload:
+        ordered_at = payload["ordered_at"]
+        if ordered_at > now:
+            raise StoreOrderError("store_ordered_at_in_future", context={"field": "ordered_at"})
+        if delivery_date < ordered_at.astimezone(VIETNAM).date() or (
+            payload["initial_status"] == StoreOrderStatus.DELIVERED
+            and delivery_date > now.astimezone(VIETNAM).date()
+        ):
+            raise StoreOrderError("store_delivery_date_invalid", context={"field": "delivery_date"})
+    elif payload.get("kind") == "historical":
+        if delivery_date >= now.astimezone(VIETNAM).date():
+            raise StoreOrderError("store_delivery_date_invalid")
+    else:
+        validate_delivery_date(delivery_date, now=now)
+
+
+def _effective_store_shipping(payload, *, user, area_fee, now):
+    benefit = None
+    if area_fee is not None:
+        delivery_date = payload["delivery_date"]
+        benefit = companion_benefits(
+            user=user, first=delivery_date, last=delivery_date, now=now
+        ).get(delivery_date)
+    default_fee = 0 if benefit is not None else area_fee
+    if "shipping_fee_vnd" in payload:
+        return payload["shipping_fee_vnd"], default_fee, None
+    if default_fee is None:
+        raise StoreOrderError("store_shipping_fee_required", context={"field": "shipping_fee_vnd"})
+    return default_fee, default_fee, benefit
+
+
+def _store_unit_price(item, product):
+    return item.get("unit_price_vnd", product.retail_price_vnd)
+
+
 def calculate_store_quote(
     *, user, payload, lock=False, check_expected=False, draft_coupon=None, admin_actor=None
 ):
@@ -501,13 +563,18 @@ def calculate_store_quote(
     if payload.get("coupon_code") is not None and (user is None or not user.is_authenticated):
         raise CouponError("coupon_authentication_required")
     delivery_date = payload.get("delivery_date")
-    validate_delivery_date(delivery_date)
-    if lock:
+    unified = "ordered_at" in payload
+    legacy_historical = payload.get("kind") == "historical"
+    managed = payload.get("inventory_managed", not legacy_historical)
+    _validate_store_order_dates(payload, now=timezone.now())
+    if lock and not legacy_historical:
         lock_companion_sources(user=user, delivery_date=delivery_date)
     requested = payload["lines"]
     products = _store_products(
         requested,
-        eligible=_public_product_filter(),
+        eligible=_public_product_filter()
+        if managed
+        else Q(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES),
         lock=lock,
         include_unavailable_ids=admin_actor is not None,
     )
@@ -533,7 +600,13 @@ def calculate_store_quote(
     elif lock and user and user.is_authenticated:
         _lock_checkout_identity(user)
     address, area, saved_address = _address_for_checkout(
-        user, payload.get("guest"), lock=lock, lock_shipping=lock, admin=admin_actor is not None
+        user,
+        payload.get("guest"),
+        lock=lock,
+        lock_shipping=lock,
+        admin=admin_actor is not None,
+        require_shipping=managed,
+        quote_shipping=unified,
     )
     address_updated_at = saved_address.updated_at if saved_address else None
     address_version = _store_address_version(saved_address, address)
@@ -556,10 +629,15 @@ def calculate_store_quote(
                 raise StoreOrderError(
                     "store_requote_required", context={"reason": "shipping_address_changed"}
                 )
-    membership_day = timezone.localdate() if user and user.is_authenticated else None
-    membership = _active_membership_for_user(user, lock=lock, as_of=membership_day)
+    checkout_policies = managed and not unified
+    membership_day = timezone.localdate() if managed and user and user.is_authenticated else None
+    membership = (
+        _active_membership_for_user(user, lock=lock, as_of=membership_day)
+        if membership_day is not None
+        else None
+    )
 
-    if lock:
+    if lock and checkout_policies:
         offers = list(
             FarmProduct.objects.select_for_update().filter(product_id__in=products).order_by("pk")
         )
@@ -569,9 +647,13 @@ def calculate_store_quote(
             .order_by("pk")
         )
     # Product mutexes also serialize Farm status, lot writes and stock demand.
-    stock_at = timezone.now()
-    inventory = inventory_capacity(products, now=stock_at)
-    _check_checkout_stock(requested, products, inventory, check_expected)
+    inventory = None
+    assignments = {}
+    for item in requested:
+        validate_store_sale_line(item, products[item["product_id"]], managed=managed)
+    if managed and not (lock and unified):
+        inventory = inventory_capacity(products, now=timezone.now())
+        assignments = _check_checkout_stock(requested, products, inventory, check_expected)
 
     group_ids = {
         products[item["product_id"]].csa_quota_group_id
@@ -582,7 +664,7 @@ def calculate_store_quote(
         ensure_due_cycles(membership, as_of=membership_day)
     quota_rows = (
         _available_quota_rows(membership, group_ids, lock=lock, as_of=membership_day)
-        if membership
+        if membership and checkout_policies
         else []
     )
     quota_by_group = defaultdict(list)
@@ -624,7 +706,7 @@ def calculate_store_quote(
                 },
             )
         cash_subtotal = line_subtotal_vnd(
-            product.sale_mode, cash_quantity, product.retail_price_vnd
+            product.sale_mode, cash_quantity, _store_unit_price(item, product)
         )
         subtotal += cash_subtotal
         line_values.append(
@@ -650,15 +732,19 @@ def calculate_store_quote(
         discount = snapshot["discount_amount_vnd"]
     # All catalog, identity, membership, inventory and coupon waits have finished.
     decision_time = timezone.now()
-    validate_delivery_date(delivery_date, now=decision_time)
-    benefit = companion_benefits(
-        user=user, first=delivery_date, last=delivery_date, now=decision_time
-    ).get(delivery_date)
+    _validate_store_order_dates(payload, now=decision_time)
+    area_fee = area.shipping_fee_vnd if area else None
+    shipping_fee, default_fee, benefit = _effective_store_shipping(
+        payload, user=user, area_fee=area_fee, now=decision_time
+    )
     free_shipping = benefit is not None
-    shipping_fee = 0 if free_shipping else area.shipping_fee_vnd
     total = subtotal - discount + shipping_fee
     if total > MAX_STORE_ORDER_AMOUNT_VND:
         raise StoreOrderError("store_order_amount_out_of_range")
+    if total == 0 and payload.get("initial_status") == StoreOrderStatus.PAYMENT_PENDING:
+        raise StoreOrderError(
+            "store_zero_total_payment_pending", context={"field": "initial_status"}
+        )
     if snapshot is not None:
         snapshot["total_vnd"] = total
     quote_material = {
@@ -712,7 +798,9 @@ def calculate_store_quote(
         "total": total,
         "free_shipping": free_shipping,
         "delivery_date": delivery_date,
-        "normal_shipping_fee": area.shipping_fee_vnd,
+        "normal_shipping_fee": area_fee,
+        "default_shipping_fee": default_fee,
+        "assignments": assignments,
         "coupon": coupon,
         "snapshot": snapshot,
         "discount": discount,
@@ -818,6 +906,7 @@ def _create_store_checkout(
     admin_actor=None,
     claim_admin_receipt=None,
     confirm_admin_quote=None,
+    initial_status_handler=None,
 ):
     # Both creation entry points hold the catalog mutex inside their transaction.
     check_expected = admin_actor is None
@@ -831,13 +920,25 @@ def _create_store_checkout(
     address = quote["address"]
     subtotal, shipping_fee, total = quote["subtotal"], quote["shipping_fee"], quote["total"]
     line_values = quote["line_values"]
+    unified = "ordered_at" in payload
+    managed = payload.get("inventory_managed", True)
     payment = None
     if total:
-        payment = (
-            MembershipPaymentSettings.objects.select_for_update().filter(key="default").first()
-        )
+        needs_payment = payload.get("initial_status") not in {
+            StoreOrderStatus.PENDING_DELIVERY,
+            StoreOrderStatus.DELIVERED,
+        }
+        settings_rows = MembershipPaymentSettings.objects
+        # Already-paid orders may keep a coherent bank snapshot from one read.
+        # Holding the settings mutex through referral completion would reverse
+        # the User -> settings order used by manual Membership assignment.
+        if needs_payment:
+            settings_rows = settings_rows.select_for_update()
+        payment = settings_rows.filter(key="default").first()
         if payment is None or not payment.direct_transfer_enabled:
-            raise StoreOrderError("store_payment_unavailable")
+            if needs_payment:
+                raise StoreOrderError("store_payment_unavailable")
+            payment = None
     order_id = uuid.uuid4()
     guest_token = (
         _guest_access_token(order_id, key)
@@ -853,7 +954,7 @@ def _create_store_checkout(
     now = timezone.now()
     if quote["coupon"] is not None:
         check_coupon_availability(coupon=quote["coupon"], scope="store", now=now)
-    validate_delivery_date(quote["delivery_date"], now=now)
+    _validate_store_order_dates(payload, now=now)
     if quote["membership_day"] is not None and quote["membership_day"] != timezone.localdate(now):
         # Membership eligibility and quota cycles can change while a later lock is pending.
         reason = (
@@ -864,13 +965,15 @@ def _create_store_checkout(
         raise StoreOrderError("store_requote_required", context={"reason": reason})
     # A batch date or effective hold deadline can change while waiting for payment config.
     products = {item[2].pk: item[2] for item in line_values}
-    inventory = inventory_capacity(products, now=now)
-    assignments = _check_checkout_stock(payload["lines"], products, inventory, check_expected)
-    # Payment configuration may have blocked after the quote was calculated.
-    benefit = companion_benefits(
-        user=user, first=quote["delivery_date"], last=quote["delivery_date"], now=now
-    ).get(quote["delivery_date"])
-    final_shipping = 0 if benefit else quote["normal_shipping_fee"]
+    inventory = quote["inventory"]
+    assignments = {}
+    if not unified:
+        inventory = inventory_capacity(products, now=now)
+        assignments = _check_checkout_stock(payload["lines"], products, inventory, check_expected)
+    # Unified creation validates capacity in approval under the selected batch locks.
+    final_shipping, default_fee, benefit = _effective_store_shipping(
+        payload, user=user, area_fee=quote["normal_shipping_fee"], now=now
+    )
     if final_shipping != shipping_fee:
         raise StoreOrderError(
             "store_requote_required",
@@ -883,12 +986,21 @@ def _create_store_checkout(
     if benefit:
         benefit["decided_at"] = now.isoformat()
     if confirm_admin_quote:
-        confirm_admin_quote({**quote, "free_shipping": benefit is not None, "inventory": inventory})
+        confirm_admin_quote(
+            {
+                **quote,
+                "free_shipping": benefit is not None,
+                "inventory": inventory,
+                "default_shipping_fee": default_fee,
+            }
+        )
     order = StoreOrder.objects.create(
         id=order_id,
         reference_code=_reference_code(),
         buyer_user=user if user and user.is_authenticated else None,
-        referral_rewards_eligible=store_referral_rewards_active(),
+        referral_rewards_eligible=managed and store_referral_rewards_active(),
+        inventory_managed=managed,
+        ordered_at=payload.get("ordered_at", now),
         create_idempotency_key=key,
         request_fingerprint=fingerprint,
         admin_creation_receipt=receipt,
@@ -913,8 +1025,9 @@ def _create_store_checkout(
         payment_config_version=payment.version if payment else None,
         transfer_content=_reference_code() if payment else None,
         guest_access_token_hash=_hash(guest_token) if guest_token else "",
-        expires_at=datetime.combine(quote["delivery_date"] + timedelta(days=1), time.min, VIETNAM),
+        expires_at=delivery_end_from_date(quote["delivery_date"]) if receipt is None else None,
     )
+    new_lines = []
     for (
         position,
         item,
@@ -924,12 +1037,12 @@ def _create_store_checkout(
         cash_subtotal,
         reservations,
     ) in line_values:
-        line = StoreOrderLine.objects.create(
+        line_fields = dict(
             order=order,
             product=product,
             position=position,
             **_store_line_snapshots(product, payload["locale"]),
-            unit_price_vnd_snapshot=product.retail_price_vnd,
+            unit_price_vnd_snapshot=_store_unit_price(item, product),
             quantity=item["quantity"],
             quota_group_id=product.csa_quota_group_id,
             quota_cost_snapshot=product.csa_quota_cost,
@@ -938,6 +1051,10 @@ def _create_store_checkout(
             cash_quantity=cash_quantity,
             cash_subtotal_vnd=cash_subtotal,
         )
+        if unified:
+            new_lines.append(StoreOrderLine(**line_fields))
+            continue
+        line = StoreOrderLine.objects.create(**line_fields)
         StoreStockReservation.objects.create(
             line=line, product=product, farm_id=assignments[product.pk], quantity=item["quantity"]
         )
@@ -947,6 +1064,9 @@ def _create_store_checkout(
                 for quota, units in reservations
             ]
         )
+    if unified:
+        StoreOrderLine.objects.bulk_create(new_lines)
+        initial_status_handler(order, new_lines)
     if quote["coupon"] is not None:
         consume_coupon(coupon=quote["coupon"], user=user, store_order=order)
     return order, guest_token, True
@@ -979,17 +1099,8 @@ def _release_reservations(order, reason):
                 and quota.cycle.end_date <= today
             ):
                 held_elsewhere = (
-                    StoreQuotaReservation.objects.filter(
-                        cycle_quota_id=quota_id,
-                        released_at__isnull=True,
-                        consumed_at__isnull=True,
-                        line__order__status__in=[
-                            StoreOrderStatus.PAYMENT_PENDING,
-                            StoreOrderStatus.PENDING_REVIEW,
-                            StoreOrderStatus.PAYMENT_REVIEW,
-                        ],
-                        line__order__expires_at__gt=now,
-                    )
+                    effective_store_quota_reservations(now=now)
+                    .filter(cycle_quota_id=quota_id)
                     .exclude(line__order=order)
                     .aggregate(total=Round(Sum("units"), precision=2))["total"]
                     or 0
@@ -1012,7 +1123,7 @@ def _release_reservations(order, reason):
 
 def _expire_locked_order(order, *, now):
     """Expire once after taking resource locks; do not reinterpret legacy deadlines."""
-    if order.status not in WAITING_STATES:
+    if order.admin_creation_receipt_id is not None or order.status not in WAITING_STATES:
         return False
     if order.expires_at is None or now < order.expires_at:
         return False
@@ -1052,7 +1163,7 @@ def expire_order_if_needed(order_id, *, now=None):
 @transaction.atomic
 def _expire_store_order_atomic(order_id, *, now=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
-    if order.status not in WAITING_STATES:
+    if order.admin_creation_receipt_id is not None or order.status not in WAITING_STATES:
         return order, False
     _lock_cancellation_resources(order)
     return order, _expire_locked_order(
@@ -1183,10 +1294,8 @@ def report_store_transfer(
             order.status = report_state
             order.transfer_reported_at = order.transfer_reported_at or now
             order.transfer_reported_by = user if user and user.is_authenticated else None
-            order.expires_at = (
-                _workflow_deadline(order, order.transfer_reported_at)
-                if order.workflow_version == 2
-                else now + REVIEW_WINDOW
+            order.expires_at = _workflow_deadline(
+                order, order.transfer_reported_at if order.workflow_version == 2 else now
             )
             order.save(
                 update_fields=[
@@ -1412,7 +1521,7 @@ def source_inventory(order, *, lines=None):
     now = timezone.now()
     if lines is None:
         lines = list(order.lines.order_by("position", "id"))
-    if order.is_historical:
+    if not order.inventory_managed or order.is_historical:
         return {
             "refresh_required_before_approve": False,
             "lines": [
@@ -1471,7 +1580,7 @@ def source_inventory(order, *, lines=None):
     csa = getattr(order, "csa_selection", None)
     can_approve = (
         order.status == StoreOrderStatus.PENDING_REVIEW
-        and (order.expires_at is None or now < order.expires_at)
+        and (order.admin_creation_receipt_id or order.expires_at is None or now < order.expires_at)
         and (csa is None or csa.state in ("locked", "confirmed"))
     )
     suggestion = []
@@ -1767,7 +1876,21 @@ def _approve_store_order_atomic(
         return order, False
     _lock_order_products(order)
     _lock_checkout_identity(actor)
-    _lock_order_memberships(order)
+    if order.inventory_managed:
+        _lock_order_memberships(order)
+    return _approve_locked_store_order(
+        order,
+        actor=actor,
+        idempotency_key=idempotency_key,
+        fingerprint=fingerprint,
+        allocations=allocations,
+        sources=sources,
+    )
+
+
+def _approve_locked_store_order(
+    order, *, actor, idempotency_key, fingerprint, allocations, sources, lines=None
+):
     if _expire_locked_order(order, now=timezone.now()):
         return order, True
     if order.status != StoreOrderStatus.PENDING_REVIEW:
@@ -1775,61 +1898,79 @@ def _approve_store_order_atomic(
     csa = getattr(order, "csa_selection", None)
     if csa and csa.state not in ("locked", "confirmed"):
         raise StoreOrderError("store_order_state_conflict")
-    lines = {line.pk: line for line in order.lines.select_for_update().all()}
-    if sources is None and any(
-        line.sale_mode_snapshot == SaleMode.WEIGHT for line in lines.values()
-    ):
-        raise StoreOrderError("store_order_invalid")
-    product_ids = {line.product_id for line in lines.values()}
-    # Lock Product -> Membership -> FarmProduct -> Farm -> stock batch -> quota rows.
-    if sources is None:
-        farms_by_line, batch_sources = _legacy_approval_sources(lines, allocations)
-    else:
-        farms_by_line, batch_sources = _selected_approval_sources(lines, sources)
-    batches = _lock_stock_sources(batch_sources)
-    _lock_order_quotas(order)
-    _lock_cancellation_coupon(order)
-    # Waiting for a source, quota or coupon lock may have crossed the deadline. This is
-    # the approval decision time; keep it for the recorded approval timestamp.
     decision_at = timezone.now()
-    if _expire_locked_order(order, now=decision_at):
-        return order, True
-    if len(batches) != len(batch_sources):
-        raise StoreOrderError("store_allocation_stale")
-    today = timezone.localdate(decision_at)
-    net_sold = _net_sold_by_batch(batches)
-    available_by_batch = {
-        batch.pk: _batch_available(batch, net_sold)
-        for batch in batches.values()
-        if is_current_stock_batch(batch, today=today)
-    }
-    capacity = inventory_capacity(
-        product_ids, now=decision_at, exclude_order=order, recover_stranded=True
-    )
-    if sources is not None:
-        allocations = _plan_selected_approval(
-            lines, farms_by_line, batches, available_by_batch, capacity
+    if order.inventory_managed:
+        if lines is None:
+            lines = {line.pk: line for line in order.lines.select_for_update().all()}
+        if sources is None and any(
+            line.sale_mode_snapshot == SaleMode.WEIGHT for line in lines.values()
+        ):
+            raise StoreOrderError("store_order_invalid")
+        product_ids = {line.product_id for line in lines.values()}
+        # Lock Product -> Membership -> FarmProduct -> Farm -> stock batch -> quota rows.
+        if sources is None:
+            farms_by_line, batch_sources = _legacy_approval_sources(lines, allocations)
+        else:
+            farms_by_line, batch_sources = _selected_approval_sources(lines, sources)
+        batches = _lock_stock_sources(batch_sources)
+        _lock_order_quotas(order)
+        _lock_cancellation_coupon(order)
+        # Waiting for a source, quota or coupon lock may have crossed the deadline. This is
+        # the approval decision time; keep it for the recorded approval timestamp.
+        decision_at = timezone.now()
+        if _expire_locked_order(order, now=decision_at):
+            return order, True
+        if len(batches) != len(batch_sources):
+            raise StoreOrderError("store_allocation_stale")
+        today = timezone.localdate(decision_at)
+        net_sold = _net_sold_by_batch(batches)
+        available_by_batch = {
+            batch.pk: _batch_available(batch, net_sold)
+            for batch in batches.values()
+            if is_current_stock_batch(batch, today=today)
+        }
+        capacity = inventory_capacity(
+            product_ids, now=decision_at, exclude_order=order, recover_stranded=True
         )
-    _validate_approval_plan(
-        lines, farms_by_line, allocations, available_by_batch, capacity, legacy=sources is None
-    )
-    for item in allocations:
-        allocation = StoreStockAllocation.objects.create(
-            line=lines[item["line_id"]], batch=batches[item["batch_id"]], quantity=item["quantity"]
+        if sources is not None:
+            allocations = _plan_selected_approval(
+                lines, farms_by_line, batches, available_by_batch, capacity
+            )
+        _validate_approval_plan(
+            lines, farms_by_line, allocations, available_by_batch, capacity, legacy=sources is None
         )
-        StoreStockMovement.objects.create(
-            allocation=allocation,
-            batch=allocation.batch,
-            line=allocation.line,
-            kind=StoreStockMovementKind.SALE,
-            quantity=allocation.quantity,
-            idempotency_key=idempotency_key,
-            actor=actor,
+        stock_allocations = [
+            StoreStockAllocation(
+                line=lines[item["line_id"]],
+                batch=batches[item["batch_id"]],
+                quantity=item["quantity"],
+            )
+            for item in allocations
+        ]
+        StoreStockAllocation.objects.bulk_create(stock_allocations)
+        StoreStockMovement.objects.bulk_create(
+            [
+                StoreStockMovement(
+                    allocation=allocation,
+                    batch=allocation.batch,
+                    line=allocation.line,
+                    kind=StoreStockMovementKind.SALE,
+                    quantity=allocation.quantity,
+                    idempotency_key=idempotency_key,
+                    actor=actor,
+                )
+                for allocation in stock_allocations
+            ]
         )
+    elif sources == [] and allocations is None:
+        allocations = []
+    else:
+        raise StoreOrderError("store_order_invalid")
     if csa:
         csa.stock_holds.all().delete()
-    _consume_reserved_quota(order, actor)
-    _release_reservations(order, "approved")
+    if order.inventory_managed:
+        _consume_reserved_quota(order, actor)
+        _release_reservations(order, "approved")
     order.status = (
         StoreOrderStatus.PAYMENT_PENDING
         if order.workflow_version == 2 and order.total_vnd
@@ -1839,7 +1980,7 @@ def _approve_store_order_atomic(
     order.approved_by = actor
     order.expires_at = (
         _workflow_deadline(order, order.approved_at)
-        if order.status == StoreOrderStatus.PAYMENT_PENDING
+        if order.status == StoreOrderStatus.PAYMENT_PENDING and order.workflow_version == 2
         else None
     )
     if order.total_vnd and order.workflow_version == 1:
@@ -1890,6 +2031,7 @@ def expire_store_orders(*, limit=200, now=None):
         StoreOrder.objects.filter(
             status__in=WAITING_STATES,
             expires_at__lte=now,
+            admin_creation_receipt__isnull=True,
         )
         .order_by("expires_at")
         .values_list("pk", flat=True)[:limit]
@@ -1998,7 +2140,11 @@ def _lock_cancellation_coupon(order):
         list(CouponUsage.objects.select_for_update().filter(store_order=order).order_by("pk"))
 
 
-def _lock_cancellation_resources(order, *, actor=None, lock_coupon=True):
+def _lock_cancellation_resources(order, *, actor=None):
+    if not order.inventory_managed:
+        if actor is not None and actor.is_authenticated:
+            _lock_checkout_identity(actor)
+        return
     _lock_order_products(order)
     # Match checkout's Product -> shared User -> Membership order. Actor FK
     # writes after the coupon lock can then reuse this shared lock without
@@ -2008,8 +2154,7 @@ def _lock_cancellation_resources(order, *, actor=None, lock_coupon=True):
     _lock_order_memberships(order)
     _lock_order_stock_sources(list(_order_stock_allocations(order)))
     _lock_order_quotas(order)
-    if lock_coupon:
-        _lock_cancellation_coupon(order)
+    _lock_cancellation_coupon(order)
 
 
 def _restocked_by_allocation(allocation_ids):
@@ -2045,6 +2190,8 @@ def _restore_committed_stock(order, actor):
 def _cancel_resources(order, actor, reason):
     from memberships.models import CSASelection
 
+    if not order.inventory_managed:
+        return
     # Future retail cancellations release committed batches in either workflow.
     # CSA-native fulfillment keeps its existing resource policy; historical
     # cancelled orders never enter this transition again.
@@ -2140,10 +2287,17 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
         return order
     if order.total_vnd == 0 or order.payment_status == StorePaymentStatus.REFUNDED:
         raise StoreOrderError("store_payment_state_conflict")
-    _lock_cancellation_resources(order, actor=actor, lock_coupon=False)
-    lock_store_referral_referrer(order)
-    _lock_cancellation_coupon(order)
-    _expire_locked_order(order, now=timezone.now())
+    # Delivered orders cannot expire. A legacy payment after delivery only
+    # needs the Order and reward locks, with the ledger acquired before User FKs.
+    if order.status != StoreOrderStatus.DELIVERED:
+        _lock_cancellation_resources(order, actor=actor)
+        _expire_locked_order(order, now=timezone.now())
+    return _record_locked_store_payment(
+        order, actor=actor, idempotency_key=idempotency_key, fingerprint=fingerprint, note=note
+    )
+
+
+def _record_locked_store_payment(order, *, actor, idempotency_key, fingerprint, note):
     if order.workflow_version == 2:
         if order.status == StoreOrderStatus.CANCELLED and (
             order.refund_request_closed_at is not None or order.refund_status != "pending"
@@ -2168,7 +2322,8 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
             context={"note": note.strip(), "amount_vnd": order.total_vnd, "already_received": True},
         )
         return order
-    order.payment_received_at = order.payment_received_at or timezone.now()
+    completes_order = order.status == StoreOrderStatus.DELIVERED
+    locked_referral = lock_store_referral_referrer(order) if completes_order else None
     order.payment_received_by = actor
     order.payment_status = (
         StorePaymentStatus.REFUND_REQUIRED
@@ -2183,6 +2338,20 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
         order.expires_at = None
     if note.strip():
         order.reconciliation_note = note.strip()
+    if completes_order:
+        # A referral may have committed since the pre-payment read. Begin reward
+        # evaluation with that final lookup, before locking Users or writing FKs.
+        if locked_referral is None:
+            locked_referral = lock_store_referral_referrer(order)
+        user_ids = {actor.pk} if actor else set()
+        if locked_referral:
+            user_ids.add(locked_referral.referrer_id)
+        # Identity writers take the same User rows in UUID order.
+        for user_id in sorted(user_ids):
+            lock_user_for_shared_read(user_id)
+    order.payment_received_at = order.payment_received_at or timezone.now()
+    if completes_order:
+        evaluate_locked_store_referral_reward(order, locked_referral=locked_referral)
     order.save(
         update_fields=[
             "payment_received_at",
@@ -2202,7 +2371,6 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
         actor,
         context={"note": note.strip(), "amount_vnd": order.total_vnd},
     )
-    evaluate_store_referral_reward(order_id=order.pk)
     return order
 
 
@@ -2255,9 +2423,18 @@ def deliver_store_order(*, order_id, actor, idempotency_key, contract_version=No
     fingerprint = request_fingerprint({})
     if _action_replay(order, "deliver", idempotency_key, fingerprint):
         return order
+    return _deliver_locked_store_order(
+        order, actor=actor, idempotency_key=idempotency_key, fingerprint=fingerprint
+    )
+
+
+def _deliver_locked_store_order(
+    order, *, actor, idempotency_key, fingerprint, inline_creation=False
+):
     if order.status != StoreOrderStatus.PENDING_DELIVERY:
         raise StoreOrderError("store_order_state_conflict")
-    lock_store_referral_referrer(order)
+    referral_lock = {"creation_actor_id": actor.pk} if inline_creation else {}
+    lock_store_referral_referrer(order, **referral_lock)
     from memberships.models import CSASelection
 
     CSASelection.objects.filter(order=order).update(state="delivered")
@@ -2266,7 +2443,9 @@ def deliver_store_order(*, order_id, actor, idempotency_key, contract_version=No
     order.delivered_by = actor
     order.save(update_fields=["status", "delivered_at", "delivered_by", "updated_at"])
     _record_action(order, "deliver", idempotency_key, fingerprint, actor)
-    evaluate_store_referral_reward(order_id=order.pk)
+    # A referral can commit between the lock above and reward evaluation under
+    # READ COMMITTED. Both lookups must use the same lock policy.
+    evaluate_store_referral_reward(order_id=order.pk, **referral_lock)
     return order
 
 

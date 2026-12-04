@@ -1,17 +1,17 @@
 """Store referral rewards. Lock order: StoreOrder, then referrer's ReferralAccount.
 
-No inventory, referee account, reward, or identity row locks are taken here.
-The account lock is the existing ledger serialization point (also used by manual
-adjustments and redemptions). Call only from a completion transition, never a read.
+The account lock is the ledger serialization point shared with manual adjustments
+and redemptions. Inline creation also guards the ledger's referrer User FK.
 """
 
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from commerce.models import StoreOrder, StoreOrderStatus, StorePaymentStatus
+from identity.locks import lock_user_for_shared_read
 from identity.models import AccountStatus, User
 from referrals.models import (
     PointDirection,
@@ -21,12 +21,14 @@ from referrals.models import (
     StoreReferralReward,
 )
 
+_UNRESOLVED_REFERRAL = object()
+
 
 def store_referral_rewards_active():
     return settings.STORE_REFERRAL_REWARDS_ENABLED
 
 
-def lock_store_referral_referrer(order):
+def lock_store_referral_referrer(order, *, creation_actor_id=None):
     """Caller owns the order lock and transaction; serialize before completion time.
 
     Evaluating only after stamping time permits concurrent orders to acquire the
@@ -44,14 +46,30 @@ def lock_store_referral_referrer(order):
     ):
         return None
 
-    ReferralAccount.objects.select_for_update().get(user_id=referral.referrer_id)
+    # If a create transaction already owns an FK read lock on the actor, a
+    # manual adjustment holding the ledger mutex may be waiting on that User.
+    nowait = (
+        creation_actor_id == referral.referrer_id
+        and connection.features.has_select_for_update_nowait
+    )
+    ReferralAccount.objects.select_for_update(nowait=nowait).get(user_id=referral.referrer_id)
     return referral
 
 
 @transaction.atomic
-def evaluate_store_referral_reward(*, order_id):
-    # Re-lock for safe direct calls; commerce already owns this lock.
+def evaluate_store_referral_reward(*, order_id, creation_actor_id=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    return evaluate_locked_store_referral_reward(order, creation_actor_id=creation_actor_id)
+
+
+def evaluate_locked_store_referral_reward(
+    order, *, creation_actor_id=None, locked_referral=_UNRESOLVED_REFERRAL
+):
+    """Evaluate while the caller owns the Order lock in the completion transaction.
+
+    Legacy payment resolves the referral before User locks and FKs, then passes
+    that result, including an absent referral, with the in-memory paid state.
+    """
     if (
         order.status != StoreOrderStatus.DELIVERED
         or order.payment_status != StorePaymentStatus.RECEIVED
@@ -65,7 +83,9 @@ def evaluate_store_referral_reward(*, order_id):
             order.referral_rewards_eligible = False
             order.save(update_fields=["referral_rewards_eligible"])
         return None
-    referral = lock_store_referral_referrer(order)
+    referral = locked_referral
+    if referral is _UNRESOLVED_REFERRAL:
+        referral = lock_store_referral_referrer(order, creation_actor_id=creation_actor_id)
     if referral is None:
         return None
     existing = StoreReferralReward.objects.filter(order=order).first()
@@ -77,6 +97,18 @@ def evaluate_store_referral_reward(*, order_id):
     reason = ""
     milestone = 50 if first else 100
     month = timezone.localtime(completed_at, timezone.get_default_timezone()).date().replace(day=1)
+    if (
+        creation_actor_id is not None
+        and creation_actor_id != referral.referrer_id
+        and connection.vendor == "mysql"
+        and not connection.mysql_is_mariadb
+        and connection.features.has_select_for_update_nowait
+    ):
+        # Creation still owns checkout locks. An Identity or Membership writer
+        # can hold this User exclusively while waiting for one of those locks.
+        # Acquire the FK's shared lock explicitly before eligibility and insert.
+        # A referrer who is the actor is already protected by checkout.
+        lock_user_for_shared_read(referral.referrer_id, nowait=True)
     users = list(User.objects.filter(pk__in=[referral.referrer_id, referral.referee_id]))
     if any(not user.is_active or user.status != AccountStatus.ACTIVE for user in users):
         reason = "inactive_account"

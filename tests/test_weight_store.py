@@ -12,8 +12,10 @@ from commerce.models import (
     Product,
     ShippingAddress,
     StoreOrder,
+    StoreOrderLine,
     StorePaymentStatus,
     StoreQuotaReservation,
+    StoreStockAllocation,
     StoreStockMovement,
     StoreStockReservation,
 )
@@ -21,7 +23,7 @@ from commerce.store_delivery import VIETNAM
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships.models import MembershipPaymentSettings
-from tests.test_admin_store_order_creation import order_body
+from tests.test_admin_store_order_creation import ORDERS, QUOTE, order_body, unified_body
 from tests.test_store_orders import (
     attach_active_membership,
     guest_payload,
@@ -558,3 +560,93 @@ def test_legacy_weight_order_read_leaves_expiry_for_a_compatible_request(
     order.refresh_from_db()
     assert order.status == "cancelled"
     assert StoreStockReservation.objects.get().released_at is not None
+
+
+@pytest.mark.parametrize(("quantity", "amount"), [(1, "181"), (499, "90070"), (535, "96568")])
+def test_unified_weight_price_uses_shared_vnd_rounding(
+    admin, weight_product, payment_settings, settings, quantity, amount
+):
+    settings.COMMERCE_WEIGHT_ENABLED = False
+    body = unified_body(weight_product, managed=False)
+    body["lines"][0].update(sale_mode="weight", quantity=quantity, unit_price_vnd=180_500)
+    quote = admin.post(QUOTE, body, format="json", **WEIGHT_CONTRACT)
+    assert quote.status_code == 200, quote.data
+    line = quote.data["data"]["lines"][0]
+    assert line["price_basis_quantity"] == 1000
+    assert quote.data["data"]["total_vnd"] == line["subtotal_vnd"] == amount
+    payload = {
+        **body,
+        "confirmation": quote.data["data"]["confirmation"],
+        "idempotency_key": str(uuid4()),
+    }
+    response = admin.post(ORDERS, payload, format="json", **WEIGHT_CONTRACT)
+    assert response.status_code == 201, response.data
+    order_line = StoreOrderLine.objects.get()
+    assert (order_line.quantity, order_line.sale_mode_snapshot, order_line.cash_subtotal_vnd) == (
+        quantity,
+        "weight",
+        int(amount),
+    )
+    assert not StoreStockReservation.objects.exists()
+    assert not StoreStockAllocation.objects.exists()
+    assert not StoreStockMovement.objects.exists()
+    weight_product.refresh_from_db()
+    assert weight_product.min_order_quantity == 500
+
+
+@pytest.mark.parametrize("quantity", [0, -1, 1.5, True, 2_147_483_648])
+def test_unified_unmanaged_weight_rejects_invalid_base_quantity(
+    admin, weight_product, payment_settings, quantity
+):
+    body = unified_body(weight_product, managed=False)
+    body["lines"][0].update(sale_mode="weight", quantity=500)
+    quote = admin.post(QUOTE, body, format="json", **WEIGHT_CONTRACT)
+    assert quote.status_code == 200, quote.data
+    body["lines"][0]["quantity"] = quantity
+    result = admin.post(QUOTE, body, format="json", **WEIGHT_CONTRACT)
+    assert result.status_code == 400
+    assert "quantity" in result.data["lines"][0]
+    result = admin.post(
+        ORDERS,
+        {
+            **body,
+            "confirmation": quote.data["data"]["confirmation"],
+            "idempotency_key": str(uuid4()),
+        },
+        format="json",
+        **WEIGHT_CONTRACT,
+    )
+    assert result.status_code == 400
+    assert "quantity" in result.data["lines"][0]
+    assert not StoreOrder.objects.exists()
+
+
+def test_unified_managed_weight_applies_the_current_purchase_minimum(
+    admin, weight_product, payment_settings, settings
+):
+    body = unified_body(weight_product)
+    body["lines"][0].update(sale_mode="weight", quantity=500)
+    quote = admin.post(QUOTE, body, format="json", **WEIGHT_CONTRACT)
+    assert quote.status_code == 200, quote.data
+    valid_payload = {
+        **body,
+        "confirmation": quote.data["data"]["confirmation"],
+        "idempotency_key": str(uuid4()),
+    }
+    too_small = {**body, "lines": [{**body["lines"][0], "quantity": 499}]}
+    bad = admin.post(QUOTE, too_small, format="json", **WEIGHT_CONTRACT)
+    assert bad.status_code == 400
+    assert bad.data["errors"][0]["context"]["min_order_quantity"] == 500
+    bad_create = admin.post(
+        ORDERS, {**valid_payload, **too_small}, format="json", **WEIGHT_CONTRACT
+    )
+    assert bad_create.status_code == 400
+    assert bad_create.data["errors"][0]["code"] == bad.data["errors"][0]["code"]
+    assert not StoreOrder.objects.exists()
+    settings.COMMERCE_WEIGHT_ENABLED = False
+    disabled = admin.post(QUOTE, body, format="json", **WEIGHT_CONTRACT)
+    assert disabled.status_code == 409
+    assert disabled.data["errors"][0]["code"] == "commerce_weight_disabled"
+    settings.COMMERCE_WEIGHT_ENABLED = True
+    assert admin.post(ORDERS, valid_payload, format="json", **WEIGHT_CONTRACT).status_code == 201
+    assert StoreStockMovement.objects.get().quantity == 500

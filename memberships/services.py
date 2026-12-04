@@ -682,7 +682,7 @@ def ensure_due_cycles(
         if sequence not in existing:
             created.append(_create_cycle(membership, sequence))
     if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE:
-        from commerce.models import StoreQuotaReservation
+        from commerce.inventory import effective_store_quota_reservations
 
         expiring = list(
             MembershipCycleQuota.objects.select_for_update()
@@ -695,13 +695,8 @@ def ensure_due_cycles(
         )
         held_by_quota = {
             row["cycle_quota_id"]: row["total"]
-            for row in StoreQuotaReservation.objects.filter(
-                cycle_quota_id__in=[quota.pk for quota in expiring],
-                released_at__isnull=True,
-                consumed_at__isnull=True,
-                line__order__status__in=["payment_pending", "pending_review", "payment_review"],
-                line__order__expires_at__gt=timezone.now(),
-            )
+            for row in effective_store_quota_reservations(now=timezone.now())
+            .filter(cycle_quota_id__in=[quota.pk for quota in expiring])
             .values("cycle_quota_id")
             .annotate(total=Round(Sum("units"), precision=2))
         }
@@ -748,14 +743,10 @@ def quota_availability_rows(
         rows = rows.filter(cycle__start_date__lte=as_of, cycle__end_date__gt=as_of)
     rows = list(rows.order_by("cycle__sequence", "id"))
 
-    from commerce.models import StoreQuotaReservation
+    from commerce.inventory import effective_store_quota_reservations
 
-    reservations = StoreQuotaReservation.objects.filter(
-        cycle_quota_id__in=[row.pk for row in rows],
-        released_at__isnull=True,
-        consumed_at__isnull=True,
-        line__order__status__in=["payment_pending", "pending_review", "payment_review"],
-        line__order__expires_at__gt=timezone.now(),
+    reservations = effective_store_quota_reservations(now=timezone.now()).filter(
+        cycle_quota_id__in=[row.pk for row in rows]
     )
     reserved = {
         row["cycle_quota_id"]: row["total"]
@@ -895,17 +886,12 @@ def create_usage_order(*, membership_id, actor, idempotency_key, lines: list[dic
             quota for quota in quotas if quota.cycle.start_date <= today < quota.cycle.end_date
         ]
     by_product = {}
-    from commerce.models import StoreQuotaReservation
+    from commerce.inventory import effective_store_quota_reservations
 
     reserved_by_quota = {
         row["cycle_quota_id"]: row["total"]
-        for row in StoreQuotaReservation.objects.filter(
-            cycle_quota_id__in=[quota.pk for quota in quotas],
-            released_at__isnull=True,
-            consumed_at__isnull=True,
-            line__order__status__in=["payment_pending", "pending_review", "payment_review"],
-            line__order__expires_at__gt=timezone.now(),
-        )
+        for row in effective_store_quota_reservations(now=timezone.now())
+        .filter(cycle_quota_id__in=[quota.pk for quota in quotas])
         .values("cycle_quota_id")
         .annotate(total=Round(Sum("units"), precision=2))
     }
