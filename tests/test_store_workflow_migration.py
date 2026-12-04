@@ -157,3 +157,74 @@ def test_migration_preserves_legacy_states_deadlines_bank_and_exact_create_retry
         assert response.data["data"]["payment"]["qr_payload"]["amount"] == 120000
     finally:
         MigrationExecutor(connection).migrate(latest)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_admin_creation_policy_migration_preserves_history_and_customer_deadlines():
+    previous = [("commerce", "0020_store_order_share_token")]
+    current = [("commerce", "0021_store_order_creation_policies")]
+    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+
+    try:
+        executor = MigrationExecutor(connection)
+        executor.migrate(previous)
+        apps = executor.loader.project_state(previous).apps
+        old_orders = apps.get_model("commerce", "StoreOrder").objects
+        receipts = apps.get_model("content", "AdminCreationReceipt").objects
+        deadline = timezone.now() - timedelta(days=3)
+        ordered = []
+        for state, admin, historical in [
+            ("pending_review", True, False),
+            ("payment_review", True, False),
+            ("delivered", True, True),
+            ("cancelled", True, False),
+            ("pending_review", False, False),
+        ]:
+            order_id = uuid4()
+            receipt = (
+                receipts.create(
+                    action="create_store_order",
+                    key=uuid4(),
+                    request_fingerprint="0" * 64,
+                    resource_id=order_id,
+                )
+                if admin
+                else None
+            )
+            order = old_orders.create(
+                id=order_id,
+                reference_code=f"migration-{len(ordered)}",
+                create_idempotency_key=uuid4(),
+                request_fingerprint="1" * 64,
+                locale="vi",
+                subtotal_vnd=1,
+                total_vnd=1,
+                shipping_fee_vnd=0,
+                delivery_date=timezone.localdate() - timedelta(days=2),
+                status=state,
+                admin_creation_receipt=receipt,
+                is_historical=historical,
+                expires_at=None if historical else deadline,
+                workflow_version=2,
+            )
+            ordered.append((order, state, admin, historical))
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(current)
+        new_model = executor.loader.project_state(current).apps.get_model("commerce", "StoreOrder")
+        for old, state, admin, historical in ordered:
+            saved = new_model.objects.get(pk=old.pk)
+            assert saved.created_at == saved.ordered_at == old.created_at
+            assert saved.updated_at == old.updated_at
+            assert saved.status == state and saved.delivery_date == old.delivery_date
+            assert saved.inventory_managed is not historical
+            assert saved.admin_creation_receipt_id == old.admin_creation_receipt_id
+            cleared = admin and state in {"pending_review", "payment_review"}
+            assert saved.expires_at == (None if cleared else old.expires_at)
+
+        MigrationExecutor(connection).migrate(previous)
+        assert old_orders.count() == 5
+        assert old_orders.get(pk=ordered[2][0].pk).is_historical
+        assert old_orders.get(pk=ordered[-1][0].pk).expires_at == deadline
+    finally:
+        MigrationExecutor(connection).migrate(latest)

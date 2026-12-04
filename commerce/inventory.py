@@ -33,12 +33,19 @@ def active_stock_batches(*, now=None):
     )
 
 
+def store_order_has_live_hold_deadline(*, now, prefix="line__order__"):
+    return Q(**{f"{prefix}admin_creation_receipt__isnull": False}) | Q(
+        **{f"{prefix}expires_at__gt": now}
+    )
+
+
 def effective_store_stock_reservations(*, now):
     # The CSA selection owns stock for its linked order, including during reselection.
     return StoreStockReservation.objects.filter(
+        store_order_has_live_hold_deadline(now=now),
         released_at__isnull=True,
         line__order__status__in=WAITING_STATES,
-        line__order__expires_at__gt=now,
+        line__order__inventory_managed=True,
         line__order__csa_selection__isnull=True,
     )
 

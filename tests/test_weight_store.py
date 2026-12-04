@@ -12,6 +12,7 @@ from commerce.models import (
     Product,
     ShippingAddress,
     StoreOrder,
+    StoreOrderLine,
     StorePaymentStatus,
     StoreQuotaReservation,
     StoreStockMovement,
@@ -21,7 +22,7 @@ from commerce.store_delivery import VIETNAM
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships.models import MembershipPaymentSettings
-from tests.test_admin_store_order_creation import order_body
+from tests.test_admin_store_order_creation import ORDERS, QUOTE, order_body, unified_body
 from tests.test_store_orders import (
     attach_active_membership,
     guest_payload,
@@ -558,3 +559,33 @@ def test_legacy_weight_order_read_leaves_expiry_for_a_compatible_request(
     order.refresh_from_db()
     assert order.status == "cancelled"
     assert StoreStockReservation.objects.get().released_at is not None
+
+
+def test_unified_weight_price_uses_shared_vnd_rounding(
+    admin, weight_product, payment_settings, settings
+):
+    settings.COMMERCE_WEIGHT_ENABLED = False
+    body = unified_body(weight_product, managed=False)
+    body["lines"][0].update(sale_mode="weight", quantity=535, unit_price_vnd=180_500)
+    too_small = {**body, "lines": [{**body["lines"][0], "quantity": 499}]}
+    bad = admin.post(QUOTE, too_small, format="json", **WEIGHT_CONTRACT)
+    assert bad.status_code == 400
+    assert bad.data["errors"][0]["context"]["min_order_quantity"] == 500
+    quote = admin.post(QUOTE, body, format="json", **WEIGHT_CONTRACT)
+    assert quote.status_code == 200, quote.data
+    line = quote.data["data"]["lines"][0]
+    assert line["price_basis_quantity"] == 1000
+    assert quote.data["data"]["total_vnd"] == line["subtotal_vnd"] == "96568"
+    payload = {
+        **body,
+        "confirmation": quote.data["data"]["confirmation"],
+        "idempotency_key": str(uuid4()),
+    }
+    response = admin.post(ORDERS, payload, format="json", **WEIGHT_CONTRACT)
+    assert response.status_code == 201, response.data
+    order_line = StoreOrderLine.objects.get()
+    assert (order_line.quantity, order_line.sale_mode_snapshot, order_line.cash_subtotal_vnd) == (
+        535,
+        "weight",
+        96568,
+    )

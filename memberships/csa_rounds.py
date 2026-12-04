@@ -555,15 +555,16 @@ def _quota_candidates(membership, selection, group_ids, *, lock=True):
     extra = list(extra)
     extra_ids = [q.pk for q in extra]
     other_csa = reserved_quota(extra_ids, exclude_selection=selection)
+    from commerce.inventory import store_order_has_live_hold_deadline
     from commerce.models import StoreQuotaReservation
 
     store = dict(
         StoreQuotaReservation.objects.filter(
+            store_order_has_live_hold_deadline(now=timezone.now()),
             cycle_quota_id__in=extra_ids,
             released_at__isnull=True,
             consumed_at__isnull=True,
             line__order__status__in=["payment_pending", "pending_review", "payment_review"],
-            line__order__expires_at__gt=timezone.now(),
         )
         .values("cycle_quota_id")
         .annotate(total=Sum("units"))

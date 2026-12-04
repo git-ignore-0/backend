@@ -4,7 +4,7 @@ from datetime import UTC, timedelta
 from uuid import UUID
 
 from django.conf import settings
-from django.db.models import Prefetch, Q, prefetch_related_objects
+from django.db.models import Case, F, Prefetch, Q, When, prefetch_related_objects
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.decorators import method_decorator
@@ -115,6 +115,7 @@ def store_error(error):
     elif error.code in {
         "store_idempotency_conflict",
         "store_creation_closed",
+        "store_creation_busy",
         "store_stock_changed",
         "store_quota_changed",
         "store_order_expired",
@@ -205,7 +206,13 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
     version = commerce_contract(request)
     require_order_contract(order, version, lines=lines)
     payment = None
-    if order.total_vnd and (order.workflow_version == 1 or order.approved_at is not None):
+    if order.total_vnd and (
+        order.workflow_version == 1
+        or (
+            order.approved_at is not None
+            and (order.admin_creation_receipt_id is None or order.transfer_content is not None)
+        )
+    ):
         payment = {
             "status": order.payment_status,
             "bank_bin": order.bank_bin_snapshot,
@@ -255,7 +262,11 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "shipping_discount_reason": order.shipping_discount_reason or None,
         "total_vnd": str(order.total_vnd),
         "payment": payment,
-        "expires_at": order.expires_at.astimezone(UTC).isoformat() if order.expires_at else None,
+        "expires_at": (
+            order.expires_at.astimezone(UTC).isoformat()
+            if order.expires_at and order.admin_creation_receipt_id is None
+            else None
+        ),
         "server_time": timezone.now().isoformat(),
         "transfer_reported_at": order.transfer_reported_at.isoformat()
         if order.transfer_reported_at
@@ -297,6 +308,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
         "created_at": order.created_at.isoformat(),
+        "ordered_at": order.ordered_at.astimezone(UTC).isoformat(),
         "updated_at": order.updated_at.isoformat(),
     }
     csa = getattr(order, "csa_selection", None)
@@ -305,6 +317,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
     if guest_token:
         result["guest_access_token"] = guest_token
     if admin or admin_list:
+        result["inventory_managed"] = order.inventory_managed
         if order.admin_creation_receipt_id:
             actor_id = order.admin_creation_receipt.actor_id
             result["creation"] = {
@@ -322,7 +335,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         result["allocation_suggestion"] = inventory.pop("suggestion")
         result["source_inventory"] = inventory
         result["allocations"] = []
-        if order.is_historical:
+        if not order.inventory_managed or order.is_historical:
             return result
         prefetch_related_objects(
             lines,
@@ -412,6 +425,7 @@ def overdue_order_filter(*, now):
     return overdue_csa_order_filter(now=now) | Q(
         status__in=["pending_review", "payment_pending", "payment_review"],
         expires_at__lte=now,
+        admin_creation_receipt__isnull=True,
         csa_selection__isnull=True,
     )
 
@@ -737,19 +751,30 @@ class AdminStoreOrderListView(StoreAPIView):
             rows = rows.filter(buyer_user_id=user_id)
         if payment_status := query.validated_data.get("payment_status"):
             rows = filter_order_list_payment_status(rows, payment_status, now=now)
+        if source := query.validated_data.get("source"):
+            rows = rows.filter(admin_creation_receipt__isnull=source == "non_admin")
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)
                 | Q(recipient_name_snapshot__icontains=search)
                 | phone_search(search, "phone_e164_snapshot")
             )
+        sort = query.validated_data["sort"]
+        if sort == "deadline_asc":
+            rows = rows.alias(
+                effective_deadline=Case(
+                    When(admin_creation_receipt__isnull=True, then=F("expires_at"))
+                )
+            )
         rows = rows.order_by(
             {
                 "created_desc": "-created_at",
                 "created_asc": "created_at",
-                "deadline_asc": "expires_at",
+                "ordered_desc": "-ordered_at",
+                "ordered_asc": "ordered_at",
+                "deadline_asc": "effective_deadline",
                 "total_desc": "-total_vnd",
-            }[query.validated_data["sort"]],
+            }[sort],
             "id",
         )
         page = query.validated_data["page"]

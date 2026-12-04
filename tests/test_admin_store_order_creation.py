@@ -161,9 +161,7 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
         assert saved.status == "pending_review"
         assert saved.workflow_version == 2
         assert saved.payment_status == "unconfirmed"
-        assert saved.expires_at.astimezone(VIETNAM).date() == saved.delivery_date + timedelta(
-            days=1
-        )
+        assert saved.expires_at is None
         assert (line.unit_price_vnd_snapshot, saved.shipping_fee_vnd, saved.total_vnd) == (
             45_000,
             30_000,
@@ -639,7 +637,8 @@ def test_admin_new_order_uses_standard_lifecycle(admin, store_product, payment_s
     elif operation == "expiry":
         StoreOrder.objects.filter(pk=order["id"]).update(expires_at=timezone.now())
         detail = admin.get(f"{ORDERS}/{order['id']}")
-        assert detail.data["data"]["status"] == "cancelled"
+        assert detail.data["data"]["status"] == "pending_review"
+        assert detail.data["data"]["expires_at"] is None
     else:
         saved = StoreOrder.objects.get(pk=order["id"])
         line = saved.lines.get()
@@ -652,10 +651,11 @@ def test_admin_new_order_uses_standard_lifecycle(admin, store_product, payment_s
         assert act(admin, order, "record-payment").status_code == 200
         assert act(admin, order, "deliver").status_code == 200
         assert StoreOrder.objects.get().status == "delivered"
-    assert StoreStockReservation.objects.get().released_at is not None
+    assert (StoreStockReservation.objects.get().released_at is None) == (operation == "expiry")
 
 
-def test_historical_quote_product_queries_are_batched(admin, store_product):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_unmanaged_quote_product_queries_are_batched(admin, store_product, legacy):
     product_model = type(store_product)
     more = product_model.objects.bulk_create(
         [
@@ -673,7 +673,11 @@ def test_historical_quote_product_queries_are_batched(admin, store_product):
             for index in range(49)
         ]
     )
-    body = order_body(store_product, kind="historical")
+    body = (
+        order_body(store_product, kind="historical")
+        if legacy
+        else unified_body(store_product, managed=False)
+    )
     with CaptureQueriesContext(connection) as single:
         quote_body(admin, body)
     body["lines"].extend(
@@ -775,3 +779,381 @@ def test_close_creation_returns_the_durable_result_and_fences_a_late_write(
         assert replay.data["data"]["id"] == original.data["data"]["id"]
         assert StoreOrder.objects.count() == 1
     assert AdminCreationReceipt.objects.count() == 1
+
+
+def unified_body(product, *, status="payment_pending", managed=True, buyer=None):
+    body = order_body(product, buyer=buyer)
+    body.pop("kind")
+    ordered_at = timezone.now() - timedelta(days=2)
+    body.update(
+        ordered_at=ordered_at.isoformat(),
+        delivery_date=ordered_at.astimezone(VIETNAM).date().isoformat(),
+        initial_status=status,
+        inventory_managed=managed,
+        shipping_fee_vnd=0,
+    )
+    body["lines"][0]["unit_price_vnd"] = 15000
+    if managed:
+        body["lines"][0]["farm_id"] = str(product.farm_offers.get().farm_id)
+    return body
+
+
+@pytest.mark.parametrize("initial_status", ["payment_pending", "pending_delivery", "delivered"])
+@pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("registered", [True, False])
+def test_unified_creation_matrix(
+    admin, buyer, store_product, payment_settings, initial_status, managed, registered
+):
+    body = unified_body(
+        store_product, status=initial_status, managed=managed, buyer=buyer if registered else None
+    )
+    payload = confirm(admin, body)
+    assert not AdminCreationReceipt.objects.exists()
+    assert not StoreStockMovement.objects.exists()
+    response = admin.post(ORDERS, payload, format="json")
+    assert response.status_code == 201, response.data
+    data = response.data["data"]
+    order = StoreOrder.objects.get()
+    line = order.lines.get()
+    receipt = AdminCreationReceipt.objects.get()
+    assert order.status == initial_status
+    assert order.payment_status == (
+        "unconfirmed" if initial_status == "payment_pending" else "received"
+    )
+    assert order.ordered_at == datetime.fromisoformat(body["ordered_at"])
+    assert order.created_at > order.ordered_at
+    assert order.delivery_date.isoformat() == body["delivery_date"]
+    assert data["creation"]["origin"] == "admin"
+    assert data["inventory_managed"] is managed
+    assert order.buyer_user_id == (buyer.pk if registered else None)
+    assert order.approved_at >= order.created_at
+    assert order.approved_by_id == receipt.actor_id
+    assert order.transfer_reported_at is None
+    assert order.expires_at is None
+    assert order.total_vnd == line.cash_subtotal_vnd == 30000
+    assert line.unit_price_vnd_snapshot == 15000
+    assert order.admin_creation_receipt_id == receipt.pk
+    assert receipt.resource_id == order.pk
+    expected_actions = {"approve"}
+    if initial_status != "payment_pending":
+        expected_actions.add("record_payment")
+        assert order.payment_received_by_id == receipt.actor_id
+        assert order.payment_received_at >= order.approved_at
+    else:
+        assert order.payment_received_at is None
+    if initial_status == "delivered":
+        expected_actions.add("deliver")
+        assert order.delivered_by_id == receipt.actor_id
+        assert order.delivered_at >= order.payment_received_at
+    else:
+        assert order.delivered_at is None
+    assert set(StoreOrderAction.objects.values_list("action", flat=True)) == expected_actions
+    assert (
+        StoreStockMovement.objects.count() == StoreStockAllocation.objects.count() == int(managed)
+    )
+    assert not StoreStockReservation.objects.filter(released_at__isnull=True).exists()
+    assert admin.post(ORDERS, payload, format="json").status_code == 200
+    assert StoreStockMovement.objects.count() == int(managed)
+
+
+@pytest.mark.parametrize(
+    ("patch", "error"),
+    [
+        ({"ordered_at": "2026-12-04T08:01:00+07:00"}, "store_ordered_at_in_future"),
+        ({"ordered_at": "2026-12-05T07:00:00+07:00"}, "store_ordered_at_in_future"),
+        ({"ordered_at": "2026-12-04T07:00:00"}, "ordered_at"),
+        ({"ordered_at": "not a date"}, "ordered_at"),
+        ({"ordered_at": "2026-12-02T18:00:00+00:60"}, "ordered_at"),
+        ({"delivery_date": "2026-12-02"}, "store_delivery_date_invalid"),
+        (
+            {"delivery_date": "2026-12-05", "initial_status": "delivered"},
+            "store_delivery_date_invalid",
+        ),
+        ({"delivery_date": "2026-12-05"}, None),
+        ({"delivery_date": "2026-12-04"}, None),
+        ({"delivery_date": "2026-12-03"}, None),
+        ({"initial_status": "delivered"}, None),
+        ({"initial_status": "payment_review"}, "initial_status"),
+        ({"inventory_managed": "false"}, "inventory_managed"),
+        ({"kind": "new"}, "kind"),
+    ],
+)
+def test_unified_date_and_policy_validation(
+    admin, store_product, payment_settings, monkeypatch, patch, error
+):
+    now = datetime(2026, 12, 4, 1, tzinfo=UTC)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    body = unified_body(store_product, managed=False)
+    # December 2 UTC is already December 3 in Vietnam.
+    body.update(ordered_at="2026-12-02T18:00:00Z", delivery_date="2026-12-03")
+    if error is None:
+        body.update(patch)
+        saved = admin.post(ORDERS, confirm(admin, body), format="json")
+        assert saved.status_code == 201, saved.data
+        assert saved.data["data"]["delivery_date"] == body["delivery_date"]
+    else:
+        payload = {**confirm(admin, body), **patch}
+        quote = quote_body(admin, {**body, **patch}, code=400)
+        result = admin.post(ORDERS, payload, format="json")
+        assert result.status_code == 400, result.data
+        for data in [quote, result.data]:
+            if error.startswith("store_"):
+                assert data["errors"][0]["code"] == error
+            else:
+                assert error in data
+        assert not AdminCreationReceipt.objects.exists()
+
+
+@pytest.mark.parametrize("initial_status", ["payment_pending", "pending_delivery", "delivered"])
+@pytest.mark.parametrize("managed", [True, False])
+def test_unified_free_order(admin, store_product, initial_status, managed):
+    body = unified_body(store_product, status=initial_status, managed=managed)
+    body["lines"][0]["unit_price_vnd"] = 0
+    if initial_status == "payment_pending":
+        err = quote_body(admin, body, code=400)["errors"][0]
+        assert err["code"] == "store_zero_total_payment_pending"
+        return
+    response = admin.post(ORDERS, confirm(admin, body), format="json")
+    assert response.status_code == 201, response.data
+    order = StoreOrder.objects.get()
+    assert order.status == initial_status
+    assert order.payment_status == "not_required"
+    assert order.total_vnd == 0
+    assert (
+        order.transfer_content is order.payment_received_at is order.payment_received_by_id is None
+    )
+    assert response.data["data"]["payment"] is None
+    assert not order.actions.filter(action="record_payment").exists()
+    assert StoreStockMovement.objects.filter(kind="sale").count() == int(managed)
+
+
+@pytest.mark.parametrize("value", [-1, True, "1.5", " 1", 9_007_199_254_740_992])
+@pytest.mark.parametrize("field", ["unit_price_vnd", "shipping_fee_vnd"])
+def test_unified_money_rejects_malformed_values(admin, store_product, field, value):
+    body = unified_body(store_product, managed=False)
+    target = body["lines"][0] if field == "unit_price_vnd" else body
+    target[field] = value
+    error = quote_body(admin, body, code=400)
+    assert field in (error["lines"][0] if field == "unit_price_vnd" else error)
+
+
+def test_unified_quote_uses_defaults_and_binds_catalog_snapshot(
+    admin, store_product, payment_settings
+):
+    body = unified_body(store_product, managed=False)
+    body["lines"][0].pop("unit_price_vnd")
+    body.pop("shipping_fee_vnd")
+    data = quote_body(admin, body)["data"]
+    assert data["default_shipping_fee_vnd"] == data["shipping_fee_vnd"] == "30000"
+    line = data["lines"][0]
+    assert line["default_unit_price_vnd"] == line["unit_price_vnd"] == "45000"
+    assert line["available_quantity"] is None and line["source_candidates"] == []
+    assert data["total_vnd"] == "120000"
+    payload = {**body, "confirmation": data["confirmation"], "idempotency_key": str(uuid4())}
+    type(store_product).objects.filter(pk=store_product.pk).update(retail_price_vnd=45001)
+    stale = admin.post(ORDERS, payload, format="json")
+    assert stale.status_code == 409
+    assert stale.data["errors"][0]["code"] == "store_requote_required"
+    assert not StoreOrder.objects.exists()
+    assert not AdminCreationReceipt.objects.exists()
+    posted = admin.post(ORDERS, confirm(admin, body), format="json")
+    assert posted.status_code == 201, posted.data
+    assert posted.data["data"]["total_vnd"] == "120002"
+
+
+def test_unified_shipping_override_for_unsupported_address(admin, store_product, supported_area):
+    supported_area.delete()
+    body = unified_body(store_product, managed=False, status="delivered")
+    assert quote_body(admin, body)["data"]["default_shipping_fee_vnd"] is None
+    response = admin.post(ORDERS, confirm(admin, body), format="json")
+    assert response.status_code == 201, response.data
+    assert response.data["data"]["payment"] is None  # A paid order needs no bank instructions.
+    body.pop("shipping_fee_vnd")
+    assert quote_body(admin, body, code=400)["errors"][0]["code"] == "store_shipping_fee_required"
+    managed = unified_body(store_product)
+    assert (
+        quote_body(admin, managed, code=400)["errors"][0]["code"]
+        == "store_shipping_area_unsupported"
+    )
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_unified_cancellation_and_payment_report_share(
+    admin, store_product, payment_settings, managed
+):
+    from commerce.store_orders import expire_store_orders
+
+    body = unified_body(store_product, managed=managed)
+    data = admin.post(ORDERS, confirm(admin, body), format="json").data["data"]
+    order = StoreOrder.objects.get()
+    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() - timedelta(days=1))
+    assert expire_store_orders() == 0
+    assert admin.get(ORDERS, {"status": "cancelled"}).data["meta"]["total"] == 0
+    listed = admin.get(ORDERS, {"status": "payment_pending", "source": "admin"})
+    assert listed.data["meta"]["total"] == 1
+    assert listed.data["data"][0]["expires_at"] is None
+    assert admin.get(f"{ORDERS}/{order.pk}").data["data"]["status"] == "payment_pending"
+    share = admin.post(f"{ORDERS}/{order.pk}/share", {}, format="json")
+    assert share.status_code in (200, 201), share.data
+    token = share.data["data"]["share_token"]
+    public = APIClient()
+    shared = public.post(
+        "/api/v1/public/store-order-shares/lookup", {"share_token": token}, format="json"
+    )
+    assert shared.data["data"]["payment"]["qr_payload"]["amount"] == 30000
+    assert "inventory_managed" not in shared.data["data"]
+    assert "creation" not in shared.data["data"]
+    reported = public.post(
+        "/api/v1/public/store-order-shares/report-transfer", {"share_token": token}, format="json"
+    )
+    assert reported.status_code == 200, reported.data
+    order.refresh_from_db()
+    assert order.status == "payment_review"
+    assert order.expires_at is None
+    assert act(admin, data, "record-payment").status_code == 200
+    assert act(admin, data, "cancel", reason="Khách hủy").status_code == 200
+    order.refresh_from_db()
+    assert order.status == "cancelled"
+    assert order.payment_status == "refund_required"
+    assert StoreStockMovement.objects.filter(kind="restock").count() == int(managed)
+
+
+def test_unified_missing_farm_stale_farm_and_no_stock_query(admin, store_product, payment_settings):
+    body = unified_body(store_product)
+    valid = confirm(admin, deepcopy(body))
+    quoted_farm = body["lines"][0].pop("farm_id")
+    quote = quote_body(admin, body)["data"]
+    assert quote["lines"][0]["farm_id"] == quoted_farm
+    missing = admin.post(
+        ORDERS,
+        {**body, "confirmation": quote["confirmation"], "idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert missing.status_code == 400
+    store_product.farm_offers.get().stock_batches.update(quantity_units=1)
+    stale = admin.post(ORDERS, valid, format="json")
+    assert stale.status_code == 409
+    assert not AdminCreationReceipt.objects.exists()
+
+    unmanaged = unified_body(store_product, managed=False)
+    with CaptureQueriesContext(connection) as queries:
+        payload = confirm(admin, unmanaged)
+        saved = admin.post(ORDERS, payload, format="json")
+    assert saved.status_code == 201, saved.data
+    assert not any(
+        table in query["sql"].lower()
+        for query in queries
+        for table in [
+            "farms_farmproductstockbatch",
+            "commerce_storestockreservation",
+            "commerce_storestockallocation",
+        ]
+    )
+
+
+def test_admin_active_hold_counts_without_deadline_and_source_filters_before_pagination(
+    admin, store_product, payment_settings
+):
+    from commerce.inventory import effective_store_stock_reservations
+
+    public = APIClient().post(
+        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
+    )
+    assert public.status_code == 201, public.data
+    legacy = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json")
+    assert legacy.status_code == 201, legacy.data
+    body = unified_body(store_product)
+    quote = quote_body(admin, body)["data"]
+    assert quote["lines"][0]["available_quantity"] == 6
+    StoreOrder.objects.filter(pk=public.data["data"]["id"]).update(expires_at=None)
+    effective = effective_store_stock_reservations(now=timezone.now())
+    assert list(effective.values_list("line__order_id", flat=True)) == [
+        StoreOrder.objects.get(pk=legacy.data["data"]["id"]).pk
+    ]
+    new = admin.post(
+        ORDERS, confirm(admin, unified_body(store_product, managed=False)), format="json"
+    )
+    assert new.status_code == 201, new.data
+    search = {"search": "0901234567", "payment_status": "unconfirmed", "page_size": 1}
+    result = admin.get(ORDERS, {**search, "source": "admin", "sort": "ordered_asc"})
+    assert result.data["meta"] == {"total": 2, "page": 1, "page_size": 1}
+    assert result.data["data"][0]["id"] == new.data["data"]["id"]
+    result = admin.get(
+        ORDERS,
+        {
+            **search,
+            "source": "admin",
+            "sort": "ordered_asc",
+            "page": 2,
+            "status": "pending_review",
+        },
+    )
+    assert result.data["meta"]["total"] == 1 and result.data["data"] == []
+    result = admin.get(ORDERS, {**search, "source": "non_admin"})
+    assert result.data["meta"]["total"] == 1
+    assert result.data["data"][0]["id"] == public.data["data"]["id"]
+    assert approve(admin, public.data["data"]).status_code == 200
+    projected = admin.get(f"{ORDERS}/{public.data['data']['id']}").data["data"]
+    assert "creation" not in projected
+    assert StoreOrder.objects.get(pk=projected["id"]).expires_at is not None
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_unified_backdated_delivery_referral_uses_completion_clock(
+    admin, active_user, buyer, store_product, payment_settings, settings, managed
+):
+    from referrals.services import assign_referrer
+
+    settings.STORE_REFERRAL_REWARDS_ENABLED = True
+    referral = assign_referrer(referee=buyer, code=active_user.referral_account.code)
+    body = unified_body(store_product, buyer=buyer, managed=managed, status="delivered")
+    body["lines"][0]["unit_price_vnd"] = 150000
+    payload = confirm(admin, body)
+    result = admin.post(ORDERS, payload, format="json")
+    assert result.status_code == 201, result.data
+    order = StoreOrder.objects.get()
+    assert order.ordered_at < referral.created_at < order.created_at <= order.delivered_at
+    assert order.referral_rewards_eligible is managed
+    if managed:
+        reward = StoreReferralReward.objects.get(order=order)
+        assert reward.completed_at == order.delivered_at
+        assert reward.milestone == 100
+    else:
+        assert not StoreReferralReward.objects.exists()
+    assert admin.post(ORDERS, payload, format="json").status_code == 200
+    assert StoreReferralReward.objects.count() == int(managed)
+
+
+def test_managed_admin_quote_keeps_the_frozen_membership_guard(
+    admin, active_user, store_product, payment_settings
+):
+    from tests.test_store_orders import attach_active_membership
+
+    membership = attach_active_membership(active_user, store_product)
+    today = timezone.localdate()
+    type(membership).objects.filter(pk=membership.pk).update(
+        start_date=today - timedelta(days=30),
+        end_date=today,
+        extension_end_date=today + timedelta(days=10),
+        current_slot=None,
+        status="ended",
+    )
+    body = unified_body(store_product, buyer=active_user)
+    assert quote_body(admin, body, code=409)["errors"][0]["code"] == "store_membership_frozen"
+    recorded = unified_body(store_product, buyer=active_user, managed=False)
+    assert admin.post(ORDERS, confirm(admin, recorded), format="json").status_code == 201
+    assert not StoreQuotaReservation.objects.exists()
+
+
+def test_unified_catalog_query_selects_one_inventory_policy(admin, store_product):
+    endpoint = "/api/v1/admin/store-products"
+    headers = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
+    ids = {"product_ids": str(store_product.pk)}
+    both = admin.get(endpoint, {**ids, "inventory_managed": "true", "order_kind": "new"}, **headers)
+    assert both.status_code == 400
+    managed = admin.get(endpoint, {**ids, "inventory_managed": "true"}, **headers)
+    assert managed.status_code == 200, managed.data
+    assert managed.data["data"][0]["available_quantity"] == 10
+    recorded = admin.get(endpoint, {**ids, "inventory_managed": "false"}, **headers)
+    assert recorded.status_code == 200, recorded.data
+    assert "available_quantity" not in recorded.data["data"][0]

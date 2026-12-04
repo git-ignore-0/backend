@@ -1,5 +1,8 @@
+import re
+from datetime import UTC
 from decimal import Decimal
 
+from django.utils.dateparse import parse_datetime
 from django.utils.text import slugify
 from rest_framework import serializers
 
@@ -11,6 +14,7 @@ from commerce.models import (
     STORE_CHECKOUT_MAX_QUANTITY,
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     ProductStatus,
+    StoreOrderStatus,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
@@ -256,6 +260,7 @@ class ProductQuerySerializer(StrictSerializer):
     csa_eligible = serializers.BooleanField(required=False)
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
     order_kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS, required=False)
+    inventory_managed = StrictBooleanField(required=False)
     product_ids = serializers.CharField(
         max_length=37 * STORE_CHECKOUT_MAX_LINES - 1, required=False
     )
@@ -272,8 +277,11 @@ class ProductQuerySerializer(StrictSerializer):
     def validate(self, attrs):
         if "status" in attrs and {"is_active", "is_published"} & attrs.keys():
             raise serializers.ValidationError({"status": "Use one status filter format."})
-        if "product_ids" in attrs and "order_kind" not in attrs:
-            raise serializers.ValidationError({"product_ids": "Requires an order kind."})
+        order_filters = {"order_kind", "inventory_managed"} & attrs.keys()
+        if len(order_filters) > 1:
+            raise serializers.ValidationError({"inventory_managed": "Use one order filter."})
+        if "product_ids" in attrs and not order_filters:
+            raise serializers.ValidationError({"product_ids": "Requires an order filter."})
         return attrs
 
 
@@ -405,7 +413,37 @@ class StoreOrderMoneyField(serializers.IntegerField):
         return super().to_internal_value(data)
 
 
+class StoreOrderedAtField(serializers.DateTimeField):
+    iso_with_offset = re.compile(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
+        r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])"
+    )
+
+    def to_internal_value(self, data):
+        try:
+            parsed = (
+                parse_datetime(data)
+                if isinstance(data, str) and self.iso_with_offset.fullmatch(data)
+                else None
+            )
+            if parsed is not None and parsed.utcoffset() is not None:
+                return parsed.astimezone(UTC)
+        except (ValueError, OverflowError):
+            pass
+        raise serializers.ValidationError("Provide an ISO 8601 date and time with a UTC offset.")
+
+
+class InventoryManagedField(serializers.BooleanField):
+    default_empty_html = serializers.empty
+
+    def to_internal_value(self, data):
+        if type(data) is not bool:
+            raise serializers.ValidationError("Provide a JSON boolean.")
+        return data
+
+
 class AdminStoreOrderLineSerializer(StoreSaleLineSerializer):
+    farm_id = serializers.UUIDField(required=False)
     quantity = StoreOrderQuantityField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
     unit_price_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
@@ -413,7 +451,17 @@ class AdminStoreOrderLineSerializer(StoreSaleLineSerializer):
 
 
 class AdminStoreOrderQuoteSerializer(StrictSerializer):
-    kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS)
+    kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS, required=False)
+    ordered_at = StoreOrderedAtField(required=False)
+    initial_status = serializers.ChoiceField(
+        choices=[
+            StoreOrderStatus.PAYMENT_PENDING,
+            StoreOrderStatus.PENDING_DELIVERY,
+            StoreOrderStatus.DELIVERED,
+        ],
+        required=False,
+    )
+    inventory_managed = InventoryManagedField(required=False)
     buyer_user_id = serializers.UUIDField(required=False)
     guest = StoreGuestAddressSerializer(required=False)
     delivery_date = serializers.DateField()
@@ -429,6 +477,26 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
     def validate(self, attrs):
         if ("buyer_user_id" in attrs) == ("guest" in attrs):
             raise serializers.ValidationError("Provide exactly one of buyer_user_id or guest.")
+        policy_fields = {"ordered_at", "initial_status", "inventory_managed"}
+        has_farms = any("farm_id" in line for line in attrs["lines"])
+        if "kind" not in attrs:
+            if missing := policy_fields - attrs.keys():
+                raise serializers.ValidationError(
+                    {field: "This field is required." for field in sorted(missing)}
+                )
+            if has_farms and not attrs["inventory_managed"]:
+                raise serializers.ValidationError(
+                    {"lines": "Farm selection requires inventory management."}
+                )
+            return attrs
+        if policy_fields.intersection(attrs):
+            raise serializers.ValidationError(
+                {"kind": "Legacy kind cannot be combined with creation policies."}
+            )
+        if has_farms:
+            raise serializers.ValidationError(
+                {"lines": "Farm selection requires the unified contract."}
+            )
         historical = attrs["kind"] == "historical"
         if ("shipping_fee_vnd" in attrs) != historical:
             raise serializers.ValidationError(
@@ -444,6 +512,14 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
 class AdminStoreOrderCreateSerializer(AdminStoreOrderQuoteSerializer):
     idempotency_key = serializers.UUIDField()
     confirmation = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if attrs.get("inventory_managed") and any("farm_id" not in line for line in attrs["lines"]):
+            raise serializers.ValidationError(
+                {"lines": "Select a Farm for every managed line and confirm the updated quote."}
+            )
+        return attrs
 
 
 class StoreOrderAccessSerializer(StrictSerializer):
@@ -537,6 +613,18 @@ class StoreOrderQuerySerializer(StrictSerializer):
 
 
 class AdminStoreOrderQuerySerializer(StoreOrderQuerySerializer):
+    source = serializers.ChoiceField(choices=["admin", "non_admin"], required=False)
+    sort = serializers.ChoiceField(
+        choices=[
+            "created_desc",
+            "created_asc",
+            "deadline_asc",
+            "total_desc",
+            "ordered_asc",
+            "ordered_desc",
+        ],
+        default="created_desc",
+    )
     user_id = serializers.UUIDField(required=False)
 
     def to_internal_value(self, data):

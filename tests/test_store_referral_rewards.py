@@ -530,7 +530,7 @@ def test_mysql_completion_clock_runs_under_referrer_lock(order_factory, referral
 
 @pytest.mark.django_db
 def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_pair):
-    from django.db import IntegrityError, transaction
+    from django.db import DatabaseError, IntegrityError, transaction
 
     from referrals.models import StoreReferralReward
     from referrals.services import create_point_transaction
@@ -539,7 +539,12 @@ def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_
     ledger, _ = create_point_transaction(
         user=referrer, actor=referrer, direction="credit", amount=100, message="Credit"
     )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    # Connector/Python maps MySQL's CHECK violation to DatabaseError (SQLSTATE HY000).
+    error_class = DatabaseError if connection.vendor == "mysql" else IntegrityError
+    with (
+        pytest.raises(error_class, match="referrals_store_reward_consistent") as error,
+        transaction.atomic(),
+    ):
         StoreReferralReward.objects.create(
             referral=referral,
             order=order_factory(),
@@ -549,6 +554,8 @@ def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_
             completed_at=timezone.now(),
             skip_reason="",
         )
+    if connection.vendor == "mysql":
+        assert error.value.args[0] == 3819
 
 
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")

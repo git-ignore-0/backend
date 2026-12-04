@@ -7,8 +7,9 @@ from django.db import connection
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import StoreOrder
+from commerce.models import StoreOrder, StoreStockMovement
 from commerce.store_orders import expire_order_if_needed
+from tests.test_admin_store_order_creation import ORDERS, confirm, unified_body
 from tests.test_product_lifecycle_locking import run_in_lock_order
 from tests.test_store_order_share import LOOKUP, NOT_FOUND, REPORT, share, use_share
 from tests.test_store_order_share import clear_throttle as clear_throttle
@@ -94,8 +95,18 @@ def test_concurrent_transfer_reports_share_one_timestamp(admin, checkout, other_
 
 
 @pytest.mark.parametrize("admin_first", [False, True])
-def test_share_report_races_with_admin_cancel(admin, checkout, admin_first):
-    assert approve(admin, checkout).status_code == 200
+@pytest.mark.parametrize("source", ["public", "admin_managed", "admin_recorded"])
+def test_share_report_races_with_admin_cancel(
+    admin, store_product, payment_settings, request, admin_first, source
+):
+    if source == "public":
+        checkout = request.getfixturevalue("checkout")
+        assert approve(admin, checkout).status_code == 200
+    else:
+        body = unified_body(store_product, managed=source == "admin_managed")
+        created = admin.post(ORDERS, confirm(admin, body), format="json")
+        assert created.status_code == 201, created.data
+        checkout = created.data["data"]
     token = share(admin, checkout["id"])
     cancel, report = run_in_lock_order(
         partial(act, admin, checkout, "cancel", reason="Customer request"),
@@ -112,6 +123,10 @@ def test_share_report_races_with_admin_cancel(admin, checkout, admin_first):
     detail = use_share(LOOKUP, token).json()["data"]
     assert detail["status"] == "cancelled"
     assert detail["refund_status"] == "pending"
+    assert detail["expires_at"] is None
+    movement_count = int(source != "admin_recorded")
+    assert StoreStockMovement.objects.filter(kind="sale").count() == movement_count
+    assert StoreStockMovement.objects.filter(kind="restock").count() == movement_count
     if reported.status_code == 409:
         assert reported.json() == {"errors": [{"code": "store_order_state_conflict"}]}
         assert detail["transfer_reported_at"] is None

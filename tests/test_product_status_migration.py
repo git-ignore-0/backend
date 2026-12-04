@@ -232,11 +232,15 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
             True,
             True,
         )
-        # Rolling Commerce back past its assignment migration drops only this
-        # column. Reapplying must preserve the historical hold and ledger rows.
+        # Reapplying preserves the historical hold and ledger rows, with the
+        # documented fallbacks for the columns removed by the downgrade.
+        store_orders = "commerce.StoreOrder"
         expected = {
             **original,
             store_holds: [{**row, "farm_id": None} for row in original[store_holds]],
+            store_orders: [
+                {**row, "ordered_at": row["created_at"]} for row in original[store_orders]
+            ],
         }
         assert history() == expected
         from memberships.models import Membership

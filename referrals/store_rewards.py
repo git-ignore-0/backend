@@ -8,7 +8,7 @@ adjustments and redemptions). Call only from a completion transition, never a re
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from commerce.models import StoreOrder, StoreOrderStatus, StorePaymentStatus
@@ -26,7 +26,7 @@ def store_referral_rewards_active():
     return settings.STORE_REFERRAL_REWARDS_ENABLED
 
 
-def lock_store_referral_referrer(order):
+def lock_store_referral_referrer(order, *, nowait_for_user_id=None):
     """Caller owns the order lock and transaction; serialize before completion time.
 
     Evaluating only after stamping time permits concurrent orders to acquire the
@@ -44,7 +44,13 @@ def lock_store_referral_referrer(order):
     ):
         return None
 
-    ReferralAccount.objects.select_for_update().get(user_id=referral.referrer_id)
+    # If a create transaction already owns an FK read lock on the actor, a
+    # manual adjustment holding the ledger mutex may be waiting on that User.
+    nowait = (
+        nowait_for_user_id == referral.referrer_id
+        and connection.features.has_select_for_update_nowait
+    )
+    ReferralAccount.objects.select_for_update(nowait=nowait).get(user_id=referral.referrer_id)
     return referral
 
 
