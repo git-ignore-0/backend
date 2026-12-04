@@ -1051,6 +1051,66 @@ def test_unified_missing_farm_stale_farm_and_no_stock_query(admin, store_product
     )
 
 
+def test_admin_nearest_deadline_lists_timed_orders_before_no_deadline(admin):
+    now = timezone.now()
+    deadlines = [now + timedelta(hours=2), now + timedelta(hours=1), now + timedelta(hours=1)]
+    rows = [
+        StoreOrder.objects.create(
+            reference_code=f"DEADLINE-{index}",
+            create_idempotency_key=uuid4(),
+            request_fingerprint="0" * 64,
+            status="payment_pending",
+            expires_at=deadline,
+            subtotal_vnd=100_000 + index,
+            shipping_fee_vnd=0,
+            total_vnd=100_000 + index,
+        )
+        for index, deadline in enumerate([*deadlines, None, now - timedelta(hours=1)])
+    ]
+    admin_order = rows[-1]
+    admin_order.admin_creation_receipt = AdminCreationReceipt.objects.create(
+        action="create_store_order",
+        key=uuid4(),
+        request_fingerprint="1" * 64,
+        resource_id=admin_order.pk,
+    )
+    admin_order.save(update_fields=["admin_creation_receipt"])
+    expected = sorted(rows[1:3], key=lambda row: row.pk) + [rows[0]]
+    expected += sorted(rows[3:], key=lambda row: row.pk)
+
+    query = {
+        "sort": "deadline_asc",
+        "status": "payment_pending",
+        "payment_status": "unconfirmed",
+        "page_size": 2,
+    }
+    seen = []
+    for page in (1, 2, 3):
+        response = admin.get(ORDERS, {**query, "page": page})
+        assert response.status_code == 200, response.data
+        assert response.data["meta"] == {"total": 5, "page": page, "page_size": 2}
+        seen.extend(item["id"] for item in response.data["data"])
+    assert seen == [str(row.pk) for row in expected]
+
+    response = admin.get(ORDERS, {**query, "source": "admin"})
+    assert response.data["meta"]["total"] == 1
+    assert [item["id"] for item in response.data["data"]] == [str(admin_order.pk)]
+    for sort, field, descending in (
+        ("created_asc", "created_at", False),
+        ("created_desc", "created_at", True),
+        ("ordered_asc", "ordered_at", False),
+        ("ordered_desc", "ordered_at", True),
+        ("total_desc", "total_vnd", True),
+    ):
+        response = admin.get(ORDERS, {**query, "sort": sort, "page_size": 5})
+        ordered = sorted(
+            sorted(rows, key=lambda row: row.pk),
+            key=lambda row: getattr(row, field),
+            reverse=descending,
+        )
+        assert [item["id"] for item in response.data["data"]] == [str(row.pk) for row in ordered]
+
+
 def test_admin_active_hold_counts_without_deadline_and_source_filters_before_pagination(
     admin, store_product, payment_settings
 ):

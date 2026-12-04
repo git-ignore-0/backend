@@ -396,11 +396,11 @@ def _apply_initial_status(order, lines, *, actor, key, intent):
                 actor=actor,
                 idempotency_key=key,
                 fingerprint=request_fingerprint({}),
-                nowait_for_actor=True,
+                inline_creation=True,
             )
         except DatabaseError as error:
             # MySQL ER_LOCK_NOWAIT. Release every creation lock by rolling back
             # the outer transaction before allowing the same key to be retried.
-            if connection.vendor != "mysql" or error.args[0] != 3572:
+            if connection.vendor != "mysql" or error.args[:1] != (3572,):
                 raise
             raise StoreOrderError("store_creation_busy") from error

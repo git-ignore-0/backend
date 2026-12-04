@@ -2424,11 +2424,11 @@ def deliver_store_order(*, order_id, actor, idempotency_key, contract_version=No
 
 
 def _deliver_locked_store_order(
-    order, *, actor, idempotency_key, fingerprint, nowait_for_actor=False
+    order, *, actor, idempotency_key, fingerprint, inline_creation=False
 ):
     if order.status != StoreOrderStatus.PENDING_DELIVERY:
         raise StoreOrderError("store_order_state_conflict")
-    referral_lock = {"nowait_for_user_id": actor.pk} if nowait_for_actor else {}
+    referral_lock = {"creation_actor_id": actor.pk} if inline_creation else {}
     lock_store_referral_referrer(order, **referral_lock)
     from memberships.models import CSASelection
 

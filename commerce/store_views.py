@@ -772,7 +772,7 @@ class AdminStoreOrderListView(StoreAPIView):
                 "created_asc": "created_at",
                 "ordered_desc": "-ordered_at",
                 "ordered_asc": "ordered_at",
-                "deadline_asc": "effective_deadline",
+                "deadline_asc": F("effective_deadline").asc(nulls_last=True),
                 "total_desc": "-total_vnd",
             }[sort],
             "id",

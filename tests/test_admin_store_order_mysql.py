@@ -349,27 +349,30 @@ def test_unified_delivered_reward_does_not_invert_referrer_and_payment_settings_
     body["lines"][0]["unit_price_vnd"] = 150_000
     payload = confirmed_payload(active_user, body)
     user_locked = Event()
-    ledger_writing = Event()
+    referrer_lock_attempted = Event()
 
     def membership_lock_order():
         try:
             with transaction.atomic():
                 User.objects.select_for_update().get(pk=referrer.pk)
                 user_locked.set()
-                assert ledger_writing.wait(timeout=10)
+                assert referrer_lock_attempted.wait(timeout=10)
                 MembershipPaymentSettings.objects.select_for_update().get(pk="default")
         finally:
             connection.close()
 
-    def mark_ledger_write(execute, sql, params, many, context):
-        if sql.startswith("INSERT INTO `referrals_pointtransaction`"):
-            ledger_writing.set()
+    def mark_referrer_lock(execute, sql, params, many, context):
+        if "FROM `identity_user`" in sql and sql.endswith("FOR SHARE NOWAIT"):
+            try:
+                return execute(sql, params, many, context)
+            finally:
+                referrer_lock_attempted.set()
         return execute(sql, params, many, context)
 
     def create():
         try:
             assert user_locked.wait(timeout=10)
-            with connection.execute_wrapper(mark_ledger_write):
+            with connection.execute_wrapper(mark_referrer_lock):
                 return create_admin_store_order(actor=active_user, payload=payload)
         finally:
             connection.close()
@@ -378,7 +381,13 @@ def test_unified_delivered_reward_does_not_invert_referrer_and_payment_settings_
         assignment = executor.submit(membership_lock_order)
         creation = executor.submit(create)
         assignment.result(timeout=20)
-        receipt, created = creation.result(timeout=20)
+        with pytest.raises(StoreOrderError, match="store_creation_busy"):
+            creation.result(timeout=20)
+    assert not StoreOrder.objects.exists()
+    assert not AdminCreationReceipt.objects.exists()
+    assert not StoreStockMovement.objects.exists()
+    assert not StoreReferralReward.objects.exists()
+    receipt, created = create_admin_store_order(actor=active_user, payload=payload)
     assert created
     assert StoreReferralReward.objects.get(referral=referral).order_id == receipt.resource_id
 
