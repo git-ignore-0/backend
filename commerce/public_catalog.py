@@ -2,7 +2,7 @@ from django.conf import settings
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 
-from commerce.contract import sale_configuration_fingerprint
+from commerce.contract import CommerceReadConflict, sale_configuration_fingerprint
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
     PUBLIC_STORE_MAX_PRICE_VND,
@@ -41,11 +41,39 @@ def public_product_queryset(*, detail=False, contract_version=None):
 
 
 def with_public_product_capacity(products):
-    items = list(products)
-    inventory = inventory_capacity((product.pk for product in items), now=timezone.now())
-    for product in items:
-        product.available_quantity = inventory.maximum(product.pk)
+    items, _ = _read_products_with_capacity(products)
     return items
+
+
+def public_product_capacity_page(products, *, page, page_size):
+    window = slice((page - 1) * page_size, page * page_size)
+    return _read_products_with_capacity(products, window=window)
+
+
+def _read_products_with_capacity(products, *, window=None):
+    for _ in range(2):
+        rows = products.all()
+        if window is None:
+            items = list(rows)
+            total = len(items)
+        else:
+            items = list(rows[window])
+            total = rows.count()
+            if len(items) != max(0, min(window.stop, total) - window.start):
+                continue
+        if not items:
+            return items, total
+        versions = {product.pk: product.version for product in items}
+        inventory = inventory_capacity(versions, now=timezone.now())
+        # Conversion increments the Product revision before new-mode stock can appear.
+        current_versions = dict(
+            Product.objects.filter(pk__in=versions).values_list("pk", "version")
+        )
+        if current_versions == versions:
+            for product in items:
+                product.available_quantity = inventory.maximum(product.pk)
+            return items, total
+    raise CommerceReadConflict()
 
 
 def with_public_product_details(products, *, detail=False):

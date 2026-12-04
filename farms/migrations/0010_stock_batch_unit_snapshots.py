@@ -1,5 +1,5 @@
 from django.db import migrations, models
-from django.db.models import F, OuterRef, Q, Subquery
+from django.db.models import F, Func, OuterRef, Q, Subquery
 
 SNAPSHOTS = {
     "sale_mode_snapshot": "sale_mode",
@@ -57,8 +57,17 @@ def verify_snapshot_rollback(apps, schema_editor):
     batches = apps.get_model("farms", "FarmProductStockBatch").objects.using(
         schema_editor.connection.alias
     )
+    # Compare stored bytes regardless of the database's case/accent collation.
+    batches = batches.alias(
+        sale_mode_hex=Func("sale_mode_snapshot", function="HEX"),
+        unit_label_vi_hex=Func("unit_label_vi_snapshot", function="HEX"),
+        unit_label_en_hex=Func("unit_label_en_snapshot", function="HEX"),
+    )
     matches_product = Q(
-        **{snapshot: F(f"farm_product__product__{field}") for snapshot, field in SNAPSHOTS.items()}
+        sale_mode_hex=Func("farm_product__product__sale_mode", function="HEX"),
+        unit_size_snapshot=F("farm_product__product__unit_size"),
+        unit_label_vi_hex=Func("farm_product__product__unit_label_vi", function="HEX"),
+        unit_label_en_hex=Func("farm_product__product__unit_label_en", function="HEX"),
     )
     if batches.exclude(matches_product).exists():
         raise RuntimeError(

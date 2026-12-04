@@ -275,8 +275,7 @@ def test_shared_store_and_manual_usage_cannot_spend_csa_holds(context):
     from memberships.services import InsufficientQuota, create_usage_order
 
     selected = save(context)
-    product = public_product_queryset().get(pk=context[1].pk)
-    with_public_product_capacity([product])
+    (product,) = with_public_product_capacity(public_product_queryset().filter(pk=context[1].pk))
     assert product.available_quantity == 8
     with pytest.raises(InsufficientQuota):
         create_usage_order(

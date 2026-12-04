@@ -131,3 +131,63 @@ def test_refuses_ambiguous_historical_batch_before_creating_columns(removed):
             - timedelta(seconds=1)
         )
         MigrationExecutor(connection).migrate([SNAPSHOTS])
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"unit_label_en": "Pack"},
+        {"unit_label_vi": "goi"},
+        {"unit_size": Decimal("0.750")},
+        {},
+    ],
+    ids=["case", "accent", "size", "matching"],
+)
+def test_snapshot_rollback_requires_exact_original_units(changed):
+    executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
+    apps = executor.loader.project_state(latest).apps
+    category = apps.get_model("commerce", "Category").objects.create(slug="veg")
+    product = apps.get_model("commerce", "Product").objects.create(
+        category=category,
+        sku="VEG",
+        slug="veg",
+        unit_size=Decimal("0.500"),
+        unit_label_vi="gói",
+        unit_label_en="pack",
+        retail_price_vnd=12000,
+    )
+    farm = apps.get_model("farms", "Farm").objects.create(name_vi="Vườn", name_en="Farm")
+    source = apps.get_model("farms", "FarmProduct").objects.create(farm=farm, product=product)
+    batches = apps.get_model("farms", "FarmProductStockBatch").objects
+    today = timezone.localdate()
+    batch = batches.create(
+        farm_product=source,
+        start_date=today,
+        end_date=today,
+        quantity_units=37,
+        sale_mode_snapshot=product.sale_mode,
+        unit_size_snapshot=product.unit_size,
+        unit_label_vi_snapshot=product.unit_label_vi,
+        unit_label_en_snapshot=product.unit_label_en,
+    )
+    products = type(product).objects.filter(pk=product.pk)
+    original = batches.values().get(pk=batch.pk)
+    target = [PREVIOUS, PRODUCTS]
+    try:
+        if changed:
+            products.update(**changed)
+            with pytest.raises(RuntimeError, match="Rollback would lose history"):
+                executor.migrate(target)
+            assert SNAPSHOTS in MigrationExecutor(connection).loader.applied_migrations
+            assert batches.values().get(pk=batch.pk) == original
+        else:
+            executor.migrate(target)
+            assert SNAPSHOTS not in MigrationExecutor(connection).loader.applied_migrations
+            legacy_batches = executor.loader.project_state(target).apps.get_model(
+                "farms", "FarmProductStockBatch"
+            )
+            saved = legacy_batches.objects.values().get(pk=batch.pk)
+            assert saved == {field: original[field] for field in saved}
+    finally:
+        MigrationExecutor(connection).migrate(latest)

@@ -22,25 +22,28 @@ from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships.models import MembershipPaymentSettings
 from tests.test_admin_store_order_creation import order_body
-from tests.test_store_orders import attach_active_membership, guest_payload, quota_checkout_payload
+from tests.test_store_orders import (
+    attach_active_membership,
+    guest_payload,
+    make_store_product,
+    quota_checkout_payload,
+)
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 from tests.test_store_workflow_api import admin as admin
+from tests.test_weight_farms import assert_weight_snapshot
 
 WEIGHT_CONTRACT = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
 
 
 @pytest.fixture
-def weight_product(store_product, settings):
+def weight_product(settings):
     settings.COMMERCE_WEIGHT_ENABLED = True
-    CatalogTreeLock.objects.get_or_create(pk=1)
-    product = store_product
-    product.sale_mode = "weight"
-    product.min_order_quantity = 500
-    product.retail_price_vnd = 180_500
-    product.save(update_fields=["sale_mode", "min_order_quantity", "retail_price_vnd"])
-    FarmProductStockBatch.objects.filter(farm_product__product=product).update(quantity_units=2000)
+    product = make_store_product(
+        sale_mode="weight", min_order_quantity=500, price=180_500, quantity=2_000
+    )
+    assert_weight_snapshot(FarmProductStockBatch.objects.get(farm_product__product=product))
     return product
 
 

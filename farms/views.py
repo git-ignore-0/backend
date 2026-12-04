@@ -11,7 +11,7 @@ from rest_framework.exceptions import NotAuthenticated, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from commerce.contract import commerce_contract, require_weight_contract
+from commerce.contract import CommerceReadConflict, commerce_contract, require_weight_contract
 from commerce.inventory import inventory_wire_quantity
 from commerce.models import Product, ProductStatus, ProductTranslation
 from commerce.sale_quantity import SaleMode
@@ -623,21 +623,31 @@ class AdminFarmProductHistoryView(AdminFarmCommerceView):
 
 class AdminFarmStockBatchListView(AdminFarmCommerceView):
     def get(self, request, farm_id, product_id):
-        relation = get_object_or_404(
-            FarmProduct.objects.select_related("farm", "product"),
-            farm_id=farm_id,
-            product_id=product_id,
-        )
-        require_weight_contract(relation.product.sale_mode, self.contract_version)
-        serializer = StockBatchQuerySerializer(data=request.query_params.dict())
-        serializer.is_valid(raise_exception=True)
+        for _ in range(2):
+            relation = get_object_or_404(
+                FarmProduct.objects.select_related("farm", "product"),
+                farm_id=farm_id,
+                product_id=product_id,
+            )
+            require_weight_contract(relation.product.sale_mode, self.contract_version)
+            serializer = StockBatchQuerySerializer(data=request.query_params.dict())
+            serializer.is_valid(raise_exception=True)
+            page = self._read_batch_page(relation, serializer.validated_data)
+            # Re-run the compatibility check and pagination if the source changed mid-read.
+            if FarmProduct.objects.filter(
+                pk=relation.pk, version=relation.version, product__version=relation.product.version
+            ).exists():
+                return no_store(Response(page))
+        raise CommerceReadConflict()
+
+    def _read_batch_page(self, relation, filters):
         today = timezone.localdate()
         rows = (
             stock_batch_queryset()
             .select_related(None)
             .filter(farm_product=relation, supply_generation__lte=relation.supply_generation)
         )
-        scope = serializer.validated_data["scope"]
+        scope = filters["scope"]
         if scope == "current":
             rows = (
                 rows.none()
@@ -646,7 +656,7 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
             )
         elif scope == "history" and relation.removed_at is None:
             rows = rows.exclude(supply_generation=relation.supply_generation)
-        if requested_status := serializer.validated_data.get("status"):
+        if requested_status := filters.get("status"):
             rows = rows.filter(stock_batch_status_q(requested_status, today=today))
         if self.contract_version == 1:
             product = relation.product
@@ -664,7 +674,7 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
             )
             if incompatible.exists():
                 require_weight_contract(SaleMode.WEIGHT, self.contract_version)
-        page = serializer.validated_data["page"]
+        page = filters["page"]
         page_size = 20
         total = rows.count()
         rows = rows.order_by("-start_date", "-created_at", "id")[
@@ -676,14 +686,10 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
             data.append(
                 stock_batch_payload(row, today=today, contract_version=self.contract_version)
             )
-        return no_store(
-            Response(
-                {
-                    "data": data,
-                    "meta": {"page": page, "page_size": page_size, "total": total},
-                }
-            )
-        )
+        return {
+            "data": data,
+            "meta": {"page": page, "page_size": page_size, "total": total},
+        }
 
     @transaction.atomic
     def post(self, request, farm_id, product_id):

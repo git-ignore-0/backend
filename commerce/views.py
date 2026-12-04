@@ -25,6 +25,7 @@ from commerce.public_catalog import (
     _public_product_filter,
     product_quantity_payload,
     public_category_payloads,
+    public_product_capacity_page,
     public_product_payload,
     public_product_queryset,
     with_public_product_capacity,
@@ -193,10 +194,9 @@ class PublicStoreProductListView(APIView):
                 )
             )
         rows = rows.order_by(*ordering)
-        total = rows.count()
         page = data["page"]
         page_size = data["page_size"]
-        items = with_public_product_capacity(rows[(page - 1) * page_size : page * page_size])
+        items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
         return no_store(
             Response(
                 {
@@ -220,10 +220,14 @@ class PublicStoreProductDetailView(APIView):
         contract_version = commerce_contract(request)
         query = PublicStoreLocaleSerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
-        item = get_object_or_404(
-            public_product_queryset(detail=True, contract_version=contract_version), slug=slug
+        items = with_public_product_capacity(
+            public_product_queryset(detail=True, contract_version=contract_version).filter(
+                slug=slug
+            )
         )
-        with_public_product_capacity([item])
+        if not items:
+            raise NotFound()
+        (item,) = items
         return no_store(
             Response(
                 {
@@ -616,12 +620,13 @@ class AdminProductViewSet(viewsets.ViewSet):
             )
         if "csa_eligible" in data:
             rows = rows.filter(csa_quota_group__isnull=not data["csa_eligible"])
-        total = rows.count()
         page = data["page"]
         page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
-        items = rows[(page - 1) * page_size : page * page_size]
         if order_kind == "new" and contract_version == 2:
-            items = with_public_product_capacity(items)
+            items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
+        else:
+            total = rows.count()
+            items = rows[(page - 1) * page_size : page * page_size]
         return no_store(
             Response(
                 {
