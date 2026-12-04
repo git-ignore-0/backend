@@ -320,6 +320,7 @@ class StoreOrder(models.Model):
     payment_config_version = models.PositiveIntegerField(null=True, blank=True)
     transfer_content = models.CharField(max_length=80, unique=True, null=True, blank=True)
     guest_access_token_hash = models.CharField(max_length=64, blank=True, editable=False)
+    share_token = models.CharField(max_length=64, unique=True, null=True, editable=False)
     expires_at = models.DateTimeField(null=True, blank=True)
     transfer_reported_at = models.DateTimeField(null=True, blank=True)
     payment_received_at = models.DateTimeField(null=True, blank=True)
