@@ -35,6 +35,11 @@ urlpatterns = [
         "public/store-order-lookups/current",
         store_views.PublicStoreOrderLookupCurrentView.as_view(),
     ),
+    path("public/store-order-shares/lookup", store_views.PublicStoreOrderShareView.as_view()),
+    path(
+        "public/store-order-shares/report-transfer",
+        store_views.PublicStoreOrderShareView.as_view(report_transfer=True),
+    ),
     path(
         "store-orders/<uuid:order_id>/buy-again",
         store_views.SelfStoreBuyAgainView.as_view(),
@@ -48,6 +53,10 @@ urlpatterns = [
         store_views.AdminStoreOrderCloseCreationView.as_view(),
     ),
     path("admin/store-orders/<uuid:order_id>", store_views.AdminStoreOrderDetailView.as_view()),
+    path(
+        "admin/store-orders/<uuid:order_id>/share",
+        store_views.AdminStoreOrderShareView.as_view(),
+    ),
     path(
         "admin/store-orders/<uuid:order_id>/approve",
         store_views.AdminStoreOrderApproveView.as_view(),

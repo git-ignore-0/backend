@@ -12,6 +12,7 @@ from django.db.models import F, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
+from django.views.decorators.debug import sensitive_variables
 
 from commerce.contract import require_weight_contract, sale_configuration_fingerprint
 from commerce.inventory import (
@@ -1115,19 +1116,56 @@ def verify_order_access(order, *, user=None, guest_token="", contract_version=No
     require_order_contract(order, contract_version)
 
 
-def report_store_transfer(*, order_id, user, guest_token="", contract_version=None):
-    order = StoreOrder.objects.get(pk=order_id)
-    verify_order_access(
-        order, user=user, guest_token=guest_token, contract_version=contract_version
-    )
+@sensitive_variables("order", "share_token")
+@transaction.atomic
+def get_or_create_store_order_share_token(order_id):
+    order = StoreOrder.objects.select_for_update().only("share_token").get(pk=order_id)
+    if order.share_token is None:
+        share_token = secrets.token_hex(32)
+        order.share_token = share_token
+        order.save(update_fields=["share_token"])
+    return order.share_token
+
+
+@sensitive_variables("order", "share_token")
+def _verify_share_token(order, share_token):
+    # The indexed equality lookup can use a case-insensitive MySQL collation.
+    if not order.share_token or not secrets.compare_digest(order.share_token, share_token):
+        raise StoreOrderError("store_order_not_found")
+
+
+@sensitive_variables("order", "share_token")
+def get_shared_store_order(share_token):
+    order = StoreOrder.objects.get(share_token=share_token)
+    _verify_share_token(order, share_token)
+    return order
+
+
+@sensitive_variables("order", "share_token", "guest_token")
+def report_store_transfer(
+    *, order_id=None, user=None, guest_token="", share_token=None, contract_version=None
+):
+    if share_token is None:
+        order = StoreOrder.objects.get(pk=order_id)
+        verify_order_access(
+            order, user=user, guest_token=guest_token, contract_version=contract_version
+        )
+    else:
+        order = get_shared_store_order(share_token)
+        require_order_contract(order, contract_version)
+        user = None  # The share capability does not identify an actor.
     order, expired = expire_order_if_needed(order.pk)
     if expired:
         raise StoreOrderError("store_order_expired")
     with transaction.atomic():
-        order = StoreOrder.objects.select_for_update().get(pk=order_id)
-        verify_order_access(
-            order, user=user, guest_token=guest_token, contract_version=contract_version
-        )
+        order = StoreOrder.objects.select_for_update().get(pk=order.pk)
+        if share_token is None:
+            verify_order_access(
+                order, user=user, guest_token=guest_token, contract_version=contract_version
+            )
+        else:
+            _verify_share_token(order, share_token)
+            require_order_contract(order, contract_version)
         _lock_cancellation_resources(order, actor=user)
         now = timezone.now()
         if _expire_locked_order(order, now=now):

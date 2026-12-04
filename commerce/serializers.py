@@ -450,6 +450,15 @@ class StoreOrderAccessSerializer(StrictSerializer):
     access_token = serializers.CharField(max_length=128, required=False, allow_blank=True)
 
 
+class StoreOrderShareSerializer(StrictSerializer):
+    share_token = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
+
+    def validate_share_token(self, value):
+        if not isinstance(self.initial_data["share_token"], str):
+            raise serializers.ValidationError("Must be a string.")
+        return value
+
+
 class StoreOrderCancelAccessSerializer(StoreOrderAccessSerializer):
     idempotency_key = serializers.UUIDField()
     request_refund = serializers.BooleanField(default=False)

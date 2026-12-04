@@ -7,8 +7,11 @@ from django.conf import settings
 from django.db.models import Prefetch, Q, prefetch_related_objects
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import JSONParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -48,6 +51,7 @@ from commerce.serializers import (
     StoreOrderAccessSerializer,
     StoreOrderCancelAccessSerializer,
     StoreOrderQuerySerializer,
+    StoreOrderShareSerializer,
     StoreQuoteSerializer,
     StoreRecordPaymentSerializer,
     StoreRefundRequestAccessSerializer,
@@ -55,6 +59,7 @@ from commerce.serializers import (
     StoreRefundSerializer,
     StoreRestockSerializer,
     StoreVoucherPreviewSerializer,
+    StrictSerializer,
 )
 from commerce.store_orders import (
     StoreOrderError,
@@ -65,6 +70,8 @@ from commerce.store_orders import (
     create_store_checkout,
     deliver_store_order,
     expire_order_if_needed,
+    get_or_create_store_order_share_token,
+    get_shared_store_order,
     preview_store_voucher,
     record_store_payment,
     refund_store_order,
@@ -380,6 +387,16 @@ def order_list_queryset(rows, *, admin=False):
     )
 
 
+def public_order_response(order, request):
+    return no_store(Response({"data": order_payload(order, request=request)}))
+
+
+def reconcile_public_order_lookup(order, request):
+    require_order_contract(order, commerce_contract(request))
+    expire_order_if_needed(order.pk)
+    order.refresh_from_db()
+
+
 def overdue_csa_order_filter(*, now):
     """One deadline predicate for list status projection and page reconciliation."""
     return Q(
@@ -548,7 +565,7 @@ class PublicStoreTransferReportView(StoreAPIView):
             if isinstance(error, StoreOrder.DoesNotExist):
                 error = StoreOrderError("store_order_not_found")
             return store_error(error)
-        return no_store(Response({"data": order_payload(order, request=request)}))
+        return public_order_response(order, request)
 
 
 class PublicStoreOrderCancelView(StoreAPIView):
@@ -840,6 +857,19 @@ class AdminStoreOrderDetailView(StoreAPIView):
         return no_store(Response({"data": order_payload(order, admin=True, request=request)}))
 
 
+class AdminStoreOrderShareView(StoreAPIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    @sensitive_variables("share_token")
+    def post(self, request, order_id):
+        StrictSerializer(data=request.data).is_valid(raise_exception=True)
+        try:
+            share_token = get_or_create_store_order_share_token(order_id)
+        except StoreOrder.DoesNotExist:
+            return store_error(StoreOrderError("store_order_not_found"))
+        return no_store(Response({"data": {"share_token": share_token}}))
+
+
 def _admin_action_response(request, order, *, action, idempotency_key):
     # The service has applied the operation or validated its replay fingerprint.
     # Confirm it from the persisted ledger, scoped to this exact action.
@@ -926,16 +956,14 @@ class PublicStoreOrderLookupView(StoreAPIView):
         ).first()
         if order is None:
             return store_error(StoreOrderError("store_order_not_found"))
-        require_order_contract(order, commerce_contract(request))
-        expire_order_if_needed(order.pk)
-        order.refresh_from_db()
+        reconcile_public_order_lookup(order, request)
         token = secrets.token_urlsafe(32)
         StoreGuestLookupSession.objects.create(
             order=order,
             token_hash=hashlib.sha256(token.encode()).hexdigest(),
             expires_at=timezone.now() + timedelta(minutes=15),
         )
-        response = no_store(Response({"data": order_payload(order, request=request)}))
+        response = public_order_response(order, request)
         response.set_cookie(
             "nfv_store_lookup",
             token,
@@ -963,10 +991,36 @@ class PublicStoreOrderLookupCurrentView(StoreAPIView):
         )
         if session is None:
             return store_error(StoreOrderError("store_order_not_found"))
-        require_order_contract(session.order, commerce_contract(request))
-        expire_order_if_needed(session.order_id)
-        session.order.refresh_from_db()
-        return no_store(Response({"data": order_payload(session.order, request=request)}))
+        reconcile_public_order_lookup(session.order, request)
+        return public_order_response(session.order, request)
+
+
+@method_decorator(sensitive_post_parameters(), name="dispatch")
+class PublicStoreOrderShareView(StoreAPIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    parser_classes = [JSONParser]
+    throttle_classes = [GuestLookupThrottle]
+    report_transfer = False
+
+    @sensitive_variables("serializer", "share_token", "order")
+    def post(self, request):
+        serializer = StoreOrderShareSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        share_token = serializer.validated_data["share_token"]
+        try:
+            if self.report_transfer:
+                order = report_store_transfer(
+                    share_token=share_token, contract_version=commerce_contract(request)
+                )
+            else:
+                order = get_shared_store_order(share_token)
+                reconcile_public_order_lookup(order, request)
+        except StoreOrder.DoesNotExist:
+            return store_error(StoreOrderError("store_order_not_found"))
+        except StoreOrderError as error:
+            return store_error(error)
+        return public_order_response(order, request)
 
 
 class PublicStoreOrderDetailView(StoreAPIView):
