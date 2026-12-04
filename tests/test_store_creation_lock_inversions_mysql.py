@@ -1,6 +1,7 @@
 """Cross-domain lock regressions for inline Store delivery on MySQL."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from threading import Event
 from time import monotonic
@@ -11,6 +12,7 @@ from django.contrib.auth.models import Group
 from django.db import DatabaseError, connection, transaction
 from django.utils import timezone
 
+from commerce import store_orders
 from commerce.admin_store_orders import create_admin_store_order
 from commerce.models import (
     StoreOrder,
@@ -34,6 +36,7 @@ from memberships.services import assign_membership_with_contract
 from referrals.models import (
     PointTransaction,
     RedemptionStatus,
+    Referral,
     ReferralAccount,
     StoreReferralReward,
 )
@@ -65,11 +68,11 @@ WAIT = 10
 RESET_PASSWORD = "Fresh-Orchard-42!"
 
 
-def _mysql_worker(operation, wrapper):
+def _mysql_worker(operation, wrapper=None):
     try:
         with connection.cursor() as cursor:
             cursor.execute("SET SESSION innodb_lock_wait_timeout = %s", [WAIT + 2])
-        with connection.execute_wrapper(wrapper):
+        with connection.execute_wrapper(wrapper) if wrapper else nullcontext():
             return operation()
     finally:
         connection.close()
@@ -449,6 +452,154 @@ def _managed_payment_order(actor, buyer, product, workflow_version):
         )
         assert delivered.payment_received_at is None
     return receipt.resource_id
+
+
+@pytest.mark.parametrize("case", ["eligible", "created-after-order", "contended"])
+def test_legacy_payment_evaluates_referral_committed_after_first_lookup(
+    order_actor, admin, buyer, store_product, payment_settings, settings, monkeypatch, case
+):
+    settings.STORE_REFERRAL_REWARDS_ENABLED = True
+    eligible = case != "created-after-order"
+    contended = case == "contended"
+    inserted, commit_referral, referral_committed = Event(), Event(), Event()
+    first_lookup, payment_written, commit_payment = Event(), Event(), Event()
+    ledger_held, release_ledger, payment_waiting = Event(), Event(), Event()
+    payment_thread = {}
+
+    def assign():
+        with transaction.atomic():
+            referral = assign_referrer(referee=buyer, code=order_actor.referral_account.code)
+            inserted.set()
+            assert commit_referral.wait(WAIT)
+        referral_committed.set()
+        return referral
+
+    def observe_payment(execute, sql, params, many, context):
+        if "FROM `referrals_referralaccount`" in sql and "FOR UPDATE" in sql:
+            payment_thread["id"] = connection.connection.connection_id
+            payment_waiting.set()
+        return execute(sql, params, many, context)
+
+    def pause_points(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if "FROM `referrals_referralaccount`" in sql and "FOR UPDATE" in sql:
+            ledger_held.set()
+            assert release_ledger.wait(WAIT)
+        return result
+
+    def seed_orders():
+        return [
+            StoreOrder.objects.get(
+                pk=_managed_payment_order(order_actor, buyer, store_product, workflow_version=1)
+            )
+            for _ in range(2)
+        ]
+
+    if not eligible:
+        orders = seed_orders()
+    real_lookup = store_orders.lock_store_referral_referrer
+    key = uuid4()
+
+    def first_payment_lookup(order, **kwargs):
+        found = real_lookup(order, **kwargs)
+        if not first_lookup.is_set():
+            assert found is None and order.payment_received_at is None
+            first_lookup.set()
+            assert referral_committed.wait(WAIT)
+            if contended:
+                assert ledger_held.wait(WAIT)
+        return found
+
+    def record_with_commit_barrier():
+        with transaction.atomic():
+            result = record()
+            payment_written.set()
+            assert commit_payment.wait(WAIT)
+            return result
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assignment = pool.submit(_mysql_worker, assign)
+        try:
+            assert inserted.wait(WAIT)
+            if eligible:
+                orders = seed_orders()
+            first, second = orders
+            assert not Referral.objects.filter(referee=buyer).exists()
+            record = partial(
+                record_store_payment, order_id=first.pk, actor=order_actor, idempotency_key=key
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(store_orders, "lock_store_referral_referrer", first_payment_lookup)
+                payment = pool.submit(_mysql_worker, record_with_commit_barrier, observe_payment)
+                assert first_lookup.wait(WAIT)
+                assert not Referral.objects.filter(referee=buyer).exists()
+                commit_referral.set()
+                referral = assignment.result(timeout=WAIT)
+                assert referral.store_rewards_eligible
+                assert all((referral.created_at < order.created_at) == eligible for order in orders)
+                if contended:
+                    adjust = partial(
+                        admin.post,
+                        f"/api/v1/admin/users/{order_actor.pk}/points",
+                        {"direction": "credit", "amount": 25, "message": "Protected adjustment"},
+                        format="json",
+                    )
+                    points = pool.submit(_mysql_worker, adjust, pause_points)
+                    assert payment_waiting.wait(WAIT)
+                    _await_database(
+                        lambda: _executing(
+                            payment_thread["id"],
+                            "referrals_referralaccount",
+                            "SELECT%FROM `{table}`%FOR UPDATE",
+                        ),
+                        "legacy payment must wait for the contended referral ledger row",
+                    )
+                    release_ledger.set()
+                    response = points.result(timeout=WAIT)
+                    assert response.status_code == 409
+                    assert response.data["errors"][0]["code"] == "account_target_protected"
+                assert payment_written.wait(WAIT)
+                first.refresh_from_db()
+                assert first.payment_status == "unconfirmed" and first.payment_received_at is None
+                assert not first.actions.filter(action="record_payment").exists()
+                assert not StoreReferralReward.objects.exists()
+                assert not PointTransaction.objects.exists()
+                commit_payment.set()
+                paid = payment.result(timeout=WAIT)
+        finally:
+            commit_referral.set()
+            release_ledger.set()
+            commit_payment.set()
+
+    assert paid.status == "delivered" and paid.payment_status == "received"
+    assert paid.payment_received_by_id == order_actor.pk
+    assert paid.payment_received_at > referral.created_at
+    if eligible:
+        reward = StoreReferralReward.objects.get(order=first, referral=referral)
+        assert reward.milestone == 100
+        assert reward.completed_at == paid.payment_received_at
+    else:
+        assert not StoreReferralReward.objects.filter(order=first).exists()
+    assert record().payment_received_at == paid.payment_received_at
+    assert first.actions.filter(action="record_payment").count() == 1
+
+    paid_second = record_store_payment(
+        order_id=second.pk, actor=order_actor, idempotency_key=uuid4()
+    )
+    assert paid_second.payment_received_at > paid.payment_received_at
+    expected = [(first.pk, 100), (second.pk, 50)] if eligible else []
+    assert (
+        list(
+            StoreReferralReward.objects.order_by("completed_at").values_list(
+                "order_id", "milestone"
+            )
+        )
+        == expected
+    )
+    assert PointTransaction.objects.count() == len(expected)
+    assert point_balance(order_actor) == (150 if eligible else 0)
+    assert StoreStockMovement.objects.filter(kind="sale").count() == 2
+    assert StoreStockAllocation.objects.count() == 2
 
 
 @pytest.mark.parametrize("workflow_version", [1, 2], ids=["legacy", "v2"])

@@ -7,7 +7,7 @@ import pytest
 from django.db import connection
 from django.utils import timezone
 
-from commerce.models import StoreOrder, StoreOrderLine, StoreOrderStatus
+from commerce.models import StoreOrder, StoreOrderLine, StoreOrderStatus, StorePaymentStatus
 from commerce.store_orders import deliver_store_order, record_store_payment
 from identity.models import AccountStatus, User
 from referrals.models import PointTransaction
@@ -118,8 +118,9 @@ def test_only_cash_goods_count(order_factory, referral_pair, cash, quota, want):
         (50, 60, 1, 100),
     ],
 )
+@pytest.mark.parametrize("payment_first", [True, False], ids=["delivery-last", "receipt-last"])
 def test_deadlines_are_inclusive(
-    order_factory, referral_pair, monkeypatch, milestone, days, extra, want
+    order_factory, referral_pair, monkeypatch, milestone, days, extra, want, payment_first
 ):
     referrer, _, referral = referral_pair
     if milestone == 50:
@@ -127,7 +128,7 @@ def test_deadlines_are_inclusive(
     order = order_factory()
     finish = referral.created_at + timedelta(days=days, microseconds=extra)
     monkeypatch.setattr(timezone, "now", lambda: finish)
-    complete(order, referrer)
+    complete(order, referrer, payment_first=payment_first)
     assert point_balance(referrer) == want
 
 
@@ -196,7 +197,10 @@ def test_inactive_accounts_do_not_earn_points(order_factory, referral_pair, targ
         "disabled",
     ],
 )
-def test_legacy_and_unqualified_relations_are_skipped(order_factory, referral_pair, settings, case):
+@pytest.mark.parametrize("payment_first", [True, False], ids=["delivery-last", "receipt-last"])
+def test_legacy_and_unqualified_relations_are_skipped(
+    order_factory, referral_pair, settings, case, payment_first
+):
     from referrals.models import Referral
     from referrals.services import create_point_transaction
 
@@ -219,7 +223,7 @@ def test_legacy_and_unqualified_relations_are_skipped(order_factory, referral_pa
         StoreOrder.objects.filter(pk=order.pk).update(referral_rewards_eligible=False)
     elif case == "disabled":
         settings.STORE_REFERRAL_REWARDS_ENABLED = False
-    complete(order, referrer)
+    complete(order, referrer, payment_first=payment_first)
     assert point_balance(referrer) == 37
     old.refresh_from_db()
     assert old.message == "Legacy manual reward"
@@ -269,6 +273,47 @@ def test_ledger_failure_rolls_back_completion_and_reward(
     assert StoreReferralReward.objects.get(order=order).milestone == 100
     assert StoreOrderAction.objects.filter(order=order, action=completion_action).count() == 1
     assert point_balance(referral_pair[0]) == 100
+
+
+@pytest.mark.django_db
+def test_legacy_payment_action_failure_rolls_back_payment_and_reward(
+    order_factory, referral_pair, monkeypatch
+):
+    from commerce import store_orders
+    from referrals.models import StoreReferralReward
+
+    actor = referral_pair[0]
+    order = order_factory()
+    deliver_store_order(order_id=order.pk, actor=actor, idempotency_key=uuid.uuid4())
+    original = store_orders._record_action
+    key = uuid.uuid4()
+
+    def fail_after_action(order, action, *args, **kwargs):
+        original(order, action, *args, **kwargs)
+        assert order.payment_received_at is not None
+        assert order.actions.filter(action="record_payment").exists()
+        assert StoreReferralReward.objects.get(order=order).milestone == 100
+        assert point_balance(actor) == 100
+        raise RuntimeError("injected payment action failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_orders, "_record_action", fail_after_action)
+        with pytest.raises(RuntimeError, match="injected payment action failure"):
+            record_store_payment(order_id=order.pk, actor=actor, idempotency_key=key)
+    order.refresh_from_db()
+    assert order.status == StoreOrderStatus.DELIVERED
+    assert order.payment_status == StorePaymentStatus.UNCONFIRMED
+    assert order.payment_received_at is None and order.payment_received_by_id is None
+    assert not order.actions.filter(action="record_payment").exists()
+    assert not StoreReferralReward.objects.exists()
+    assert not PointTransaction.objects.exists()
+
+    paid = record_store_payment(order_id=order.pk, actor=actor, idempotency_key=key)
+    replay = record_store_payment(order_id=order.pk, actor=actor, idempotency_key=key)
+    assert paid.payment_received_at == replay.payment_received_at
+    assert replay.actions.filter(action="record_payment").count() == 1
+    assert StoreReferralReward.objects.get(order=order).milestone == 100
+    assert point_balance(actor) == 100
 
 
 @pytest.mark.django_db

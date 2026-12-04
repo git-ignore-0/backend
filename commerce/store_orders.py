@@ -2323,16 +2323,7 @@ def _record_locked_store_payment(order, *, actor, idempotency_key, fingerprint, 
         )
         return order
     completes_order = order.status == StoreOrderStatus.DELIVERED
-    locked_referral = None
-    if completes_order:
-        locked_referral = lock_store_referral_referrer(order)
-        user_ids = {actor.pk} if actor else set()
-        if locked_referral:
-            user_ids.add(locked_referral.referrer_id)
-        # Identity writers take the same User rows in UUID order.
-        for user_id in sorted(user_ids):
-            lock_user_for_shared_read(user_id)
-    order.payment_received_at = order.payment_received_at or timezone.now()
+    locked_referral = lock_store_referral_referrer(order) if completes_order else None
     order.payment_received_by = actor
     order.payment_status = (
         StorePaymentStatus.REFUND_REQUIRED
@@ -2347,6 +2338,20 @@ def _record_locked_store_payment(order, *, actor, idempotency_key, fingerprint, 
         order.expires_at = None
     if note.strip():
         order.reconciliation_note = note.strip()
+    if completes_order:
+        # A referral may have committed since the pre-payment read. Begin reward
+        # evaluation with that final lookup, before locking Users or writing FKs.
+        if locked_referral is None:
+            locked_referral = lock_store_referral_referrer(order)
+        user_ids = {actor.pk} if actor else set()
+        if locked_referral:
+            user_ids.add(locked_referral.referrer_id)
+        # Identity writers take the same User rows in UUID order.
+        for user_id in sorted(user_ids):
+            lock_user_for_shared_read(user_id)
+    order.payment_received_at = order.payment_received_at or timezone.now()
+    if completes_order:
+        evaluate_locked_store_referral_reward(order, locked_referral=locked_referral)
     order.save(
         update_fields=[
             "payment_received_at",
@@ -2366,8 +2371,6 @@ def _record_locked_store_payment(order, *, actor, idempotency_key, fingerprint, 
         actor,
         context={"note": note.strip(), "amount_vnd": order.total_vnd},
     )
-    if completes_order:
-        evaluate_locked_store_referral_reward(order, locked_referral=locked_referral)
     return order
 
 

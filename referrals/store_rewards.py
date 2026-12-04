@@ -67,8 +67,8 @@ def evaluate_locked_store_referral_reward(
 ):
     """Evaluate while the caller owns the Order lock in the completion transaction.
 
-    Legacy payment passes its pre-payment lookup, including an absent referral,
-    so evaluation never has to acquire a new ledger lock after writing User FKs.
+    Legacy payment resolves the referral before User locks and FKs, then passes
+    that result, including an absent referral, with the in-memory paid state.
     """
     if (
         order.status != StoreOrderStatus.DELIVERED
