@@ -321,9 +321,7 @@ def test_linked_product_category_filters_before_pagination(farm_admin_api):
 
 @pytest.mark.parametrize("category_id", ["not-a-uuid", "", "123"])
 def test_linked_products_reject_invalid_category_id(farm_admin_api, category_id):
-    response = farm_admin_api.get(
-        f"{farm_url(make_farm())}/products", {"category_id": category_id}
-    )
+    response = farm_admin_api.get(f"{farm_url(make_farm())}/products", {"category_id": category_id})
     assert response.status_code == 400
     assert "category_id" in response.json()
 
