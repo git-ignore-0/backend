@@ -55,7 +55,7 @@ def lock_store_referral_referrer(order, *, nowait_for_user_id=None):
 
 
 @transaction.atomic
-def evaluate_store_referral_reward(*, order_id):
+def evaluate_store_referral_reward(*, order_id, nowait_for_user_id=None):
     # Re-lock for safe direct calls; commerce already owns this lock.
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
     if (
@@ -71,7 +71,7 @@ def evaluate_store_referral_reward(*, order_id):
             order.referral_rewards_eligible = False
             order.save(update_fields=["referral_rewards_eligible"])
         return None
-    referral = lock_store_referral_referrer(order)
+    referral = lock_store_referral_referrer(order, nowait_for_user_id=nowait_for_user_id)
     if referral is None:
         return None
     existing = StoreReferralReward.objects.filter(order=order).first()

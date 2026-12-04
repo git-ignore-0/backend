@@ -35,6 +35,7 @@ from content.creation_receipts import (
     find_creation_receipt,
 )
 from content.models import AdminCreationReceipt
+from farms.models import Farm
 from identity.models import User
 
 CREATION_ACTION = AdminCreationReceipt.Action.STORE_ORDER
@@ -108,6 +109,16 @@ def _order_preview(quote, intent):
     unified = "ordered_at" in intent
     locale = intent["locale"] if unified or intent.get("include_line_snapshot") else None
     inventory = quote["inventory"]
+    farm_names = {}
+    if unified and inventory is not None:
+        candidate_ids = {
+            farm_id for farms in inventory.farms_by_product.values() for farm_id in farms
+        }
+        farm_names = dict(
+            Farm.objects.filter(pk__in=candidate_ids, is_active=True).values_list(
+                "pk", "name_vi" if locale == "vi" else "name_en"
+            )
+        )
     lines = []
     for _, item, product, _, _, subtotal, _ in quote["line_values"]:
         line = _preview_line(
@@ -116,7 +127,9 @@ def _order_preview(quote, intent):
             locale,
             _store_unit_price(item, product),
             subtotal,
-            inventory_wire_quantity(inventory.maximum(product.pk)) if inventory else None,
+            inventory_wire_quantity(inventory.maximum(product.pk))
+            if not unified and inventory is not None
+            else None,
         )
         if unified:
             farm_id = item.get("farm_id") or quote["assignments"].get(product.pk)
@@ -129,15 +142,29 @@ def _order_preview(quote, intent):
                 [
                     {
                         "farm_id": str(candidate),
+                        "farm_name": farm_names[candidate],
                         "available_quantity": inventory_wire_quantity(
                             inventory.remaining(product.pk, candidate)
                         ),
                     }
                     for candidate in inventory.farms_by_product.get(product.pk, ())
+                    if candidate in farm_names
                 ]
                 if inventory is not None
                 else []
             )
+            if inventory is not None and farm_id not in farm_names:
+                if "farm_id" in item:
+                    raise StoreOrderError(
+                        "store_stock_changed",
+                        context={"product_id": str(product.pk), "available_quantity": 0},
+                    )
+                line["farm_id"] = None
+            if inventory is not None:
+                line["available_quantity"] = max(
+                    (candidate["available_quantity"] for candidate in line["source_candidates"]),
+                    default=0,
+                )
         lines.append(line)
     preview = _preview(quote, lines)
     if unified:

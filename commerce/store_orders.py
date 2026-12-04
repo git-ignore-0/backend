@@ -422,7 +422,7 @@ def _lock_checkout_identity(user, *, actor=None):
         lock_user_for_shared_read(account_id)
 
 
-def validate_store_sale_line(item, product, *, managed=True, legacy_historical=False):
+def validate_store_sale_line(item, product, *, managed=True):
     requested_mode = item.get("sale_mode")
     require_weight_contract(product.sale_mode, 1 if requested_mode is None else 2)
     if requested_mode is not None and requested_mode != product.sale_mode:
@@ -438,7 +438,7 @@ def validate_store_sale_line(item, product, *, managed=True, legacy_historical=F
                 "store_quota_unavailable", context={"product_id": str(product.pk)}
             )
     minimum, maximum = purchase_quantity_bounds(product)
-    if legacy_historical:
+    if not managed:
         minimum = 1
     quantity = item["quantity"]
     if type(quantity) is not int or not minimum <= quantity <= maximum:
@@ -649,9 +649,7 @@ def calculate_store_quote(
     inventory = None
     assignments = {}
     for item in requested:
-        validate_store_sale_line(
-            item, products[item["product_id"]], managed=managed, legacy_historical=legacy_historical
-        )
+        validate_store_sale_line(item, products[item["product_id"]], managed=managed)
     if managed and not (lock and unified):
         inventory = inventory_capacity(products, now=timezone.now())
         assignments = _check_checkout_stock(requested, products, inventory, check_expected)
@@ -929,13 +927,13 @@ def _create_store_checkout(
             StoreOrderStatus.PENDING_DELIVERY,
             StoreOrderStatus.DELIVERED,
         }
-        settings_rows = MembershipPaymentSettings.objects.filter(key="default")
+        settings_rows = MembershipPaymentSettings.objects
         # Already-paid orders may keep a coherent bank snapshot from one read.
         # Holding the settings mutex through referral completion would reverse
         # the User -> settings order used by manual Membership assignment.
         if needs_payment:
             settings_rows = settings_rows.select_for_update()
-        payment = settings_rows.first()
+        payment = settings_rows.filter(key="default").first()
         if payment is None or not payment.direct_transfer_enabled:
             if needs_payment:
                 raise StoreOrderError("store_payment_unavailable")
@@ -2430,10 +2428,8 @@ def _deliver_locked_store_order(
 ):
     if order.status != StoreOrderStatus.PENDING_DELIVERY:
         raise StoreOrderError("store_order_state_conflict")
-    if nowait_for_actor:
-        lock_store_referral_referrer(order, nowait_for_user_id=actor.pk)
-    else:
-        lock_store_referral_referrer(order)
+    referral_lock = {"nowait_for_user_id": actor.pk} if nowait_for_actor else {}
+    lock_store_referral_referrer(order, **referral_lock)
     from memberships.models import CSASelection
 
     CSASelection.objects.filter(order=order).update(state="delivered")
@@ -2442,7 +2438,9 @@ def _deliver_locked_store_order(
     order.delivered_by = actor
     order.save(update_fields=["status", "delivered_at", "delivered_by", "updated_at"])
     _record_action(order, "deliver", idempotency_key, fingerprint, actor)
-    evaluate_store_referral_reward(order_id=order.pk)
+    # A referral can commit between the lock above and reward evaluation under
+    # READ COMMITTED. Both lookups must use the same lock policy.
+    evaluate_store_referral_reward(order_id=order.pk, **referral_lock)
     return order
 
 

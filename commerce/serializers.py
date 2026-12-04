@@ -24,6 +24,8 @@ from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 MAX_POSITIVE_INTEGER = 2_147_483_647
 MAX_POSITIVE_BIG_INTEGER = 9_223_372_036_854_775_807
 ADMIN_ORDER_KINDS = ("new", "historical")
+# MySQL DATE and DATETIME require year 1000 or later in the supported range.
+MIN_STORE_DATE_YEAR = 1000
 
 
 class StrictBooleanField(serializers.BooleanField):
@@ -427,7 +429,10 @@ class StoreOrderedAtField(serializers.DateTimeField):
                 else None
             )
             if parsed is not None and parsed.utcoffset() is not None:
-                return parsed.astimezone(UTC)
+                normalized = parsed.astimezone(UTC)
+                if normalized.year < MIN_STORE_DATE_YEAR:
+                    raise serializers.ValidationError("The UTC year must be at least 1000.")
+                return normalized
         except (ValueError, OverflowError):
             pass
         raise serializers.ValidationError("Provide an ISO 8601 date and time with a UTC offset.")
@@ -473,6 +478,11 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
     shipping_fee_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
+
+    def validate_delivery_date(self, value):
+        if value.year < MIN_STORE_DATE_YEAR:
+            raise serializers.ValidationError("The year must be at least 1000.")
+        return value
 
     def validate(self, attrs):
         if ("buyer_user_id" in attrs) == ("guest" in attrs):
