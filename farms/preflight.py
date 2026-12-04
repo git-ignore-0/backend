@@ -8,7 +8,6 @@ from django.db.models import Exists, F, OuterRef, Q, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 
-from commerce.inventory import store_order_has_live_hold_deadline
 from farms.migrations._lifecycle_preflight import (
     STORE_WAITING,
     TERMINAL,
@@ -26,34 +25,23 @@ from farms.migrations._lifecycle_preflight import (
 def _check_demand(
     line, reservation, quota_reservation, selection, selection_line, hold, quota_hold, *, now
 ):
-    order_fields = {
-        field.name for field in line.model._meta.get_field("order").related_model._meta.fields
-    }
-    has_receipt = "admin_creation_receipt" in order_fields
-    deadline_present = Q(line__order__expires_at__isnull=False)
-    line_live = Q(order__expires_at__gt=now)
-    reservation_live = Q(line__order__expires_at__gt=now)
-    if has_receipt:
-        deadline_present |= Q(line__order__admin_creation_receipt__isnull=False)
-        line_live = store_order_has_live_hold_deadline(now=now, prefix="order__")
-        reservation_live = store_order_has_live_hold_deadline(now=now)
     _reject(
         reservation.exclude(product_id=F("line__product_id"), quantity=F("line__quantity")),
         "store_reservation_scope_or_quantity",
     )
     _reject(
         reservation.filter(released_at__isnull=True).exclude(
-            deadline_present,
             line__order__status__in=STORE_WAITING,
             line__order__approved_at__isnull=True,
+            line__order__expires_at__isnull=False,
             line__order__csa_selection__isnull=True,
         ),
         "store_unreleased_reservation_state",
     )
     current_store_lines = line.filter(
-        line_live,
         order__status__in=STORE_WAITING,
         order__approved_at__isnull=True,
+        order__expires_at__gt=now,
         order__csa_selection__isnull=True,
     )
     _reject(
@@ -171,9 +159,9 @@ def _check_demand(
     )
     return (
         reservation.filter(
-            reservation_live,
             released_at__isnull=True,
             line__order__status__in=STORE_WAITING,
+            line__order__expires_at__gt=now,
         ),
         hold.filter(selection__in=effective_selections),
     )

@@ -3,7 +3,6 @@ import uuid
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
-from django.utils import timezone
 
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.sale_quantity import STORE_CHECKOUT_MAX_QUANTITY as STORE_CHECKOUT_MAX_QUANTITY
@@ -287,8 +286,6 @@ class StoreOrder(models.Model):
         "content.AdminCreationReceipt", null=True, editable=False, on_delete=models.PROTECT
     )
     is_historical = models.BooleanField(default=False, editable=False)
-    inventory_managed = models.BooleanField(default=True, editable=False)
-    ordered_at = models.DateTimeField(default=timezone.now, editable=False)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
     phone_e164_snapshot = models.CharField(max_length=16)

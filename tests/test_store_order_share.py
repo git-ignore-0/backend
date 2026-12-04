@@ -367,11 +367,6 @@ def test_csa_share_reuses_public_projection_and_reselection_expiry(admin, contex
         selection_id=selected.pk, actor=context[0], deadline=deadline, now=round_.closes_at
     )
     selected.refresh_from_db()
-    orders_url = "/api/v1/admin/store-orders"
-    non_admin = admin.get(orders_url, {"source": "non_admin"})
-    assert non_admin.data["meta"]["total"] == 1
-    assert non_admin.data["data"][0]["id"] == str(selected.order_id)
-    assert admin.get(orders_url, {"source": "admin"}).data["meta"]["total"] == 0
     token = share(admin, selected.order_id)
     monkeypatch.setattr(timezone, "now", lambda: deadline)
     response = use_share(LOOKUP, token)
@@ -396,8 +391,7 @@ def test_share_lookup_and_report_use_existing_trusted_ip_throttle():
 def test_share_migration_preserves_existing_orders(admin, checkout):
     order_id = checkout["id"]
     before = StoreOrder.objects.values().get(pk=order_id)
-    for field in ("share_token", "ordered_at", "inventory_managed"):
-        before.pop(field)
+    before.pop("share_token")
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     previous = [("commerce", "0019_product_sale_mode")]
@@ -406,12 +400,7 @@ def test_share_migration_preserves_existing_orders(admin, checkout):
         old_order = executor.loader.project_state(previous).apps.get_model("commerce", "StoreOrder")
         assert old_order.objects.values().get(pk=order_id) == before
         MigrationExecutor(connection).migrate(latest)
-        assert StoreOrder.objects.values().get(pk=order_id) == {
-            **before,
-            "share_token": None,
-            "inventory_managed": True,
-            "ordered_at": before["created_at"],
-        }
+        assert StoreOrder.objects.values().get(pk=order_id) == {**before, "share_token": None}
         result = use_share(LOOKUP, share(admin, order_id))
         assert result.status_code == 200
         assert result.json()["data"]["reference_code"] == checkout["reference_code"]

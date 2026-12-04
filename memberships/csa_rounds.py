@@ -447,12 +447,12 @@ def reserved_stock(product_ids, *, exclude_selection=None, now=None):
     )
 
 
-def reserved_quota(quota_ids, *, exclude_selection=None, now=None):
+def reserved_quota(quota_ids, *, exclude_selection=None):
     from memberships.models import CSAQuotaHold
 
     rows = list(
         CSAQuotaHold.objects.filter(
-            selection__in=active_stock_holds(exclude_selection=exclude_selection, now=now),
+            selection__in=active_stock_holds(exclude_selection=exclude_selection),
             selection__state__in=["selecting", "reselecting"],
             cycle_quota_id__in=quota_ids,
         ).values("selection__current_usage_id", "cycle_quota_id", "units")
@@ -555,11 +555,16 @@ def _quota_candidates(membership, selection, group_ids, *, lock=True):
     extra = list(extra)
     extra_ids = [q.pk for q in extra]
     other_csa = reserved_quota(extra_ids, exclude_selection=selection)
-    from commerce.inventory import effective_store_quota_reservations
+    from commerce.models import StoreQuotaReservation
 
     store = dict(
-        effective_store_quota_reservations(now=timezone.now())
-        .filter(cycle_quota_id__in=extra_ids)
+        StoreQuotaReservation.objects.filter(
+            cycle_quota_id__in=extra_ids,
+            released_at__isnull=True,
+            consumed_at__isnull=True,
+            line__order__status__in=["payment_pending", "pending_review", "payment_review"],
+            line__order__expires_at__gt=timezone.now(),
+        )
         .values("cycle_quota_id")
         .annotate(total=Sum("units"))
         .values_list("cycle_quota_id", "total")

@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, timedelta
 from decimal import Decimal
 from threading import Barrier
-from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import Group
@@ -22,8 +21,7 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockReservation,
 )
-from commerce.store_orders import StoreOrderError, cancel_store_order
-from content.models import AdminCreationReceipt
+from commerce.store_orders import StoreOrderError
 from farms.models import FarmProductStockBatch
 from identity.models import AccountStatus, User
 from memberships import csa_rounds as service
@@ -76,97 +74,6 @@ def save(context, quantity=2, **kwargs):
         lines=[{"product_id": product.pk, "quantity": quantity}],
         **kwargs,
     )
-
-
-def test_store_quota_release_preserves_only_other_effective_holds(context):
-    buyer, product, membership, _, now = context
-    selection = save(context, quantity=1)
-    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
-    quota.cycle.start_date -= timedelta(days=1)
-    quota.cycle.end_date = timezone.localdate(now)
-    quota.cycle.save(update_fields=["start_date", "end_date"])
-    later = now + timedelta(hours=1)
-
-    def hold(units, *, expires_at=later, admin=False, released_at=None, consumed_at=None):
-        key = uuid4()
-        order_id = uuid4()
-        receipt = (
-            AdminCreationReceipt.objects.create(
-                action="create_store_order",
-                key=key,
-                request_fingerprint="0" * 64,
-                resource_id=order_id,
-            )
-            if admin
-            else None
-        )
-        order = StoreOrder.objects.create(
-            id=order_id,
-            buyer_user=buyer,
-            admin_creation_receipt=receipt,
-            reference_code=f"QUOTA-{key.hex[:12]}",
-            create_idempotency_key=key,
-            request_fingerprint="1" * 64,
-            workflow_version=2,
-            status="pending_review",
-            expires_at=expires_at,
-            locale="vi",
-            delivery_date=timezone.localdate(now),
-            payment_status="not_required",
-            subtotal_vnd=0,
-            shipping_fee_vnd=0,
-            total_vnd=0,
-        )
-        line = StoreOrderLine.objects.create(
-            order=order,
-            product=product,
-            position=0,
-            quantity=1,
-            sku_snapshot=product.sku,
-            name_snapshot="Tomato",
-            unit_size_snapshot=1,
-            unit_label_snapshot="kg",
-            unit_price_vnd_snapshot=45_000,
-            cash_quantity=0,
-            cash_subtotal_vnd=0,
-            quota_group_id=product.csa_quota_group_id,
-            quota_quantity=1,
-            quota_cost_snapshot=units,
-            quota_units=units,
-        )
-        return StoreQuotaReservation.objects.create(
-            line=line,
-            cycle_quota=quota,
-            units=units,
-            released_at=released_at,
-            consumed_at=consumed_at,
-        )
-
-    current = hold(Decimal("0.25"))
-    admin_hold = hold(Decimal("0.75"), admin=True, expires_at=None)
-    expired = hold(Decimal("0.60"), expires_at=now - timedelta(minutes=1))
-    released = hold(Decimal("0.50"), released_at=now - timedelta(minutes=1))
-    consumed = hold(Decimal("0.45"), consumed_at=now - timedelta(minutes=1))
-    key = uuid4()
-    for _ in range(2):
-        order = cancel_store_order(
-            order_id=current.line.order_id,
-            actor=buyer,
-            idempotency_key=key,
-            reason="Release only this order",
-        )
-        quota.refresh_from_db()
-        assert order.status == "cancelled" and order.actions.filter(action="cancel").count() == 1
-        assert quota.remaining_units == Decimal("1.75")
-        assert quota.expired_units == Decimal("2.25")
-    original = [admin_hold, expired, released, consumed]
-    saved = StoreQuotaReservation.objects.in_bulk([item.pk for item in original])
-    assert [(saved[item.pk].released_at, saved[item.pk].consumed_at) for item in original] == [
-        (item.released_at, item.consumed_at) for item in original
-    ]
-    current.refresh_from_db()
-    assert current.released_at == now
-    assert selection.quota_holds.get(cycle_quota=quota).units == 1
 
 
 def test_first_selection_reads_fresh_account_contact_and_edits_keep_snapshot(context):

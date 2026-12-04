@@ -8,7 +8,7 @@ from uuid import UUID
 from django.db.models import Case, Count, DateField, F, IntegerField, Min, Q, Sum, Value, When
 from django.utils import timezone
 
-from commerce.models import StoreOrderStatus, StoreQuotaReservation, StoreStockReservation
+from commerce.models import StoreOrderStatus, StoreStockReservation
 from farms.models import FarmProductStockBatch
 from farms.stock import batch_net_sold, batch_remaining_units, current_stock_batch_q
 
@@ -33,29 +33,13 @@ def active_stock_batches(*, now=None):
     )
 
 
-def store_order_has_live_hold_deadline(*, now, prefix="line__order__"):
-    return Q(**{f"{prefix}admin_creation_receipt__isnull": False}) | Q(
-        **{f"{prefix}expires_at__gt": now}
-    )
-
-
 def effective_store_stock_reservations(*, now):
     # The CSA selection owns stock for its linked order, including during reselection.
     return StoreStockReservation.objects.filter(
-        store_order_has_live_hold_deadline(now=now),
         released_at__isnull=True,
         line__order__status__in=WAITING_STATES,
-        line__order__inventory_managed=True,
+        line__order__expires_at__gt=now,
         line__order__csa_selection__isnull=True,
-    )
-
-
-def effective_store_quota_reservations(*, now):
-    return StoreQuotaReservation.objects.filter(
-        store_order_has_live_hold_deadline(now=now),
-        released_at__isnull=True,
-        consumed_at__isnull=True,
-        line__order__status__in=WAITING_STATES,
     )
 
 
