@@ -433,7 +433,7 @@ def convert(client, product):
     target = "weight" if product.sale_mode == "unit" else "unit"
     return client.patch(
         f"/api/v1/admin/store-products/{product.pk}",
-        conversion_payload(target),
+        conversion_payload(target, version=product.version),
         format="json",
         **CONTRACT_V2,
     )
@@ -752,8 +752,13 @@ def commit_during_read(operation):
 
 @pytest.mark.parametrize(
     ("initial_mode", "endpoint", "headers"),
-    [("unit", "detail", CONTRACT_V2), ("weight", "list", CONTRACT_V2), ("unit", "detail", {})],
-    ids=["detail-weight", "list-unit", "legacy-detail"],
+    [
+        ("unit", "detail", CONTRACT_V2),
+        ("weight", "list", CONTRACT_V2),
+        ("unit", "detail", {}),
+        ("unit", "list", {}),
+    ],
+    ids=["detail-weight", "list-unit", "legacy-detail", "legacy-list"],
 )
 def test_mysql_catalog_rereads_converted_product_before_returning_stock(
     monkeypatch, conversion_source, farm_admin_api, initial_mode, endpoint, headers
@@ -778,7 +783,12 @@ def test_mysql_catalog_rereads_converted_product_before_returning_stock(
     response = APIClient().get(url, {"locale": "vi"}, **headers)
     assert changed
     if not headers:
-        assert response.status_code == 404, response.data
+        if endpoint == "detail":
+            assert response.status_code == 404, response.data
+        else:
+            assert response.status_code == 200, response.data
+            assert response.data["data"] == []
+            assert response.data["meta"]["total"] == 0
         return
     assert response.status_code == 200, response.data
     data = response.data["data"]
@@ -842,3 +852,87 @@ def test_mysql_farm_batch_page_rechecks_source_and_compatibility_after_conversio
     assert (row["unit_size"], row["unit_label_vi"], row["unit_label_en"]) == ("1.000", "kg", "kg")
     assert row["source_version"] == old_version + 2
     assert row["quantity_units"] == 1_250
+
+
+def test_mysql_admin_product_list_recounts_after_conversion_changes_csa_filter(
+    monkeypatch, conversion_source, farm_admin_api
+):
+    source = conversion_source
+    set_conversion_initial_mode(source, "weight")
+    product = source.product
+    group = make_quota_group()
+    read_capacity = public_catalog.inventory_capacity
+    changed = False
+
+    def convert_to_csa():
+        response = farm_admin_api.patch(
+            f"/api/v1/admin/store-products/{product.pk}",
+            {
+                **conversion_payload("unit", version=product.version),
+                "csa_quota_group_id": str(group.pk),
+                "csa_quota_cost": 1,
+            },
+            format="json",
+            **CONTRACT_V2,
+        )
+        assert response.status_code == 200, response.data
+
+    def capacity(*args, **kwargs):
+        nonlocal changed
+        if not changed:
+            changed = True
+            commit_during_read(convert_to_csa)
+        return read_capacity(*args, **kwargs)
+
+    monkeypatch.setattr(public_catalog, "inventory_capacity", capacity)
+    reader = APIClient()
+    reader.credentials(**farm_admin_api._credentials)
+    response = reader.get(
+        "/api/v1/admin/store-products",
+        {"order_kind": "new", "csa_eligible": "false"},
+        **CONTRACT_V2,
+    )
+
+    assert changed
+    assert response.status_code == 200, response.data
+    assert response.data["data"] == []
+    assert response.data["meta"] == {"page": 1, "page_size": 30, "total": 0}
+
+
+@pytest.mark.parametrize("endpoint", ["catalog", "farm"])
+def test_mysql_catalog_and_farm_reject_a_second_revision_change(
+    monkeypatch, conversion_source, farm_admin_api, endpoint
+):
+    source = conversion_source
+    conversions = []
+
+    def change_sale_mode():
+        source.refresh_from_db()
+        response = convert(farm_admin_api, source.product)
+        assert response.status_code == 200, response.data
+        conversions.append(response.data["data"]["sale_mode"])
+
+    if endpoint == "catalog":
+        read_capacity = public_catalog.inventory_capacity
+
+        def capacity(*args, **kwargs):
+            commit_during_read(change_sale_mode)
+            return read_capacity(*args, **kwargs)
+
+        monkeypatch.setattr(public_catalog, "inventory_capacity", capacity)
+        response = APIClient().get("/api/v1/public/store-products", {"locale": "vi"}, **CONTRACT_V2)
+    else:
+        reader = APIClient()
+        reader.credentials(**farm_admin_api._credentials)
+
+        def change_before_batch_count(execute, sql, params, many, context):
+            if "COUNT(" in sql and FarmProductStockBatch._meta.db_table in sql:
+                commit_during_read(change_sale_mode)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(change_before_batch_count):
+            response = reader.get(f"{source_url(source)}/batches", **CONTRACT_V2)
+
+    assert conversions == ["weight", "unit"]
+    assert response.status_code == 409, response.data
+    assert response.data["errors"][0]["code"] == "version_conflict"

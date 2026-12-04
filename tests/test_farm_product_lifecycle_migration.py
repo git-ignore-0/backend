@@ -26,6 +26,18 @@ COMPLETE = ("farms", "0007_farm_product_lifecycle_constraints")
 CLASSIFICATION = "farm.product.lifecycle_backfill"
 
 
+def restore_leaf_migrations(latest):
+    MigrationExecutor(connection).migrate(latest)
+    assert not MigrationExecutor(connection).migration_plan(latest)
+    with connection.cursor() as cursor:
+        columns = connection.introspection.get_table_description(
+            cursor, FarmProductStockBatch._meta.db_table
+        )
+    assert {field.column for field in FarmProductStockBatch._meta.concrete_fields} <= {
+        column.name for column in columns
+    }
+
+
 @pytest.fixture
 def historical_allocated_order(
     active_user, store_product, empty_user_csa_schema_reverse, monkeypatch
@@ -66,8 +78,10 @@ def historical_allocated_order(
         yield active_user, store_product, order, now, apps, selection
     finally:
         # Finish the historical Farm policy before crossing U03's one-way cutover.
-        MigrationExecutor(connection).migrate([COMPLETE])
-        MigrationExecutor(connection).migrate(latest)
+        try:
+            MigrationExecutor(connection).migrate([COMPLETE])
+        finally:
+            restore_leaf_migrations(latest)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -154,16 +168,26 @@ def test_lifecycle_cutover_and_reapply_preserve_archive_ledger_and_classificatio
         )
 
         MigrationExecutor(connection).migrate([EXPAND])
-        assert FarmProduct.objects.values_list("removed_at", "supply_generation").get(
+        ExpandedSource = executor.loader.project_state([EXPAND]).apps.get_model(
+            "farms", "FarmProduct"
+        )
+        assert ExpandedSource.objects.values_list("removed_at", "supply_generation").get(
             pk=disabled.pk
         ) == (None, 1)
         MigrationExecutor(connection).migrate([BACKFILL])
 
         def assert_cutover_data():
-            assert FarmProduct.objects.values_list(
+            cutover = (
+                MigrationExecutor(connection)
+                ._create_project_state(with_applied_migrations=True)
+                .apps
+            )
+            CutoverSource = cutover.get_model("farms", "FarmProduct")
+            CutoverBatch = cutover.get_model("farms", "FarmProductStockBatch")
+            assert CutoverSource.objects.values_list(
                 "is_active", "removed_at", "removed_by_id", "supply_generation", "version"
             ).get(pk=active.pk) == (True, None, None, 1, 1)
-            removed = FarmProduct.objects.get(pk=disabled.pk)
+            removed = CutoverSource.objects.get(pk=disabled.pk)
             assert (removed.is_active, removed.removed_at, removed.removed_by_id) == (
                 False,
                 now,
@@ -171,7 +195,7 @@ def test_lifecycle_cutover_and_reapply_preserve_archive_ledger_and_classificatio
             )
             assert (removed.supply_generation, removed.version) == (1, 1)
             assert removed.updated_at == disabled.updated_at
-            assert list(FarmProductStockBatch.objects.order_by("pk").values()) == [
+            assert list(CutoverBatch.objects.order_by("pk").values()) == [
                 {**batch, "supply_generation": 1} for batch in original_batches
             ]
             assert list(Archive.objects.values()) == original_archive
@@ -224,7 +248,7 @@ def test_lifecycle_rollback_blocks_after_source_has_real_transitions(
 ):
     settings.CONTENT_FRONTEND_REVALIDATE_URL = ""
     source = store_product.farm_offers.get()
-    old_batch = source.stock_batches.get()
+    old_batch_id = source.stock_batches.get().pk
     intent = {
         "farm_id": source.farm_id,
         "product_id": source.product_id,
@@ -244,15 +268,18 @@ def test_lifecycle_rollback_blocks_after_source_has_real_transitions(
     try:
         with pytest.raises(RuntimeError, match="roll forward|compatible backend"):
             executor.migrate([LEGACY])
-        assert COMPLETE in MigrationExecutor(connection).loader.applied_migrations
-        source.refresh_from_db()
+        failed_rollback = MigrationExecutor(connection)
+        assert COMPLETE in failed_rollback.loader.applied_migrations
+        historical = failed_rollback._create_project_state(with_applied_migrations=True).apps
+        Source = historical.get_model("farms", "FarmProduct")
+        Batch = historical.get_model("farms", "FarmProductStockBatch")
+        source = Source.objects.get(pk=source.pk)
         assert (source.version, source.supply_generation) == ((3, 2) if readded else (2, 1))
         assert source.is_active is readded
-        old_batch.refresh_from_db()
-        assert old_batch.supply_generation == 1
+        assert Batch.objects.get(pk=old_batch_id).supply_generation == 1
         assert list(ContentAuditLog.objects.order_by("pk").values()) == original_audit
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        restore_leaf_migrations(latest)
 
 
 @pytest.mark.django_db(transaction=True)

@@ -36,7 +36,8 @@ pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture
-def context(active_user, access_token, store_product, payment_settings, supported_area):
+def context(active_user, access_token, payment_settings, supported_area, request):
+    product = request.getfixturevalue(getattr(request, "param", "store_product"))
     active_user.login_phone_number = "0901234567"
     active_user.save(update_fields=["login_phone_number"])
     ShippingAddress.objects.create(
@@ -61,7 +62,7 @@ def context(active_user, access_token, store_product, payment_settings, supporte
     preview_input = {
         "delivery_date": timezone.localdate(),
         "coupon_code": voucher.code,
-        "lines": [{"product_id": str(store_product.pk), "quantity": 2, "use_quota": False}],
+        "lines": [{"product_id": str(product.pk), "quantity": 2, "use_quota": False}],
     }
     return client, voucher, preview_input
 
@@ -143,14 +144,18 @@ def test_checkout_rechecks_changed_voucher_before_writes(context, changes):
     assert not CouponUsage.objects.exists()
 
 
-@pytest.mark.parametrize("use_weight", [False, True], ids=["unit-v1", "weight-v2"])
+@pytest.mark.parametrize(
+    ("context", "use_weight"),
+    [("store_product", False), ("weight_product", True)],
+    indirect=["context"],
+    ids=["unit-v1", "weight-v2"],
+)
 def test_checkout_rejects_voucher_that_expires_during_payment_wait(
-    context, monkeypatch, request, use_weight
+    context, monkeypatch, use_weight
 ):
     client, voucher, body = context
     headers = {}
     if use_weight:
-        request.getfixturevalue("weight_product")
         body["lines"][0].update(sale_mode="weight", quantity=535)
         headers = WEIGHT_CONTRACT
 
@@ -337,6 +342,7 @@ def test_admin_store_preview_uses_owner_cart_and_keeps_csa_conditions_off_store(
     assert response.json()["errors"] == [{"code": "coupon_csa_conditions_not_allowed"}]
 
 
+@pytest.mark.parametrize("context", ["weight_product"], indirect=True)
 def test_legacy_admin_voucher_preview_of_weight_product_is_private(
     context, active_user, access_token, weight_product
 ):
