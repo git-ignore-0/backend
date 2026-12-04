@@ -1457,8 +1457,12 @@ def test_source_removal_returns_the_same_blocker_as_detail(
 def test_supply_list_does_not_evaluate_capability_queries_per_row(farm_admin_api):
     farm = Farm.objects.create(**farm_payload())
     other = Farm.objects.create(**farm_payload(name_en="Other farm"))
+    image = MediaAsset.objects.create(
+        file="products/supply.webp", original_name="supply.webp", width=120, height=80
+    )
     for index in range(20):
         product = make_product(f"SUPPLY-{index:02d}")
+        Product.objects.filter(pk=product.pk).update(primary_image=image)
         FarmProduct.objects.create(farm=farm, product=product)
         if index == 0:
             FarmProduct.objects.create(farm=other, product=product)
@@ -1470,6 +1474,7 @@ def test_supply_list_does_not_evaluate_capability_queries_per_row(farm_admin_api
             )
         assert response.status_code == 200
         assert len(response.json()["data"]) == expected_rows
+        assert all(row["primary_image"]["id"] == str(image.pk) for row in response.json()["data"])
         return sum(query["sql"].lstrip().upper().startswith("SELECT") for query in queries)
 
     assert selects(farm.pk, 20) == selects(other.pk, 1)

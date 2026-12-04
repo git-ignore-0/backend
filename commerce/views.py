@@ -11,6 +11,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from commerce.catalog_filters import product_category_filter
 from commerce.contract import COMMERCE_CONTRACT_HEADER, commerce_contract, require_weight_contract
 from commerce.models import (
     HISTORICAL_ORDER_PRODUCT_STATUSES,
@@ -148,11 +149,7 @@ class PublicStoreProductListView(APIView):
                 )
             ).distinct()
         if category_id := data.get("category_id"):
-            rows = rows.filter(
-                Q(category_id=category_id)
-                | Q(category__parent_id=category_id)
-                | Q(category__parent__parent_id=category_id)
-            )
+            rows = rows.filter(product_category_filter(category_id))
         if "csa_eligible" in data:
             eligible = Q(
                 sale_mode=SaleMode.UNIT,
@@ -599,12 +596,7 @@ class AdminProductViewSet(viewsets.ViewSet):
                 | Q(translations__short_description__icontains=search)
             ).distinct()
         if "category_id" in data:
-            category_id = data["category_id"]
-            rows = rows.filter(
-                Q(category_id=category_id)
-                | Q(category__parent_id=category_id)
-                | Q(category__parent__parent_id=category_id)
-            )
+            rows = rows.filter(product_category_filter(data["category_id"]))
         if "status" in data:
             rows = rows.filter(status=data["status"])
         if {"is_active", "is_published"} & data.keys():

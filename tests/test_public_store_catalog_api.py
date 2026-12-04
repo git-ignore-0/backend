@@ -393,6 +393,34 @@ def test_public_store_rejects_invalid_or_unbounded_queries(query):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
+def test_public_store_category_filter_keeps_only_the_selected_subtree(headers):
+    root = make_category("root")
+    branch = make_category("branch", parent=root)
+    leaf = make_category("leaf", parent=branch)
+    branch_leaf = make_category("branch-leaf", parent=branch)
+    sibling = make_category("sibling", parent=root)
+    outside = make_category("outside")
+    for category in (leaf, branch_leaf, sibling, outside):
+        make_product(f"{category.slug}-crop", category)
+    client = APIClient()
+
+    for category, expected_slugs in (
+        (root, {"leaf-crop", "branch-leaf-crop", "sibling-crop"}),
+        (branch, {"leaf-crop", "branch-leaf-crop"}),
+        (leaf, {"leaf-crop"}),
+    ):
+        response = client.get(
+            "/api/v1/public/store-products",
+            {"locale": "vi", "category_id": str(category.pk)},
+            **headers,
+        )
+        assert response.status_code == 200, response.json()
+        assert {item["slug"] for item in response.json()["data"]} == expected_slugs
+        assert response.json()["meta"]["total"] == len(expected_slugs)
+
+
+@pytest.mark.django_db
 def test_public_store_filters_searches_and_sorts_on_public_fields():
     client = APIClient()
     root = make_category("root")

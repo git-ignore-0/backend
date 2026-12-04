@@ -142,7 +142,11 @@ class FarmProductQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
 
 
-class FarmSupplyListQuerySerializer(FarmProductQuerySerializer):
+class FarmCatalogQuerySerializer(FarmProductQuerySerializer):
+    category_id = serializers.UUIDField(required=False)
+
+
+class FarmSupplyListQuerySerializer(FarmCatalogQuerySerializer):
     product_status = serializers.ChoiceField(choices=ProductStatus.choices, required=False)
     supply_status = serializers.ChoiceField(choices=("supplying", "removed", "all"), default="all")
 

@@ -11,6 +11,7 @@ from rest_framework.exceptions import NotAuthenticated, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from commerce.catalog_filters import product_category_filter
 from commerce.contract import CommerceReadConflict, commerce_contract, require_weight_contract
 from commerce.inventory import inventory_wire_quantity
 from commerce.models import Product, ProductStatus, ProductTranslation
@@ -39,11 +40,11 @@ from content.views import AdminMediaUploadView, admin_tracker_write_payload
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from farms.serializers import (
     BulkStockBatchWriteSerializer,
+    FarmCatalogQuerySerializer,
     FarmCreationRecoverySerializer,
     FarmProductBulkRemoveSerializer,
     FarmProductHistoryQuerySerializer,
     FarmProductLinkSerializer,
-    FarmProductQuerySerializer,
     FarmProductReaddSerializer,
     FarmProductRevisionSerializer,
     FarmQuerySerializer,
@@ -205,7 +206,7 @@ def stock_batch_payload(batch, *, contract_version, today=None):
     }
 
 
-def available_product_payload(product, *, contract_version):
+def available_product_payload(product, request, *, contract_version):
     names = {item.locale: item.name for item in product.translations.all()}
     removed_source = (
         {
@@ -219,6 +220,9 @@ def available_product_payload(product, *, contract_version):
     return {
         "id": str(product.pk),
         "sku": product.sku,
+        "primary_image": media_payload(product.primary_image, request)
+        if product.primary_image
+        else None,
         "name_vi": names.get("vi") or names.get("en") or product.sku,
         "name_en": names.get("en") or names.get("vi") or product.sku,
         "unit_size": str(product.unit_size),
@@ -423,7 +427,13 @@ class AdminFarmProductListView(AdminFarmCommerceView):
         get_object_or_404(Farm, pk=farm_id)
         query = FarmSupplyListQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
-        rows = farm_product_queryset().filter(farm_id=farm_id)
+        rows = (
+            farm_product_queryset()
+            .filter(farm_id=farm_id)
+            .select_related("product__primary_image")
+        )
+        if category_id := query.validated_data.get("category_id"):
+            rows = rows.filter(product_category_filter(category_id, product_path="product"))
         if product_status := query.validated_data.get("product_status"):
             rows = rows.filter(product__status=product_status)
         supply_status = query.validated_data["supply_status"]
@@ -444,7 +454,12 @@ class AdminFarmProductListView(AdminFarmCommerceView):
             Response(
                 {
                     "data": [
-                        farm_product_payload(row, contract_version=self.contract_version)
+                        {
+                            **farm_product_payload(row, contract_version=self.contract_version),
+                            "primary_image": media_payload(row.product.primary_image, request)
+                            if row.product.primary_image
+                            else None,
+                        }
                         for row in rows
                     ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
@@ -460,12 +475,14 @@ class AdminFarmProductListView(AdminFarmCommerceView):
 class AdminFarmAvailableProductListView(AdminFarmCommerceView):
     def get(self, request, farm_id):
         get_object_or_404(Farm, pk=farm_id)
-        query = FarmProductQuerySerializer(data=request.query_params.dict())
+        query = FarmCatalogQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         sources = FarmProduct.objects.filter(farm_id=farm_id, product_id=OuterRef("pk"))
         rows = Product.objects.filter(status=ProductStatus.ACTIVE).filter(
             ~Exists(sources.filter(removed_at__isnull=True))
         )
+        if category_id := query.validated_data.get("category_id"):
+            rows = rows.filter(product_category_filter(category_id))
         search = query.validated_data["search"].strip()
         if search:
             matching_translation = ProductTranslation.objects.filter(
@@ -482,6 +499,7 @@ class AdminFarmAvailableProductListView(AdminFarmCommerceView):
                 removed_source_version=Subquery(removed.values("version")[:1]),
                 removed_source_generation=Subquery(removed.values("supply_generation")[:1]),
             )
+            .select_related("primary_image")
             .prefetch_related("translations")
             .order_by("sku", "id")[(page - 1) * page_size : page * page_size]
         )
@@ -489,7 +507,9 @@ class AdminFarmAvailableProductListView(AdminFarmCommerceView):
             Response(
                 {
                     "data": [
-                        available_product_payload(product, contract_version=self.contract_version)
+                        available_product_payload(
+                            product, request, contract_version=self.contract_version
+                        )
                         for product in rows
                     ],
                     "meta": {"page": page, "page_size": page_size, "total": total},

@@ -12,15 +12,17 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from commerce.models import (
+    Product,
     ProductTranslation,
     StoreOrderStatus,
     StoreStockAllocation,
     StoreStockMovement,
     StoreStockReservation,
 )
-from content.models import AdminCreationReceipt, ContentAuditLog
+from content.models import AdminCreationReceipt, ContentAuditLog, MediaAsset
 from farms import services
 from farms.models import FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
+from farms.supply_request_serializers import FarmerProductListQuerySerializer
 from memberships.models import CSAStockHold
 from tests.test_farm_stock_batches import make_farm, make_product
 from tests.test_farmer_supply_requests import farmer_client, supply_payload
@@ -71,10 +73,20 @@ def make_removed_source(farm, product, **revision):
     )
 
 
-def test_available_products_scopes_source_metadata_search_and_pagination(farm_admin_api):
+@pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
+def test_available_products_scopes_source_metadata_search_and_pagination(farm_admin_api, headers):
     farm, other, third = [make_farm(f"Farm {index}") for index in range(3)]
     products = [make_product(f"CATALOG-{i:02d}") for i in range(34)]
+    image = MediaAsset.objects.create(
+        file="products/catalog.webp",
+        width=600,
+        height=400,
+        original_name="catalog.webp",
+        variants=[{"file": "products/catalog-small.webp", "width": 120, "height": 80}],
+    )
+    Product.objects.filter(pk__in=[product.pk for product in products]).update(primary_image=image)
     active_elsewhere, active_here, unlinked, removed = products[:4]
+    Product.objects.filter(pk=unlinked.pk).update(primary_image=None)
     source = make_removed_source(farm, active_elsewhere, version=4, supply_generation=2)
     FarmProduct.objects.create(farm=other, product=active_elsewhere)
     FarmProduct.objects.create(farm=third, product=active_elsewhere)
@@ -89,12 +101,12 @@ def test_available_products_scopes_source_metadata_search_and_pagination(farm_ad
         )
     url = f"{farm_url(farm)}/available-products"
     with CaptureQueriesContext(connection) as full_page_queries:
-        page = farm_admin_api.get(url)
+        page = farm_admin_api.get(url, **headers)
     full_page_query_count = len(full_page_queries)
     with CaptureQueriesContext(connection) as single_row_queries:
-        match = farm_admin_api.get(url, {"search": "Winding leaves"})
+        match = farm_admin_api.get(url, {"search": "Winding leaves"}, **headers)
     single_row_query_count = len(single_row_queries)
-    short = farm_admin_api.get(url, {"page": 2})
+    short = farm_admin_api.get(url, {"page": 2}, **headers)
     assert page.status_code == short.status_code == match.status_code == 200
     assert page["Cache-Control"] == "private, no-store"
     assert page.json()["meta"] == {"page": 1, "page_size": 30, "total": 33}
@@ -110,13 +122,210 @@ def test_available_products_scopes_source_metadata_search_and_pagination(farm_ad
     expected_source = {"id": str(source.pk), "version": 4, "supply_generation": 2}
     assert match.json()["meta"]["total"] == 1
     assert rows[0] == match.json()["data"][0]
+    assert rows[0]["primary_image"] == {
+        "id": str(image.pk),
+        "url": "http://testserver/media/products/catalog.webp",
+        "width": 600,
+        "height": 400,
+        "variants": [
+            {
+                "file": "products/catalog-small.webp",
+                "url": "http://testserver/media/products/catalog-small.webp",
+                "width": 120,
+                "height": 80,
+            }
+        ],
+    }
+    assert rows[1]["primary_image"] is None
     assert (rows[0]["link_state"], rows[0]["removed_source"]) == ("removed", expected_source)
-    assert farm_admin_api.get(url, {"search": active_elsewhere.sku}).json() == match.json()
+    assert (
+        farm_admin_api.get(url, {"search": active_elsewhere.sku}, **headers).json() == match.json()
+    )
     other_match = farm_admin_api.get(
-        f"{farm_url(other)}/available-products", {"search": active_elsewhere.sku}
+        f"{farm_url(other)}/available-products", {"search": active_elsewhere.sku}, **headers
     )
     assert other_match.json()["meta"]["total"] == 0
     print(f"Available-products GET with 30 rows and removed metadata: {full_page_query_count}")
+
+
+@pytest.mark.parametrize(
+    ("category_slug", "expected_skus"),
+    [
+        ("root", ["BRANCH-LEAF-CROP", "LEAF-CROP", "SIBLING-CROP"]),
+        ("branch", ["BRANCH-LEAF-CROP", "LEAF-CROP"]),
+        ("leaf", ["LEAF-CROP"]),
+    ],
+)
+def test_available_products_filters_category_tree_and_preserves_source_scope(
+    farm_admin_api, category_slug, expected_skus
+):
+    farm = make_farm()
+    root = make_category("root")
+    branch = make_category("branch", parent=root)
+    leaf = make_category("leaf", parent=branch)
+    branch_leaf = make_category("branch-leaf", parent=branch)
+    sibling = make_category("sibling", parent=root)
+    outside = make_category("outside")
+    leaf_product = make_public_product("leaf-crop", leaf)
+    for category in (branch_leaf, sibling, outside):
+        make_public_product(f"{category.slug}-crop", category)
+    source = make_removed_source(farm, leaf_product, version=5, supply_generation=3)
+    FarmProduct.objects.create(farm=farm, product=make_public_product("linked", leaf))
+    make_public_product("draft", leaf, published=False)
+    make_public_product("discontinued", leaf, active=False, published=False)
+    category = {"root": root, "branch": branch, "leaf": leaf}[category_slug]
+
+    response = farm_admin_api.get(
+        f"{farm_url(farm)}/available-products", {"category_id": str(category.pk)}
+    )
+
+    assert response.status_code == 200, response.json()
+    assert response["Cache-Control"] == "private, no-store"
+    rows = response.json()["data"]
+    assert [row["sku"] for row in rows] == expected_skus
+    assert response.json()["meta"] == {
+        "page": 1,
+        "page_size": 30,
+        "total": len(expected_skus),
+    }
+    removed = next(row for row in rows if row["id"] == str(leaf_product.pk))
+    assert removed["link_state"] == "removed"
+    assert removed["removed_source"] == {
+        "id": str(source.pk),
+        "version": 5,
+        "supply_generation": 3,
+    }
+
+
+def test_available_products_combines_category_search_and_pagination(farm_admin_api):
+    farm = make_farm()
+    root = make_category("root")
+    leaf = make_category("leaf", parent=make_category("branch", parent=root))
+    products = [make_public_product(f"page-{index:02d}", leaf) for index in range(32)]
+    make_public_product("page-outside", make_category("outside"))
+    url = f"{farm_url(farm)}/available-products"
+    query = {"category_id": str(root.pk), "search": "PAGE-"}
+
+    for page, expected in ((1, products[:30]), (2, products[30:])):
+        response = farm_admin_api.get(url, {**query, "page": page})
+        assert response.status_code == 200, response.json()
+        assert [row["id"] for row in response.json()["data"]] == [
+            str(product.pk) for product in expected
+        ]
+        assert response.json()["meta"] == {"page": page, "page_size": 30, "total": 32}
+
+    ProductTranslation.objects.filter(product=products[-1], locale="vi").update(name="Rau ngót")
+    ProductTranslation.objects.filter(product=products[-1], locale="en").update(name="Sweet leaf")
+    for search in ("Rau ngót", "Sweet leaf"):
+        response = farm_admin_api.get(url, {**query, "search": search})
+        assert response.status_code == 200, response.json()
+        assert [row["id"] for row in response.json()["data"]] == [str(products[-1].pk)]
+        assert response.json()["meta"]["total"] == 1
+
+    for filters in (
+        {**query, "search": "PAGE-OUTSIDE"},
+        {**query, "category_id": str(uuid4())},
+    ):
+        response = farm_admin_api.get(url, filters)
+        assert response.status_code == 200, response.json()
+        assert response.json() == {"data": [], "meta": {"page": 1, "page_size": 30, "total": 0}}
+
+
+@pytest.mark.parametrize("category_id", ["not-a-uuid", "", "123"])
+def test_available_products_rejects_invalid_category_id(farm_admin_api, category_id):
+    response = farm_admin_api.get(
+        f"{farm_url(make_farm())}/available-products", {"category_id": category_id}
+    )
+    assert response.status_code == 400
+    assert "category_id" in response.json()
+
+
+def test_category_filter_is_not_added_to_farmer_queries():
+    serializer = FarmerProductListQuerySerializer(data={"category_id": str(uuid4())})
+    assert not serializer.is_valid()
+    assert "category_id" in serializer.errors
+
+
+@pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
+def test_linked_product_category_filter_keeps_source_state_and_catalog_images(
+    farm_admin_api, headers
+):
+    farm = make_farm()
+    root = make_category("root")
+    branch = make_category("branch", parent=root)
+    leaf = make_category("leaf", parent=branch)
+    branch_leaf = make_category("branch-leaf", parent=branch)
+    sibling = make_category("sibling", parent=root)
+    leaf_product = make_public_product("leaf-only", leaf)
+    removed_product = make_public_product("branch-crop", branch_leaf)
+    discontinued_product = make_public_product(
+        "sibling-crop", sibling, active=False, published=False
+    )
+    outside_product = make_public_product("outside-crop", make_category("outside"))
+    Product.objects.filter(pk=discontinued_product.pk).update(primary_image=None)
+    for product in (leaf_product, discontinued_product, outside_product):
+        FarmProduct.objects.create(farm=farm, product=product)
+    make_removed_source(farm, removed_product)
+    url = f"{farm_url(farm)}/products"
+
+    for category, expected in (
+        (root, ["BRANCH-CROP", "LEAF-ONLY", "SIBLING-CROP"]),
+        (branch, ["BRANCH-CROP", "LEAF-ONLY"]),
+        (leaf, ["LEAF-ONLY"]),
+    ):
+        response = farm_admin_api.get(url, {"category_id": str(category.pk)}, **headers)
+        assert response.status_code == 200, response.json()
+        assert [row["sku"] for row in response.json()["data"]] == expected
+        assert response.json()["meta"] == {"page": 1, "page_size": 20, "total": len(expected)}
+    listed = farm_admin_api.get(url, {"category_id": str(root.pk)}, **headers).json()["data"]
+    leaf_row = next(row for row in listed if row["product_id"] == str(leaf_product.pk))
+    catalog = farm_admin_api.get(
+        f"/api/v1/admin/store-products/{leaf_product.pk}", **headers
+    ).json()["data"]
+    assert leaf_row["primary_image"] == catalog["primary_image"]
+    assert leaf_row["primary_image"]["id"] == str(leaf_product.primary_image_id)
+    assert next(row for row in listed if row["sku"] == "SIBLING-CROP")["primary_image"] is None
+    assert next(row for row in listed if row["sku"] == "BRANCH-CROP")["supply_status"] == "removed"
+
+    filtered = farm_admin_api.get(
+        url,
+        {"category_id": str(root.pk), "supply_status": "supplying", "product_status": "active"},
+        **headers,
+    )
+    assert filtered.status_code == 200, filtered.json()
+    assert [row["sku"] for row in filtered.json()["data"]] == ["LEAF-ONLY"]
+    searched = farm_admin_api.get(
+        url, {"category_id": str(root.pk), "search": "VI leaf-only"}, **headers
+    )
+    assert [row["sku"] for row in searched.json()["data"]] == ["LEAF-ONLY"]
+
+
+def test_linked_product_category_filters_before_pagination(farm_admin_api):
+    farm = make_farm()
+    root = make_category("root")
+    leaf = make_category("leaf", parent=root)
+    for index in range(21):
+        FarmProduct.objects.create(
+            farm=farm, product=make_public_product(f"page-{index:02d}", leaf)
+        )
+    FarmProduct.objects.create(
+        farm=farm, product=make_public_product("outside", make_category("outside"))
+    )
+    response = farm_admin_api.get(
+        f"{farm_url(farm)}/products", {"category_id": str(root.pk), "page": 2}
+    )
+    assert response.status_code == 200, response.json()
+    assert response.json()["meta"] == {"page": 2, "page_size": 20, "total": 21}
+    assert [row["sku"] for row in response.json()["data"]] == ["PAGE-20"]
+
+
+@pytest.mark.parametrize("category_id", ["not-a-uuid", "", "123"])
+def test_linked_products_reject_invalid_category_id(farm_admin_api, category_id):
+    response = farm_admin_api.get(
+        f"{farm_url(make_farm())}/products", {"category_id": category_id}
+    )
+    assert response.status_code == 400
+    assert "category_id" in response.json()
 
 
 @pytest.mark.parametrize(("new_count", "removed_count"), [(1, 0), (0, 1), (3, 0), (0, 3), (2, 2)])

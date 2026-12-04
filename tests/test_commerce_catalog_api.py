@@ -564,10 +564,35 @@ def test_product_category_filter_includes_descendants(admin_api):
     product = admin_api.post(
         "/api/v1/admin/store-products", product_payload(leaf["id"]), format="json"
     ).json()["data"]
-    for category_id in (root["id"], child["id"], leaf["id"]):
+    extra_products = {}
+    for slug, parent_id in (
+        ("branch-leaf", child["id"]),
+        ("sibling", root["id"]),
+        ("outside", None),
+    ):
+        category_response = admin_api.post(
+            "/api/v1/admin/store-categories",
+            category_payload(slug, parent_id=parent_id),
+            format="json",
+        )
+        assert category_response.status_code == 201, category_response.json()
+        category_id = category_response.json()["data"]["id"]
+        response = admin_api.post(
+            "/api/v1/admin/store-products",
+            {**product_payload(category_id), "sku": slug.upper(), "slug": slug},
+            format="json",
+        )
+        assert response.status_code == 201, response.json()
+        extra_products[slug] = response.json()["data"]["id"]
+    for category_id, expected_ids in (
+        (root["id"], {product["id"], extra_products["branch-leaf"], extra_products["sibling"]}),
+        (child["id"], {product["id"], extra_products["branch-leaf"]}),
+        (leaf["id"], {product["id"]}),
+    ):
         response = admin_api.get("/api/v1/admin/store-products", {"category_id": category_id})
         assert response.status_code == 200, response.json()
-        assert [item["id"] for item in response.json()["data"]] == [product["id"]]
+        assert {item["id"] for item in response.json()["data"]} == expected_ids
+        assert response.json()["meta"]["total"] == len(expected_ids)
 
 
 @pytest.mark.django_db
