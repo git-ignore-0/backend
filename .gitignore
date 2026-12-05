@@ -49,5 +49,12 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Local agent state and credentials
+/.archive/
+/.superpowers/
+/.aws/
+/.claude/settings.local.json
+/CLAUDE.local.md
+
 # Local Tailwind build tools
 node_modules/

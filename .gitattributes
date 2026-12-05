@@ -6,5 +6,8 @@
 *.py diff=python
 
 /.github export-ignore
+/AGENTS.md export-ignore
+/CLAUDE.md export-ignore
+/docs export-ignore
 /package.json export-ignore
 /package-lock.json export-ignore
