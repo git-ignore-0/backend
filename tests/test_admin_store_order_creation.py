@@ -94,6 +94,25 @@ def confirm(admin, body):
     return {**body, "confirmation": quote["confirmation"], "idempotency_key": str(uuid4())}
 
 
+def test_duplicate_prefill_leaves_expired_source_order_untouched(
+    admin, store_product, payment_settings
+):
+    response = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json")
+    assert response.status_code == 201
+    order_id = response.data["data"]["id"]
+    StoreOrder.objects.filter(pk=order_id).update(expires_at=timezone.now() - timedelta(minutes=1))
+
+    prefill = admin.get(f"{ORDERS}/{order_id}?prefill=1")
+    assert prefill.status_code == 200
+    assert prefill.data["data"]["buyer_user_id"] is None
+    assert StoreOrder.objects.get(pk=order_id).status == "pending_review"
+
+    detail = admin.get(f"{ORDERS}/{order_id}")
+    assert detail.status_code == 200
+    assert detail.data["data"]["status"] == "cancelled"
+    assert StoreOrder.objects.get(pk=order_id).status == "cancelled"
+
+
 @pytest.mark.parametrize("kind", ["new", "historical"])
 @pytest.mark.parametrize("registered", [True, False])
 def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, registered):
@@ -112,6 +131,10 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
     assert saved.refund_status is None
     assert data["payment"] is None
     assert "guest_access_token" not in data
+    assert "buyer_user_id" not in data
+    detail = admin.get(f"{ORDERS}/{saved.pk}")
+    assert detail.status_code == 200
+    assert detail.data["data"]["buyer_user_id"] == (str(buyer.pk) if registered else None)
     assert data["creation"] == {
         "origin": "admin",
         "actor_id": str(AdminCreationReceipt.objects.get().actor_id),
@@ -1457,6 +1480,7 @@ def test_note_never_in_customer_or_share_payload(
     assert admin.get(f"{ORDERS}/{saved.pk}").data["data"]["admin_note"] == note
     listed = admin.get(ORDERS).data["data"][0]
     assert "admin_note" not in listed and "payment_method" in listed
+    assert "buyer_user_id" not in listed
     client = buyer_client(buyer)
     token = admin.post(f"{ORDERS}/{saved.pk}/share", {}, format="json").json()["data"][
         "share_token"
@@ -1473,6 +1497,7 @@ def test_note_never_in_customer_or_share_payload(
     for payload in payloads:
         assert note not in json.dumps(payload, default=str)
         assert "admin_note" not in json.dumps(payload, default=str)
+        assert "buyer_user_id" not in json.dumps(payload, default=str)
         assert "payment_method" in json.dumps(payload, default=str)
     customer = payloads[0]["data"]
     assert customer["created_by_admin"] is True

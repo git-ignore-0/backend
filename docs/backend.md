@@ -37,4 +37,6 @@ CMS saves drafts and publishes through the API. Django checks versions where con
 | Inventory and fulfillment | Farm owns supply. Store reserves stock and records inventory movements by source when approving an order or returning stock. The catalog supports UNIT and WEIGHT. Use the [workflow test](../tests/test_store_single_farm_approval.py) when changing allocation. |
 | CSA membership purchases and selection | A membership is linked to a Core User and tracks quota and usage history. CSA rounds and Store share inventory sources and quota. See the tests for [membership purchases](../tests/test_csa_purchase_api.py) and [selection rounds](../tests/test_csa_rounds.py). |
 
+The [admin order detail endpoint](../commerce/store_views.py) includes `buyer_user_id` (`null` for guests). CMS requests `?prefill=1` on that endpoint to load a duplicate's source data without reconciling the source order's expiry or reservations.
+
 For idempotent writes, test the initial request, a retry with the same key, and a conflicting payload. Test on MySQL when changing row locks, lock ordering, or migration rollback. The Backend runbook in the workspace repository defines the release procedure and requirements.

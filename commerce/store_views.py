@@ -868,10 +868,13 @@ class AdminStoreOrderDetailView(StoreAPIView):
         rows = StoreOrder.objects.select_related("admin_creation_receipt")
         order = get_object_or_404(rows, pk=order_id)
         require_order_contract(order, commerce_contract(request))
-        if not order.is_historical:
+        # Prefilling the create form must leave the source order and its reservations alone.
+        if request.query_params.get("prefill") != "1" and not order.is_historical:
             expire_order_if_needed(order_id)
             order = rows.get(pk=order_id)
-        return no_store(Response({"data": order_payload(order, admin=True, request=request)}))
+        data = order_payload(order, admin=True, request=request)
+        data["buyer_user_id"] = str(order.buyer_user_id) if order.buyer_user_id else None
+        return no_store(Response({"data": data}))
 
 
 class AdminStoreOrderShareView(StoreAPIView):
