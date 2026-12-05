@@ -392,6 +392,14 @@ def test_share_migration_preserves_existing_orders(admin, checkout):
     order_id = checkout["id"]
     before = StoreOrder.objects.values().get(pk=order_id)
     before.pop("share_token")
+    # Admin-recorded order fields arrived after this migration; the method is backfilled.
+    before.pop("placed_at")
+    recorded = {
+        "admin_initial_status": "",
+        "payment_method": "bank_transfer",
+        "admin_note": "",
+    }
+    assert {name: before.pop(name) for name in recorded} == recorded
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     previous = [("commerce", "0019_product_sale_mode")]
@@ -400,7 +408,12 @@ def test_share_migration_preserves_existing_orders(admin, checkout):
         old_order = executor.loader.project_state(previous).apps.get_model("commerce", "StoreOrder")
         assert old_order.objects.values().get(pk=order_id) == before
         MigrationExecutor(connection).migrate(latest)
-        assert StoreOrder.objects.values().get(pk=order_id) == {**before, "share_token": None}
+        assert StoreOrder.objects.values().get(pk=order_id) == {
+            **before,
+            "share_token": None,
+            "placed_at": before["created_at"],
+            **recorded,
+        }
         result = use_share(LOOKUP, share(admin, order_id))
         assert result.status_code == 200
         assert result.json()["data"]["reference_code"] == checkout["reference_code"]

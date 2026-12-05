@@ -3,6 +3,7 @@ import uuid
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.sale_quantity import STORE_CHECKOUT_MAX_QUANTITY as STORE_CHECKOUT_MAX_QUANTITY
@@ -262,6 +263,19 @@ class StorePaymentStatus(models.TextChoices):
     REFUNDED = "refunded", "Refunded"
 
 
+class StoreOrderInitialStatus(models.TextChoices):
+    """Where an Admin-recorded order starts; later transitions follow the usual lifecycle."""
+
+    PAYMENT_PENDING = "payment_pending", "Payment pending"
+    PENDING_DELIVERY = "pending_delivery", "Pending delivery"
+    DELIVERED = "delivered", "Delivered"
+
+
+class StorePaymentMethod(models.TextChoices):
+    BANK_TRANSFER = "bank_transfer", "Bank transfer"
+    CASH = "cash", "Cash"
+
+
 class StoreStockMovementKind(models.TextChoices):
     SALE = "sale", "Sale"
     RESTOCK = "restock", "Restock"
@@ -286,6 +300,20 @@ class StoreOrder(models.Model):
         "content.AdminCreationReceipt", null=True, editable=False, on_delete=models.PROTECT
     )
     is_historical = models.BooleanField(default=False, editable=False)
+    # Set only for orders an Admin recorded with a chosen starting status. Blank
+    # values mean the order was placed by a customer or by an older Admin flow.
+    # When the order was placed: now for customer orders, the admin-entered date otherwise.
+    placed_at = models.DateTimeField(default=timezone.now, editable=False)
+    admin_initial_status = models.CharField(
+        max_length=20, blank=True, choices=StoreOrderInitialStatus.choices, editable=False
+    )
+    payment_method = models.CharField(
+        max_length=20,
+        choices=StorePaymentMethod.choices,
+        default=StorePaymentMethod.BANK_TRANSFER,
+        editable=False,
+    )
+    admin_note = models.CharField(max_length=2000, blank=True, editable=False)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
     phone_e164_snapshot = models.CharField(max_length=16)
@@ -413,6 +441,27 @@ class StoreOrder(models.Model):
                 name="store_historical_order_terminal",
             ),
             models.CheckConstraint(
+                condition=Q(admin_initial_status__in=["", *StoreOrderInitialStatus.values]),
+                name="store_order_initial_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(payment_method__in=StorePaymentMethod.values),
+                name="store_order_payment_method_valid",
+            ),
+            models.CheckConstraint(
+                # Transfer details (bank snapshot, reference code) belong to bank transfers.
+                condition=Q(transfer_content__isnull=True)
+                | Q(payment_method=StorePaymentMethod.BANK_TRANSFER),
+                name="store_transfer_details_need_bank_transfer",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(admin_initial_status="", admin_note="")
+                    | (~Q(admin_initial_status="") & Q(admin_creation_receipt__isnull=False))
+                ),
+                name="store_recorded_order_complete",
+            ),
+            models.CheckConstraint(
                 condition=Q(status__in=StoreOrderStatus.values),
                 name="commerce_store_order_status_valid",
             ),
@@ -445,6 +494,13 @@ class StoreOrder(models.Model):
 
     def __str__(self):
         return self.reference_code
+
+    @property
+    def has_no_stock_sources(self):
+        """Orders recorded as already delivered never touched Farm stock."""
+        return self.is_historical or (
+            self.admin_initial_status == StoreOrderInitialStatus.DELIVERED
+        )
 
     @property
     def refund_status(self):

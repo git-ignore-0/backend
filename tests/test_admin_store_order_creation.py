@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -5,7 +6,8 @@ from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import Group
-from django.db import connection
+from django.core import mail
+from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -21,7 +23,9 @@ from commerce.models import (
     StoreStockReservation,
 )
 from commerce.store_delivery import VIETNAM
+from commerce.store_orders import expire_store_orders
 from content.models import AdminCreationReceipt
+from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from identity.models import AccountStatus, User
 from memberships.models import (
     CouponUsage,
@@ -109,7 +113,7 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
     assert data["payment"] is None
     assert "guest_access_token" not in data
     assert data["creation"] == {
-        "origin": "admin_historical" if kind == "historical" else "admin",
+        "origin": "admin",
         "actor_id": str(AdminCreationReceipt.objects.get().actor_id),
     }
     assert response.data["meta"] == {
@@ -300,6 +304,20 @@ def test_historical_uses_catalog_history_without_shipping_or_payment_settings(
     assert quote_body(admin, order_body(store_product), code=400)["errors"][0]["code"] == (
         "store_product_changed"
     )
+
+
+def test_list_filters_by_who_created_the_order(admin, buyer, store_product, payment_settings):
+    created = create_recorded(admin, recorded_body(store_product, quantity=1, buyer=buyer))
+
+    def ids(**query):
+        response = admin.get(ORDERS, query)
+        assert response.status_code == 200, response.data
+        return [item["id"] for item in response.data["data"]]
+
+    assert ids(created_by="admin") == [created["id"]]
+    assert ids(created_by="customer") == []
+    assert ids() == [created["id"]]
+    assert admin.get(ORDERS, {"created_by": "someone"}).status_code == 400
 
 
 @pytest.mark.parametrize(
@@ -775,3 +793,740 @@ def test_close_creation_returns_the_durable_result_and_fences_a_late_write(
         assert replay.data["data"]["id"] == original.data["data"]["id"]
         assert StoreOrder.objects.count() == 1
     assert AdminCreationReceipt.objects.count() == 1
+
+
+# --- Admin-recorded orders (kind=recorded) -------------------------------------------------
+
+NOW = datetime(2026, 12, 5, 3, 0, tzinfo=UTC)  # 10:00 in Vietnam
+
+
+def recorded_body(product, *, status="payment_pending", buyer=None, quantity=2, **changes):
+    now = timezone.now().astimezone(VIETNAM)
+    body = {
+        "kind": "recorded",
+        "initial_status": status,
+        "placed_at": (now - timedelta(days=3)).isoformat(),
+        "lines": [{"product_id": str(product.pk), "quantity": quantity, "unit_price_vnd": "40000"}],
+        "shipping_fee_vnd": "25000",
+    }
+    if buyer:
+        body["buyer_user_id"] = str(buyer.pk)
+    else:
+        body["guest"] = guest_payload(product)["guest"]
+    if status == "delivered":
+        body["delivered_at"] = (now - timedelta(days=1)).isoformat()
+    else:
+        body["delivery_date"] = (now.date() + timedelta(days=10)).isoformat()
+        body["lines"][0]["farm_id"] = str(
+            product.farm_offers.order_by("farm__name_vi").first().farm_id
+        )
+    return {**body, **changes}
+
+
+@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+def test_every_status_requires_a_supported_shipping_area(
+    admin, store_product, payment_settings, status
+):
+    body = recorded_body(store_product, status=status)
+    body["guest"] = {**body["guest"], "province_code": "01", "ward_code": "00004"}
+    response = admin.post(QUOTE, body, format="json")
+    assert response.status_code == 400
+    assert response.data["errors"][0]["code"] == "store_shipping_area_unsupported"
+    assert not StoreOrder.objects.exists()
+
+
+def create_recorded(admin, body, *, code=201):
+    response = admin.post(ORDERS, confirm(admin, body), format="json")
+    assert response.status_code == code, response.data
+    return response.data["data"]
+
+
+def add_farm(product, *, quantity):
+    farm = Farm.objects.create(
+        name_vi="Nông trại B",
+        name_en="Farm B",
+        location_vi="Lâm Đồng",
+        location_en="Lam Dong",
+    )
+    offer = FarmProduct.objects.create(farm=farm, product=product)
+    FarmProductStockBatch.objects.create(
+        farm_product=offer,
+        start_date=timezone.localdate() - timedelta(days=1),
+        end_date=timezone.localdate() + timedelta(days=2),
+        quantity_units=quantity,
+    )
+    return farm
+
+
+def buyer_client(buyer):
+    client = APIClient()
+    client.force_authenticate(buyer, token=SimpleNamespace(scope="profile email"))
+    return client
+
+
+def error_code(response):
+    return response.data["errors"][0]["code"]
+
+
+def test_recorded_fields_default_for_customer_orders(admin, store_product, payment_settings):
+    response = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json")
+    data = response.data["data"]
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert (
+        saved.admin_initial_status,
+        saved.payment_method,
+        saved.admin_note,
+    ) == (
+        "",
+        "bank_transfer",
+        "",
+    )
+    assert data["placed_at"] == saved.placed_at.isoformat()
+    assert data["created_by_admin"] is True
+    assert data["payment_method"] == "bank_transfer"
+    assert data["admin_note"] == ""
+    assert "initial_status" not in data["creation"]
+    with pytest.raises(IntegrityError), transaction.atomic():
+        StoreOrder.objects.filter(pk=saved.pk).update(admin_note="chỉ dành cho đơn admin nhập")
+
+
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+def test_recorded_creation_by_status(
+    admin, buyer, store_product, payment_settings, status, registered
+):
+    body = recorded_body(
+        store_product, status=status, buyer=buyer if registered else None, admin_note="Khách quen"
+    )
+    data = create_recorded(admin, body)
+    saved = StoreOrder.objects.get(pk=data["id"])
+    placed_at = datetime.fromisoformat(body["placed_at"])
+    line = saved.lines.get()
+    assert saved.buyer_user_id == (buyer.pk if registered else None)
+    assert saved.workflow_version == 2
+    assert not saved.is_historical
+    assert saved.referral_rewards_eligible is False
+    assert (saved.placed_at, saved.approved_at) == (placed_at, placed_at)
+    assert saved.admin_initial_status == status
+    assert saved.admin_note == "Khách quen"
+    assert saved.reconciliation_note == ""
+    assert saved.expires_at is None
+    assert (line.unit_price_vnd_snapshot, saved.shipping_fee_vnd, saved.total_vnd) == (
+        40_000,
+        25_000,
+        105_000,
+    )
+    assert data["creation"] == {
+        "origin": "admin",
+        "actor_id": str(AdminCreationReceipt.objects.get().actor_id),
+        "initial_status": status,
+    }
+    assert datetime.fromisoformat(data["placed_at"]) == placed_at
+    assert data["created_by_admin"] is True
+    assert not StoreStockReservation.objects.exists()
+    assert not StoreOrderAction.objects.filter(action="deliver").exists()
+    if status == "delivered":
+        delivered_at = datetime.fromisoformat(body["delivered_at"])
+        assert saved.status == "delivered"
+        assert saved.payment_status == "received"
+        assert saved.payment_method == "bank_transfer"
+        assert saved.delivered_at == delivered_at
+        assert saved.delivery_date == delivered_at.astimezone(VIETNAM).date()
+        assert saved.payment_received_at == placed_at
+        assert (saved.transfer_content, saved.bank_bin_snapshot) == (None, "")
+        assert data["payment"] is None
+        assert data["allocations"] == []
+        assert not StoreStockAllocation.objects.exists()
+        assert not StoreStockMovement.objects.exists()
+    else:
+        allocation = StoreStockAllocation.objects.get(line=line)
+        assert allocation.quantity == 2
+        assert str(allocation.batch.farm_product.farm_id) == body["lines"][0]["farm_id"]
+        assert saved.delivery_date.isoformat() == body["delivery_date"]
+        assert saved.delivered_at is None
+        assert data["allocations"][0]["quantity"] == 2
+        assert StoreOrderAction.objects.filter(order=saved, action="approve").count() == 1
+    if status == "payment_pending":
+        assert (saved.status, saved.payment_status) == ("payment_pending", "unconfirmed")
+        assert saved.payment_method == "bank_transfer"
+        assert saved.payment_received_at is None
+        assert data["payment"]["qr_payload"]["amount"] == 105_000
+        assert data["payment"]["status"] == "unconfirmed"
+    if status == "pending_delivery":
+        assert (saved.status, saved.payment_status) == ("pending_delivery", "received")
+        assert saved.payment_method == "bank_transfer"
+        assert saved.payment_received_at == placed_at
+        assert saved.payment_received_by == AdminCreationReceipt.objects.get().actor
+        assert data["payment"]["status"] == "received"
+        assert StoreOrderAction.objects.filter(order=saved, action="record_payment").count() == 1
+
+
+def test_pending_delivery_records_bank_transfer(admin, store_product, payment_settings):
+    body = recorded_body(store_product, status="pending_delivery")
+    saved = StoreOrder.objects.get(pk=create_recorded(admin, body)["id"])
+    assert saved.payment_method == "bank_transfer"
+    # Only a delivered order lets the admin choose how it was paid.
+    changed = {**recorded_body(store_product, status="pending_delivery"), "payment_method": "cash"}
+    assert "payment_method" in quote_body(admin, changed, code=400)
+
+
+def test_delivered_order_records_chosen_payment_method(admin, store_product):
+    cash = recorded_body(store_product, status="delivered", payment_method="cash")
+    saved = StoreOrder.objects.get(pk=create_recorded(admin, cash)["id"])
+    assert (saved.payment_method, saved.payment_status) == ("cash", "received")
+
+
+@pytest.mark.parametrize(
+    ("status", "change", "field"),
+    [
+        ("payment_pending", {"delivered_at": "2026-01-01T09:00:00+07:00"}, "delivered_at"),
+        ("payment_pending", {"payment_method": "cash"}, "payment_method"),
+        ("pending_delivery", {"payment_method": "bank_transfer"}, "payment_method"),
+        ("payment_pending", {"delivery_date": None}, "delivery_date"),
+        ("delivered", {"delivery_date": "2020-01-01"}, "delivery_date"),
+        ("delivered", {"delivered_at": None}, "delivered_at"),
+        ("delivered", {"payment_method": "card"}, "payment_method"),
+        ("payment_pending", {"initial_status": None}, "initial_status"),
+        ("payment_pending", {"initial_status": "cancelled"}, "initial_status"),
+        ("payment_pending", {"placed_at": None}, "placed_at"),
+        ("payment_pending", {"admin_note": "x" * 2001}, "admin_note"),
+    ],
+)
+def test_recorded_field_matrix_by_status(admin, store_product, status, change, field):
+    body = recorded_body(store_product, status=status)
+    for key, value in change.items():
+        if value is None:  # None means the field is left out.
+            body.pop(key)
+        else:
+            body[key] = value
+    assert field in quote_body(admin, body, code=400)
+
+
+def test_delivered_line_rejects_farm_and_waiting_quote_does_not_require_one(admin, store_product):
+    delivered = recorded_body(store_product, status="delivered")
+    delivered["lines"][0]["farm_id"] = str(store_product.farm_offers.get().farm_id)
+    assert "lines" in quote_body(admin, delivered, code=400)
+    waiting = recorded_body(store_product)
+    del waiting["lines"][0]["farm_id"]
+    quote_body(admin, waiting)
+
+
+@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+def test_recorded_creation_requires_explicit_prices_and_farm(admin, store_product, status):
+    complete = recorded_body(store_product, status=status)
+    base = {"confirmation": "0" * 64, "idempotency_key": str(uuid4())}
+    cases = {"shipping_fee_vnd": ["shipping_fee_vnd"], "unit_price_vnd": ["lines"]}
+    if status != "delivered":
+        cases["farm_id"] = ["lines"]
+    for removed, fields in cases.items():
+        body = deepcopy(complete)
+        if removed == "shipping_fee_vnd":
+            del body[removed]
+        else:
+            del body["lines"][0][removed]
+        response = admin.post(ORDERS, {**body, **base}, format="json")
+        assert response.status_code == 400
+        assert set(fields) <= set(response.data), (removed, response.data)
+        quote_body(admin, body)  # A quote may leave them to the Backend.
+
+
+@pytest.mark.parametrize("kind", ["new", "historical"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"initial_status": "delivered"},
+        {"placed_at": "2026-01-01T09:00:00+07:00"},
+        {"delivered_at": "2026-01-01T09:00:00+07:00"},
+        {"payment_method": "cash"},
+        {"admin_note": "ghi chú"},
+    ],
+)
+def test_legacy_kinds_unchanged(admin, store_product, kind, extra):
+    body = order_body(store_product, kind=kind)
+    quote_body(admin, body)
+    assert set(extra) <= set(quote_body(admin, {**body, **extra}, code=400))
+    missing = {key: value for key, value in body.items() if key != "delivery_date"}
+    assert "delivery_date" in quote_body(admin, missing, code=400)
+
+
+@pytest.mark.parametrize(
+    ("status", "placed_offset", "delivered_offset", "delivery_days", "code"),
+    [
+        # offsets are minutes from now; delivery_days are days from today (Vietnam).
+        ("payment_pending", -1, None, 0, None),
+        ("payment_pending", -60 * 24 * 400, None, 40, None),
+        ("payment_pending", 1, None, 0, "store_placed_at_invalid"),
+        ("payment_pending", -1, None, -1, "store_delivery_date_invalid"),
+        ("pending_delivery", -60 * 24 * 5, None, -1, "store_delivery_date_invalid"),
+        ("pending_delivery", -60 * 24 * 5, None, 0, None),
+        ("delivered", -60, 0, None, None),
+        ("delivered", -60 * 24 * 400, -60 * 24 * 399, None, None),
+        ("delivered", -10, -20, None, "store_delivered_at_invalid"),
+        ("delivered", -10, 1, None, "store_delivered_at_invalid"),
+        ("delivered", 1, 2, None, "store_placed_at_invalid"),
+    ],
+)
+def test_recorded_date_rules(
+    admin, store_product, monkeypatch, status, placed_offset, delivered_offset, delivery_days, code
+):
+    batch = store_product.farm_offers.get().stock_batches.get()
+    FarmProductStockBatch.objects.filter(pk=batch.pk).update(
+        start_date=NOW.date() - timedelta(days=500), end_date=NOW.date() + timedelta(days=100)
+    )
+    monkeypatch.setattr(timezone, "now", lambda: NOW)
+    body = recorded_body(store_product, status=status)
+    body["placed_at"] = (NOW + timedelta(minutes=placed_offset)).isoformat()
+    if status == "delivered":
+        body["delivered_at"] = (NOW + timedelta(minutes=delivered_offset)).isoformat()
+    else:
+        today = NOW.astimezone(VIETNAM).date()
+        body["delivery_date"] = (today + timedelta(days=delivery_days)).isoformat()
+    if code is None:
+        quote_body(admin, body)
+    else:
+        assert error_code(admin.post(QUOTE, body, format="json")) == code
+
+
+def test_waiting_order_rejects_past_delivery_date(admin, store_product, monkeypatch):
+    monkeypatch.setattr(timezone, "now", lambda: NOW)
+    FarmProductStockBatch.objects.update(
+        start_date=NOW.date() - timedelta(days=3), end_date=NOW.date() + timedelta(days=100)
+    )
+    today = NOW.astimezone(VIETNAM).date()
+    body = recorded_body(store_product, delivery_date=(today - timedelta(days=1)).isoformat())
+    assert error_code(admin.post(QUOTE, body, format="json")) == "store_delivery_date_invalid"
+
+
+def test_quote_allows_delivery_beyond_7_days(admin, store_product, payment_settings):
+    body = recorded_body(
+        store_product,
+        delivery_date=(timezone.now().astimezone(VIETNAM).date() + timedelta(days=45)).isoformat(),
+    )
+    data = create_recorded(admin, body)
+    assert data["delivery_date"] == body["delivery_date"]
+    assert data["expires_at"] is None
+    # The old new/historical rules are unchanged.
+    legacy = order_body(store_product)
+    legacy["delivery_date"] = body["delivery_date"]
+    quote_body(admin, legacy, code=400)
+
+
+def test_zero_total_rejects_payment_pending(admin, store_product, payment_settings):
+    free = recorded_body(store_product, shipping_fee_vnd="0")
+    free["lines"][0]["unit_price_vnd"] = "0"
+    assert error_code(admin.post(QUOTE, free, format="json")) == (
+        "store_payment_pending_requires_total"
+    )
+    free["initial_status"] = "pending_delivery"
+    saved = StoreOrder.objects.get(pk=create_recorded(admin, free)["id"])
+    assert (saved.status, saved.payment_status, saved.total_vnd) == (
+        "pending_delivery",
+        "not_required",
+        0,
+    )
+    assert (saved.payment_method, saved.payment_received_at, saved.transfer_content) == (
+        "bank_transfer",
+        None,
+        None,
+    )
+    free["initial_status"] = "delivered"
+    free["delivered_at"] = (timezone.now() - timedelta(hours=1)).isoformat()
+    del free["delivery_date"], free["lines"][0]["farm_id"]
+    saved = StoreOrder.objects.get(pk=create_recorded(admin, free)["id"])
+    assert (saved.status, saved.payment_status, saved.payment_method) == (
+        "delivered",
+        "not_required",
+        "bank_transfer",
+    )
+
+
+def test_recorded_quote_suggests_price_fee_and_farm(admin, store_product):
+    small_farm = add_farm(store_product, quantity=1)
+    body = recorded_body(store_product)
+    del body["shipping_fee_vnd"], body["lines"][0]["unit_price_vnd"], body["lines"][0]["farm_id"]
+    quote = quote_body(admin, body)["data"]
+    line = quote["lines"][0]
+    farm_a = Farm.objects.get(name_vi="Nông trại A")
+    assert (line["unit_price_vnd"], line["suggested_unit_price_vnd"]) == ("45000", "45000")
+    assert (line["subtotal_vnd"], quote["subtotal_vnd"]) == ("90000", "90000")
+    assert (quote["shipping_fee_vnd"], quote["suggested_shipping_fee_vnd"]) == ("30000", "30000")
+    assert quote["total_vnd"] == "120000"
+    assert line["farm_id"] is None
+    assert line["suggested_farm_id"] == str(farm_a.pk)
+    assert sorted(line["farms"], key=lambda row: row["farm_name"]) == [
+        {"farm_id": str(farm_a.pk), "farm_name": "Nông trại A", "available_quantity": 10},
+        {"farm_id": str(small_farm.pk), "farm_name": "Nông trại B", "available_quantity": 1},
+    ]
+    assert quote["confirmation"]
+    # An explicit Farm without enough stock is rejected instead of being replaced.
+    body["lines"][0]["farm_id"] = str(small_farm.pk)
+    response = admin.post(QUOTE, body, format="json")
+    assert response.status_code == 409
+    assert error_code(response) == "store_stock_changed"
+    body["lines"][0]["farm_id"] = str(uuid4())
+    response = admin.post(QUOTE, body, format="json")
+    assert (response.status_code, error_code(response)) == (400, "store_farm_invalid")
+
+
+def test_delivered_quote_leaves_discontinued_price_to_the_admin(admin, store_product):
+    store_product.status = "discontinued"
+    store_product.is_published = False
+    store_product.is_active = False
+    store_product.save(update_fields=["status", "is_published", "is_active"])
+    body = recorded_body(store_product, status="delivered")
+    del body["lines"][0]["unit_price_vnd"]
+    quote = quote_body(admin, body)["data"]
+    line = quote["lines"][0]
+    assert (line["unit_price_vnd"], line["subtotal_vnd"], quote["total_vnd"]) == (None, None, None)
+    assert (line["farms"], line["suggested_farm_id"]) == ([], None)
+    unconfirmed = {**body, "confirmation": "0" * 64, "idempotency_key": str(uuid4())}
+    assert admin.post(ORDERS, unconfirmed, format="json").status_code == 400
+    body["lines"][0]["unit_price_vnd"] = "12000"
+    saved = StoreOrder.objects.get(pk=create_recorded(admin, body)["id"])
+    assert saved.status == "delivered"
+    # A discontinued Product cannot start an order that is still waiting.
+    waiting = recorded_body(store_product)
+    assert error_code(admin.post(QUOTE, waiting, format="json")) == "store_product_changed"
+
+
+def test_insufficient_farm_stock_rolls_back_everything(admin, store_product, payment_settings):
+    payload = confirm(admin, recorded_body(store_product, status="pending_delivery"))
+    FarmProductStockBatch.objects.update(quantity_units=1)
+    response = admin.post(ORDERS, payload, format="json")
+    assert response.status_code == 409
+    assert error_code(response) == "store_stock_changed"
+    for model in (
+        StoreOrder,
+        StoreOrderLine,
+        StoreOrderAction,
+        StoreStockAllocation,
+        StoreStockMovement,
+        StoreStockReservation,
+        AdminCreationReceipt,
+    ):
+        assert not model.objects.exists(), model
+
+
+def test_delivered_does_not_change_stock(admin, store_product, payment_settings):
+    before = list(FarmProductStockBatch.objects.values_list("pk", "quantity_units"))
+    body = recorded_body(store_product, status="delivered", quantity=3)
+    create_recorded(admin, body)
+    assert list(FarmProductStockBatch.objects.values_list("pk", "quantity_units")) == before
+    assert not StoreStockAllocation.objects.exists()
+    assert not StoreStockMovement.objects.exists()
+    waiting = recorded_body(store_product, quantity=10)
+    create_recorded(admin, waiting)  # All ten units are still available.
+
+
+def test_replay_same_key_creates_once(admin, store_product, payment_settings):
+    payload = confirm(admin, recorded_body(store_product))
+    first = admin.post(ORDERS, payload, format="json")
+    second = admin.post(ORDERS, payload, format="json")
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.data["meta"]["idempotent_replay"] is True
+    assert second.data["data"]["id"] == first.data["data"]["id"]
+    assert StoreOrder.objects.count() == StoreStockAllocation.objects.count() == 1
+    changed = deepcopy(payload)
+    changed["lines"][0]["quantity"] = 3
+    assert error_code(admin.post(ORDERS, changed, format="json")) == "store_idempotency_conflict"
+
+
+def test_changed_price_requires_fresh_confirmation(admin, store_product, payment_settings):
+    payload = confirm(admin, recorded_body(store_product))
+    payload["lines"][0]["unit_price_vnd"] = "41000"
+    response = admin.post(ORDERS, payload, format="json")
+    assert (response.status_code, error_code(response)) == (409, "store_requote_required")
+    assert not StoreOrder.objects.exists()
+
+
+@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+def test_recorded_order_not_referral_eligible(
+    admin, buyer, store_product, payment_settings, status
+):
+    data = create_recorded(admin, recorded_body(store_product, status=status, buyer=buyer))
+    if status == "pending_delivery":
+        assert act(admin, data, "deliver").status_code == 200
+    assert StoreOrder.objects.get(pk=data["id"]).referral_rewards_eligible is False
+    assert not StoreReferralReward.objects.exists()
+    assert not PointTransaction.objects.exists()
+
+
+def test_recorded_order_sends_no_notification(admin, buyer, store_product, payment_settings):
+    create_recorded(admin, recorded_body(store_product, buyer=buyer))
+    create_recorded(admin, recorded_body(store_product, status="pending_delivery", buyer=buyer))
+    create_recorded(admin, recorded_body(store_product, status="delivered", buyer=buyer))
+    assert mail.outbox == []
+
+
+def test_recorded_order_never_expires(admin, buyer, store_product, payment_settings, monkeypatch):
+    waiting = create_recorded(admin, recorded_body(store_product, buyer=buyer))
+    paid = create_recorded(admin, recorded_body(store_product, status="pending_delivery"))
+    later = timezone.now() + timedelta(days=90)
+    monkeypatch.setattr(timezone, "now", lambda: later)
+    assert expire_store_orders(now=later) == 0
+    for order, status in ((waiting, "payment_pending"), (paid, "pending_delivery")):
+        detail = admin.get(f"{ORDERS}/{order['id']}").data["data"]
+        assert (detail["status"], detail["expires_at"]) == (status, None)
+    assert StoreOrder.objects.filter(status="cancelled").count() == 0
+
+
+def test_transfer_report_keeps_no_deadline(admin, buyer, store_product, payment_settings):
+    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
+    client = buyer_client(buyer)
+    response = client.post(
+        f"/api/v1/public/store-orders/{data['id']}/report-transfer", {}, format="json"
+    )
+    assert response.status_code == 200, response.data
+    assert response.data["data"]["status"] == "payment_review"
+    assert response.data["data"]["expires_at"] is None
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert (saved.status, saved.expires_at) == ("payment_review", None)
+    # The remaining steps are the usual ones.
+    assert act(admin, data, "record-payment").status_code == 200
+    assert act(admin, data, "deliver").status_code == 200
+    saved.refresh_from_db()
+    assert (saved.status, saved.payment_status) == ("delivered", "received")
+
+
+def test_cancel_restores_stock(admin, buyer, store_product, payment_settings):
+    data = create_recorded(admin, recorded_body(store_product, quantity=10, buyer=buyer))
+    other = recorded_body(store_product, quantity=1)
+    assert admin.post(QUOTE, other, format="json").status_code == 409  # Nothing is left.
+    response = act(admin, data, "cancel", reason="Nhập nhầm")
+    assert response.status_code == 200, response.data
+    assert StoreOrder.objects.get(pk=data["id"]).status == "cancelled"
+    assert StoreStockMovement.objects.filter(kind="restock").count() == 1
+    quote_body(admin, other)
+
+
+def test_customer_cannot_cancel_recorded_order(admin, buyer, store_product, payment_settings):
+    waiting = create_recorded(admin, recorded_body(store_product, quantity=4, buyer=buyer))
+    paid = create_recorded(
+        admin, recorded_body(store_product, status="pending_delivery", quantity=3, buyer=buyer)
+    )
+    client = buyer_client(buyer)
+    for order, status in ((waiting, "payment_pending"), (paid, "pending_delivery")):
+        response = client.post(
+            f"/api/v1/public/store-orders/{order['id']}/cancel",
+            {"idempotency_key": str(uuid4())},
+            format="json",
+        )
+        assert (response.status_code, error_code(response)) == (409, "store_order_state_conflict")
+        assert StoreOrder.objects.get(pk=order["id"]).status == status
+    # After the customer reports a transfer the order is still the admin's to cancel.
+    client.post(f"/api/v1/public/store-orders/{waiting['id']}/report-transfer", {}, format="json")
+    response = client.post(
+        f"/api/v1/public/store-orders/{waiting['id']}/cancel",
+        {"idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert response.status_code == 409
+    assert not StoreStockMovement.objects.filter(kind="restock").exists()
+    assert act(admin, waiting, "cancel", reason="Khách đổi ý").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("status", "now", "delivery_days", "valid"),
+    [
+        ("payment_pending", datetime(2026, 12, 5, 16, 29, tzinfo=UTC), 0, True),  # 23:29
+        ("payment_pending", datetime(2026, 12, 5, 16, 30, tzinfo=UTC), 0, False),  # 23:30
+        ("payment_pending", datetime(2026, 12, 5, 16, 30, tzinfo=UTC), 1, True),
+        ("payment_pending", datetime(2026, 12, 5, 16, 59, tzinfo=UTC), 0, False),
+        ("payment_pending", datetime(2026, 12, 5, 17, 0, tzinfo=UTC), 0, True),  # next day
+        ("pending_delivery", datetime(2026, 12, 5, 16, 45, tzinfo=UTC), 0, True),
+    ],
+)
+def test_payment_pending_late_evening_delivers_next_day(
+    admin, store_product, monkeypatch, status, now, delivery_days, valid
+):
+    FarmProductStockBatch.objects.update(
+        start_date=now.date() - timedelta(days=3), end_date=now.date() + timedelta(days=100)
+    )
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    body = recorded_body(store_product, status=status)
+    body["placed_at"] = (now - timedelta(hours=2)).isoformat()
+    body["delivery_date"] = (
+        now.astimezone(VIETNAM).date() + timedelta(days=delivery_days)
+    ).isoformat()
+    response = admin.post(QUOTE, body, format="json")
+    if valid:
+        assert response.status_code == 200, response.data
+    else:
+        assert error_code(response) == "store_delivery_date_invalid"
+
+
+def test_delivery_date_is_rechecked_when_creating(
+    admin, store_product, payment_settings, monkeypatch
+):
+    now = datetime(2026, 12, 5, 16, 0, tzinfo=UTC)  # 23:00 in Vietnam
+    FarmProductStockBatch.objects.update(
+        start_date=now.date() - timedelta(days=3), end_date=now.date() + timedelta(days=100)
+    )
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    body = recorded_body(store_product)
+    body["placed_at"] = (now - timedelta(hours=2)).isoformat()
+    body["delivery_date"] = now.astimezone(VIETNAM).date().isoformat()
+    payload = confirm(admin, body)
+    later = now + timedelta(minutes=40)  # 23:40
+    monkeypatch.setattr(timezone, "now", lambda: later)
+    response = admin.post(ORDERS, payload, format="json")
+    assert (response.status_code, error_code(response)) == (400, "store_delivery_date_invalid")
+    assert not StoreOrder.objects.exists()
+
+
+def test_confirming_payment_records_bank_transfer(admin, buyer, store_product, payment_settings):
+    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
+    assert StoreOrder.objects.get(pk=data["id"]).payment_method == "bank_transfer"
+    assert act(admin, data, "record-payment").status_code == 200
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert (saved.status, saved.payment_method) == ("pending_delivery", "bank_transfer")
+    assert admin.get(f"{ORDERS}/{saved.pk}").data["data"]["payment_method"] == "bank_transfer"
+    # Orders that were not recorded by an admin are paid the same way.
+    plain = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data[
+        "data"
+    ]
+    assert approve(admin, plain).status_code == 200
+    assert StoreOrder.objects.get(pk=plain["id"]).payment_method == "bank_transfer"
+    assert act(admin, plain, "record-payment").status_code == 200
+    assert StoreOrder.objects.get(pk=plain["id"]).payment_method == "bank_transfer"
+
+
+def test_late_payment_on_cancelled_order_records_bank_transfer(
+    admin, buyer, store_product, payment_settings
+):
+    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
+    assert act(admin, data, "cancel", reason="Khách chưa chuyển").status_code == 200
+    assert StoreOrder.objects.get(pk=data["id"]).refund_status == "pending"
+    assert act(admin, data, "record-payment").status_code == 200
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert (saved.status, saved.payment_status) == ("cancelled", "refund_required")
+    assert saved.payment_method == "bank_transfer"
+
+
+def test_every_order_has_a_payment_method(admin, buyer, store_product, payment_settings):
+    saved = StoreOrder.objects.get(
+        pk=create_recorded(admin, recorded_body(store_product, status="pending_delivery"))["id"]
+    )
+    with pytest.raises(IntegrityError), transaction.atomic():
+        StoreOrder.objects.filter(pk=saved.pk).update(payment_method="")
+    plain = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data[
+        "data"
+    ]
+    assert plain["payment_method"] == "bank_transfer"
+    quote = admin.post(QUOTE, recorded_body(store_product), format="json").data["data"]
+    assert quote["payment_method"] == "bank_transfer"
+    free = recorded_body(store_product, status="pending_delivery", shipping_fee_vnd="0")
+    free["lines"][0]["unit_price_vnd"] = "0"
+    assert admin.post(QUOTE, free, format="json").data["data"]["payment_method"] == "bank_transfer"
+
+
+def test_delivered_recorded_order_cannot_request_refund(admin, buyer, store_product):
+    data = create_recorded(admin, recorded_body(store_product, status="delivered", buyer=buyer))
+    client = buyer_client(buyer)
+    response = client.post(
+        f"/api/v1/public/store-orders/{data['id']}/request-refund",
+        {"idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert response.status_code == 409
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert (saved.refund_requested_at, saved.refund_status, saved.status) == (
+        None,
+        None,
+        "delivered",
+    )
+    assert act(admin, data, "cancel", reason="Nhầm").status_code == 409
+
+
+def test_customer_order_still_expires(admin, store_product, payment_settings):
+    data = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data["data"]
+    assert approve(admin, data).status_code == 200
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert saved.status == "payment_pending"
+    assert saved.expires_at is not None
+    assert expire_store_orders(now=saved.expires_at + timedelta(minutes=1)) == 1
+
+
+def test_note_never_in_customer_or_share_payload(
+    admin, buyer, store_product, payment_settings, isolated_auth_rate_limits
+):
+    note = "Ghi chú nội bộ không được lộ"
+    data = create_recorded(admin, recorded_body(store_product, buyer=buyer, admin_note=note))
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert data["admin_note"] == note
+    assert admin.get(f"{ORDERS}/{saved.pk}").data["data"]["admin_note"] == note
+    listed = admin.get(ORDERS).data["data"][0]
+    assert "admin_note" not in listed and "payment_method" in listed
+    client = buyer_client(buyer)
+    token = admin.post(f"{ORDERS}/{saved.pk}/share", {}, format="json").json()["data"][
+        "share_token"
+    ]
+    shared = APIClient().post(
+        "/api/v1/public/store-order-shares/lookup", {"share_token": token}, format="json"
+    )
+    assert shared.status_code == 200
+    payloads = [
+        client.get(f"/api/v1/store-orders/{saved.pk}").data,
+        client.get("/api/v1/store-orders").data,
+        shared.json(),
+    ]
+    for payload in payloads:
+        assert note not in json.dumps(payload, default=str)
+        assert "admin_note" not in json.dumps(payload, default=str)
+        assert "payment_method" in json.dumps(payload, default=str)
+    customer = payloads[0]["data"]
+    assert customer["created_by_admin"] is True
+    assert customer["placed_at"] == saved.placed_at.isoformat()
+    assert "creation" not in customer
+
+
+def test_list_sorts_by_placed_at(admin, buyer, store_product, payment_settings):
+    now = timezone.now()
+    recent = recorded_body(
+        store_product, quantity=1, buyer=buyer, placed_at=(now - timedelta(days=1)).isoformat()
+    )
+    old = recorded_body(
+        store_product, quantity=1, buyer=buyer, placed_at=(now - timedelta(days=60)).isoformat()
+    )
+    first = create_recorded(admin, recent)  # Created first, placed last.
+    second = create_recorded(admin, old)
+
+    def ids(response):
+        return [item["id"] for item in response.data["data"]]
+
+    assert ids(admin.get(ORDERS, {"sort": "created_desc"})) == [first["id"], second["id"]]
+    assert ids(admin.get(ORDERS, {"sort": "created_asc"})) == [second["id"], first["id"]]
+    assert ids(buyer_client(buyer).get("/api/v1/store-orders")) == [first["id"], second["id"]]
+
+
+@pytest.mark.parametrize(
+    ("action", "extra"),
+    [
+        ("cancel", {"reason": "Kiểm tra"}),
+        ("deliver", {}),
+        ("record-payment", {}),
+        ("refund", {"amount_vnd": 105000, "note": "Kiểm tra"}),
+        ("close-refund-request", {"reason": "Kiểm tra"}),
+        ("restock", {"allocations": [{"allocation_id": str(uuid4()), "quantity": 1}]}),
+        ("approve", {"sources": [{"line_id": str(uuid4()), "farm_id": str(uuid4())}]}),
+    ],
+)
+def test_delivered_recorded_order_is_terminal(admin, store_product, action, extra):
+    order = create_recorded(admin, recorded_body(store_product, status="delivered"))
+    assert act(admin, order, action, **extra).status_code == 409
+    assert not StoreOrderAction.objects.exists()
+
+
+def test_transfer_details_require_bank_transfer(admin, buyer, store_product, payment_settings):
+    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert saved.transfer_content and saved.payment_method == "bank_transfer"
+    with pytest.raises(IntegrityError), transaction.atomic():
+        StoreOrder.objects.filter(pk=saved.pk).update(payment_method="cash")
+
+
+def test_recorded_order_keeps_the_real_creation_key(admin, buyer, store_product, payment_settings):
+    body = recorded_body(store_product, buyer=buyer)
+    data = create_recorded(admin, body)
+    saved = StoreOrder.objects.get(pk=data["id"])
+    assert str(saved.create_idempotency_key) == str(saved.admin_creation_receipt.key)

@@ -1184,7 +1184,10 @@ def report_store_transfer(
             order.transfer_reported_at = order.transfer_reported_at or now
             order.transfer_reported_by = user if user and user.is_authenticated else None
             order.expires_at = (
-                _workflow_deadline(order, order.transfer_reported_at)
+                # Admin-recorded orders never expire, even after a transfer report.
+                None
+                if order.admin_initial_status
+                else _workflow_deadline(order, order.transfer_reported_at)
                 if order.workflow_version == 2
                 else now + REVIEW_WINDOW
             )
@@ -1228,6 +1231,9 @@ def _cancel_pending_store_order_atomic(
     fingerprint = request_fingerprint({"request_refund": True} if request_refund else {})
     if _action_replay(order, "buyer_cancel", idempotency_key, fingerprint):
         return order, False
+    if order.admin_initial_status:
+        # Only an admin can cancel an order an admin recorded.
+        raise StoreOrderError("store_order_state_conflict")
     _lock_cancellation_resources(order, actor=user)
     if _expire_locked_order(order, now=timezone.now()):
         return order, True
@@ -1412,7 +1418,7 @@ def source_inventory(order, *, lines=None):
     now = timezone.now()
     if lines is None:
         lines = list(order.lines.order_by("position", "id"))
-    if order.is_historical:
+    if order.has_no_stock_sources:
         return {
             "refresh_required_before_approve": False,
             "lines": [
@@ -1839,14 +1845,13 @@ def _approve_store_order_atomic(
     order.approved_by = actor
     order.expires_at = (
         _workflow_deadline(order, order.approved_at)
-        if order.status == StoreOrderStatus.PAYMENT_PENDING
+        if order.status == StoreOrderStatus.PAYMENT_PENDING and not order.admin_initial_status
         else None
     )
     if order.total_vnd and order.workflow_version == 1:
-        order.payment_status = StorePaymentStatus.RECEIVED
-        if order.payment_received_at is None:
-            order.payment_received_at = decision_at
-            order.payment_received_by = actor
+        # Approving a legacy order records its receipt; keep an earlier receiver.
+        received_by = order.payment_received_by if order.payment_received_at else actor
+        mark_payment_received(order, actor=received_by, at=decision_at)
     order.save(
         update_fields=[
             "status",
@@ -1854,6 +1859,7 @@ def _approve_store_order_atomic(
             "approved_by",
             "expires_at",
             "payment_status",
+            "payment_method",
             "payment_received_at",
             "payment_received_by",
             "updated_at",
@@ -2131,6 +2137,21 @@ def _cancel_store_order_atomic(
     return order, False
 
 
+def mark_payment_received(order, *, actor, at=None, method=None, refund_required=False):
+    """The one place that turns an order's money state into received.
+
+    Every order is a bank transfer unless an admin recorded cash, so the method is
+    stored from creation; ``method`` only overrides it. Callers save the order.
+    """
+    order.payment_received_at = order.payment_received_at or at or timezone.now()
+    order.payment_received_by = actor
+    order.payment_status = (
+        StorePaymentStatus.REFUND_REQUIRED if refund_required else StorePaymentStatus.RECEIVED
+    )
+    if method:
+        order.payment_method = method
+
+
 @transaction.atomic
 def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_version=None):
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
@@ -2168,12 +2189,8 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
             context={"note": note.strip(), "amount_vnd": order.total_vnd, "already_received": True},
         )
         return order
-    order.payment_received_at = order.payment_received_at or timezone.now()
-    order.payment_received_by = actor
-    order.payment_status = (
-        StorePaymentStatus.REFUND_REQUIRED
-        if order.status == StoreOrderStatus.CANCELLED
-        else StorePaymentStatus.RECEIVED
+    mark_payment_received(
+        order, actor=actor, refund_required=order.status == StoreOrderStatus.CANCELLED
     )
     if order.workflow_version == 2 and order.status in {
         StoreOrderStatus.PAYMENT_PENDING,
@@ -2188,6 +2205,7 @@ def record_store_payment(*, order_id, actor, idempotency_key, note="", contract_
             "payment_received_at",
             "payment_received_by",
             "payment_status",
+            "payment_method",
             "status",
             "expires_at",
             "reconciliation_note",

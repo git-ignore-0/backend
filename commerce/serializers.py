@@ -1,4 +1,5 @@
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from django.utils.text import slugify
 from rest_framework import serializers
@@ -11,15 +12,26 @@ from commerce.models import (
     STORE_CHECKOUT_MAX_QUANTITY,
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     ProductStatus,
+    StoreOrderInitialStatus,
+    StorePaymentMethod,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from members.administrative_units import province_exists, ward_choices
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
+VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 MAX_POSITIVE_INTEGER = 2_147_483_647
 MAX_POSITIVE_BIG_INTEGER = 9_223_372_036_854_775_807
 ADMIN_ORDER_KINDS = ("new", "historical")
+ADMIN_STORE_ORDER_KINDS = (*ADMIN_ORDER_KINDS, "recorded")
+RECORDED_ORDER_ONLY_FIELDS = (
+    "initial_status",
+    "placed_at",
+    "delivered_at",
+    "payment_method",
+    "admin_note",
+)
 
 
 class StrictBooleanField(serializers.BooleanField):
@@ -410,13 +422,23 @@ class AdminStoreOrderLineSerializer(StoreSaleLineSerializer):
     unit_price_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
+    farm_id = serializers.UUIDField(required=False)
 
 
 class AdminStoreOrderQuoteSerializer(StrictSerializer):
-    kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS)
+    kind = serializers.ChoiceField(choices=ADMIN_STORE_ORDER_KINDS)
     buyer_user_id = serializers.UUIDField(required=False)
     guest = StoreGuestAddressSerializer(required=False)
-    delivery_date = serializers.DateField()
+    delivery_date = serializers.DateField(required=False)
+    initial_status = serializers.ChoiceField(
+        choices=StoreOrderInitialStatus.choices, required=False
+    )
+    placed_at = serializers.DateTimeField(required=False, default_timezone=VIETNAM)
+    delivered_at = serializers.DateTimeField(required=False, default_timezone=VIETNAM)
+    payment_method = serializers.ChoiceField(choices=StorePaymentMethod.choices, required=False)
+    admin_note = serializers.CharField(
+        max_length=2000, allow_blank=True, required=False, trim_whitespace=True
+    )
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     include_line_snapshot = serializers.BooleanField(required=False)
     lines = AdminStoreOrderLineSerializer(
@@ -426,9 +448,64 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
 
+    def validate_recorded(self, attrs):
+        required = {
+            field: "This field is required."
+            for field in ("initial_status", "placed_at")
+            if field not in attrs
+        }
+        if required:
+            raise serializers.ValidationError(required)
+        delivered = attrs["initial_status"] == StoreOrderInitialStatus.DELIVERED
+        if delivered:
+            if "delivered_at" not in attrs:
+                raise serializers.ValidationError({"delivered_at": "This field is required."})
+            if any("farm_id" in line for line in attrs["lines"]):
+                raise serializers.ValidationError(
+                    {"lines": "farm_id is not allowed for delivered orders."}
+                )
+            # The delivery date is the day of delivery, so it cannot disagree with it.
+            delivered_day = attrs["delivered_at"].astimezone(VIETNAM).date()
+            if attrs.setdefault("delivery_date", delivered_day) != delivered_day:
+                raise serializers.ValidationError(
+                    {"delivery_date": "Must be the day of delivered_at."}
+                )
+        else:
+            missing = {
+                field: "This field is required."
+                for field in ("delivery_date",)
+                if field not in attrs
+            }
+            if missing:
+                raise serializers.ValidationError(missing)
+            extra = {
+                field: "Allowed for delivered orders only."
+                for field in ("delivered_at", "payment_method")
+                if field in attrs
+            }
+            if extra:
+                raise serializers.ValidationError(extra)
+        if delivered:
+            attrs.setdefault("payment_method", StorePaymentMethod.BANK_TRANSFER)
+        attrs.setdefault("admin_note", "")
+        return attrs
+
     def validate(self, attrs):
         if ("buyer_user_id" in attrs) == ("guest" in attrs):
             raise serializers.ValidationError("Provide exactly one of buyer_user_id or guest.")
+        if attrs["kind"] == "recorded":
+            return self.validate_recorded(attrs)
+        recorded_only = {
+            field: "Allowed for recorded orders only."
+            for field in RECORDED_ORDER_ONLY_FIELDS
+            if field in attrs
+        }
+        if any("farm_id" in line for line in attrs["lines"]):
+            recorded_only["lines"] = "farm_id is allowed for recorded orders only."
+        if "delivery_date" not in attrs:
+            recorded_only.setdefault("delivery_date", "This field is required.")
+        if recorded_only:
+            raise serializers.ValidationError(recorded_only)
         historical = attrs["kind"] == "historical"
         if ("shipping_fee_vnd" in attrs) != historical:
             raise serializers.ValidationError(
@@ -444,6 +521,24 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
 class AdminStoreOrderCreateSerializer(AdminStoreOrderQuoteSerializer):
     idempotency_key = serializers.UUIDField()
     confirmation = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if attrs["kind"] != "recorded":
+            return attrs
+        # A quote may ask the Backend to suggest prices and Farms; creation may not.
+        required = {}
+        if "shipping_fee_vnd" not in attrs:
+            required["shipping_fee_vnd"] = "This field is required."
+        if any("unit_price_vnd" not in line for line in attrs["lines"]):
+            required["lines"] = "Every line must include unit_price_vnd."
+        elif attrs["initial_status"] != StoreOrderInitialStatus.DELIVERED and any(
+            "farm_id" not in line for line in attrs["lines"]
+        ):
+            required["lines"] = "Every line must include farm_id."
+        if required:
+            raise serializers.ValidationError(required)
+        return attrs
 
 
 class StoreOrderAccessSerializer(StrictSerializer):
@@ -538,6 +633,7 @@ class StoreOrderQuerySerializer(StrictSerializer):
 
 class AdminStoreOrderQuerySerializer(StoreOrderQuerySerializer):
     user_id = serializers.UUIDField(required=False)
+    created_by = serializers.ChoiceField(choices=["admin", "customer"], required=False)
 
     def to_internal_value(self, data):
         if hasattr(data, "getlist"):

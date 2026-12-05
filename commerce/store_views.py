@@ -28,6 +28,7 @@ from commerce.models import (
     StoreGuestLookupSession,
     StoreOrder,
     StoreOrderAction,
+    StoreOrderInitialStatus,
     StoreOrderLine,
     StoreStockAllocation,
 )
@@ -205,7 +206,12 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
     version = commerce_contract(request)
     require_order_contract(order, version, lines=lines)
     payment = None
-    if order.total_vnd and (order.workflow_version == 1 or order.approved_at is not None):
+    if (
+        order.total_vnd
+        and (order.workflow_version == 1 or order.approved_at is not None)
+        # An order recorded as delivered never had a payment step to show.
+        and order.admin_initial_status != StoreOrderInitialStatus.DELIVERED
+    ):
         payment = {
             "status": order.payment_status,
             "bank_bin": order.bank_bin_snapshot,
@@ -296,6 +302,9 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "cancelled_by": str(order.cancelled_by_id) if order.cancelled_by_id else None,
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
+        "placed_at": order.placed_at.isoformat(),
+        "payment_method": order.payment_method,
+        "created_by_admin": order.admin_creation_receipt_id is not None,
         "created_at": order.created_at.isoformat(),
         "updated_at": order.updated_at.isoformat(),
     }
@@ -308,9 +317,14 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         if order.admin_creation_receipt_id:
             actor_id = order.admin_creation_receipt.actor_id
             result["creation"] = {
-                "origin": "admin_historical" if order.is_historical else "admin",
+                "origin": "admin",
                 "actor_id": str(actor_id) if actor_id is not None else None,
             }
+            if order.admin_initial_status:
+                result["creation"]["initial_status"] = order.admin_initial_status
+        # The internal note is for admins only.
+        if admin:
+            result["admin_note"] = order.admin_note
     elif order.is_historical:
         result["is_historical"] = True
     if admin:
@@ -322,7 +336,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         result["allocation_suggestion"] = inventory.pop("suggestion")
         result["source_inventory"] = inventory
         result["allocations"] = []
-        if order.is_historical:
+        if order.has_no_stock_sources:
             return result
         prefetch_related_objects(
             lines,
@@ -628,7 +642,7 @@ class SelfStoreOrderListView(StoreAPIView):
         query.is_valid(raise_exception=True)
         now = timezone.now()
         rows = filter_order_list_status(
-            StoreOrder.objects.filter(buyer_user=request.user),
+            StoreOrder.objects.filter(buyer_user=request.user).order_by("-placed_at", "-id"),
             query.validated_data.get("status"),
             now=now,
         )
@@ -737,16 +751,19 @@ class AdminStoreOrderListView(StoreAPIView):
             rows = rows.filter(buyer_user_id=user_id)
         if payment_status := query.validated_data.get("payment_status"):
             rows = filter_order_list_payment_status(rows, payment_status, now=now)
+        if created_by := query.validated_data.get("created_by"):
+            rows = rows.filter(admin_creation_receipt__isnull=created_by == "customer")
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)
                 | Q(recipient_name_snapshot__icontains=search)
                 | phone_search(search, "phone_e164_snapshot")
             )
+        # Sort by when the order was placed, which Admin-recorded orders may backdate.
         rows = rows.order_by(
             {
-                "created_desc": "-created_at",
-                "created_asc": "created_at",
+                "created_desc": "-placed_at",
+                "created_asc": "placed_at",
                 "deadline_asc": "expires_at",
                 "total_desc": "-total_vnd",
             }[query.validated_data["sort"]],
