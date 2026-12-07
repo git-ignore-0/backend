@@ -328,17 +328,21 @@ def test_removed_receipt_replays_original_after_readd_and_is_scoped(
     source.refresh_from_db()
     prefix = f"/api/v1/admin/farms/{source.farm_id}/products"
     restored = farm_admin_api.post(
-        f"{prefix}/{source.product_id}/re-add",
+        f"{prefix}/bulk",
         {
             "idempotency_key": str(uuid4()),
-            "expected_link_id": str(source.pk),
-            "expected_version": source.version,
+            "items": [
+                {
+                    "product_id": str(source.product_id),
+                    "expected_source": {"id": str(source.pk), "version": source.version},
+                }
+            ],
         },
         format="json",
     )
-    assert restored.status_code == 200
-    assert restored.json()["data"]["available_quantity"] == 0
-    assert restored.json()["data"]["supply_generation"] == 2
+    assert restored.status_code == 201, restored.json()
+    readded = farm_admin_api.get(f"{prefix}/{source.product_id}").json()["data"]
+    assert (readded["available_quantity"], readded["supply_generation"]) == (0, 2)
     assert original_batch.supply_generation == 1
     assert FarmProductStockBatch.objects.count() == 1
 
@@ -366,7 +370,7 @@ def test_removed_receipt_replays_original_after_readd_and_is_scoped(
     other_farm = make_farm("Other")
     wrong_farm_url = bulk_url(other_farm.pk)
     assert farm_admin_api.post(wrong_farm_url, body, format="json").status_code == 409
-    for wrong_url in [wrong_farm_url, f"{prefix}/bulk", f"{prefix}/{source.product_id}/re-add"]:
+    for wrong_url in [wrong_farm_url, f"{prefix}/bulk"]:
         assert farm_admin_api.get(wrong_url, lookup).json() == missing.json()
 
     other_actor = type(active_user).objects.create_user(

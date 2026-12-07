@@ -1,5 +1,6 @@
 from datetime import timedelta
 from hashlib import sha256
+from unittest.mock import ANY
 from uuid import uuid4
 
 import pytest
@@ -24,6 +25,7 @@ from farms import services
 from farms.models import FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
 from farms.supply_request_serializers import FarmerProductListQuerySerializer
 from memberships.models import CSAStockHold
+from tests.farm_source_helpers import readd_request, remove_request
 from tests.test_farm_stock_batches import make_farm, make_product
 from tests.test_farmer_supply_requests import farmer_client, supply_payload
 from tests.test_farms_api import allocate_historical_farm_batch
@@ -642,11 +644,7 @@ def test_farm_supply_capability_changes_without_farm_version_change(farm_admin_a
     )
     assert_capability(True)
     source = FarmProduct.objects.get(farm=farm, product=product)
-    removed = farm_admin_api.post(
-        f"{url}/products/{product.pk}/remove",
-        {"expected_link_id": str(source.pk), "expected_version": source.version},
-        format="json",
-    )
+    removed = remove_request(farm_admin_api, farm.pk, product.pk, source.pk, source.version)
     assert removed.status_code == 200, removed.json()
     assert_capability(False)
     source.refresh_from_db()
@@ -676,11 +674,7 @@ def test_mixed_readd_keeps_historical_inventory_and_farmer_requests(farm_admin_a
         "/api/v1/farmer/supply-requests", supply_payload([source]), format="json"
     )
     assert requested.status_code == 201, requested.json()
-    removed = farm_admin_api.post(
-        f"{source_url}/remove",
-        {"expected_link_id": str(source.pk), "expected_version": source.version},
-        format="json",
-    )
+    removed = remove_request(farm_admin_api, farm.pk, product.pk, source.pk, source.version)
     assert removed.status_code == 200, removed.json()
     source.refresh_from_db()
     body = revision_command(item(new), item(product, source))
@@ -898,7 +892,8 @@ def test_zero_batch_source_projection_readd_and_first_supply(farm_admin_api):
     detail = farm_admin_api.get(url).json()["data"]
     assert detail["in_stock_product_count"] == 0
     assert detail["out_of_stock_product_count"] == 1
-    assert detail["capabilities"]["delete"]["reasons"][0]["code"] == "supplying_product"
+    # A product link with no batch yet was not used: the Farm can still be deleted.
+    assert detail["capabilities"]["delete"] == {"allowed": True, "reasons": [], "revision": ANY}
 
     with CaptureQueriesContext(connection) as source_queries:
         source = farm_admin_api.get(source_url).json()["data"]
@@ -918,38 +913,14 @@ def test_zero_batch_source_projection_readd_and_first_supply(farm_admin_api):
     assert source["capabilities"]["can_create_batch"]
     assert farm_admin_api.get(f"{source_url}/batches").json()["data"] == []
 
-    revision = {"expected_link_id": source["id"], "expected_version": source["version"]}
-    removed = farm_admin_api.post(f"{source_url}/remove", revision, format="json")
+    removed = remove_request(farm_admin_api, farm.pk, product.pk, source["id"], source["version"])
     assert removed.status_code == 200, removed.json()
     assert farm_admin_api.get(url).json()["data"]["capabilities"]["delete"]["allowed"]
-    body = dict(
-        revision, expected_version=removed.json()["data"]["version"], idempotency_key=str(uuid4())
-    )
-    readd_url = f"{source_url}/re-add"
-    assert (
-        farm_admin_api.post(readd_url, dict(body, quantity_units=2), format="json").status_code
-        == 400
-    )
-    restored = farm_admin_api.post(readd_url, body, format="json")
-    assert restored.status_code == 200, restored.json()
-    snapshot = restored.json()
-    assert snapshot["data"]["id"] == source["id"]
-    assert snapshot["data"]["supply_generation"] == 2
-    assert snapshot["data"]["version"] == 3
-    assert snapshot["data"]["batch_count"] == 0
-    assert "first_batch_id" not in snapshot["data"]
-    assert snapshot["meta"]["action_receipt"] == {
-        "action": "readd_farm_product",
-        "resource_id": source["id"],
-        "idempotency_key": body["idempotency_key"],
-    }
-    assert not snapshot["meta"]["idempotent_replay"]
-    snapshot["meta"]["idempotent_replay"] = True
-    lookup = {"creation_key": body["idempotency_key"]}
-    assert farm_admin_api.get(readd_url, lookup).json() == snapshot
-    assert farm_admin_api.post(readd_url, body, format="json").json() == snapshot
-    assert farm_admin_api.get(f"{url}/products/{uuid4()}/re-add", lookup).status_code == 404
-    assert farm_admin_api.get(link_url(farm), lookup).status_code == 404
+    restored = readd_request(farm_admin_api, farm.pk, product.pk, source["id"], 2)
+    assert restored.status_code == 201, restored.json()
+    current = farm_admin_api.get(source_url).json()["data"]
+    assert current["id"] == source["id"]
+    assert (current["supply_generation"], current["version"], current["batch_count"]) == (2, 3, 0)
     assert ContentAuditLog.objects.filter(action="farm.product.readd").count() == 1
     assert not FarmProductStockBatch.objects.exists()
     call_command("check_farm_product_lifecycle")
@@ -978,38 +949,6 @@ def test_zero_batch_source_projection_readd_and_first_supply(farm_admin_api):
     assert FarmProductStockBatch.objects.get().supply_generation == 2
     assert farm_admin_api.get(source_url).json()["data"]["available_quantity"] == 4
     print(f"Zero-batch source GET: {source_query_count}. First supply POST: {stock_query_count}.")
-
-
-def test_readd_receipt_replays_after_later_removal_and_farm_deletion(farm_admin_api):
-    farm = make_farm()
-    product = make_product()
-    source = FarmProduct.objects.create(
-        farm=farm, product=product, is_active=False, removed_at=timezone.now()
-    )
-    url = f"{farm_url(farm)}/products/{product.pk}"
-    body = dict(expected_link_id=str(source.pk), expected_version=1, idempotency_key=str(uuid4()))
-    restored = farm_admin_api.post(f"{url}/re-add", body, format="json")
-    assert restored.status_code == 200, restored.json()
-    conflict = farm_admin_api.post(f"{url}/re-add", dict(body, expected_version=2), format="json")
-    assert conflict.status_code == 409
-    assert error(conflict) == "idempotency_conflict"
-    removed = farm_admin_api.post(
-        f"{url}/remove", dict(expected_link_id=str(source.pk), expected_version=2), format="json"
-    )
-    assert removed.status_code == 200
-    assert farm_admin_api.delete(farm_url(farm)).status_code == 204
-
-    lookup = {"creation_key": body["idempotency_key"]}
-    recovered = farm_admin_api.get(f"{url}/re-add", lookup)
-    assert recovered.status_code == 200
-    assert recovered.json()["data"] is None
-    assert recovered.json()["meta"]["action_receipt"] == restored.json()["meta"]["action_receipt"]
-    assert recovered.json()["meta"]["idempotent_replay"] is True
-    assert farm_admin_api.post(f"{url}/re-add", body, format="json").json() == recovered.json()
-    wrong_farm = f"/api/v1/admin/farms/{uuid4()}/products/{product.pk}/re-add"
-    assert error(farm_admin_api.get(wrong_farm, lookup)) == "create_receipt_not_found"
-    assert ContentAuditLog.objects.filter(action="farm.product.readd").count() == 1
-    assert not FarmProductStockBatch.objects.exists()
 
 
 def test_farmer_can_request_link_only_product_public_stock_changes_at_approval(farm_admin_api):

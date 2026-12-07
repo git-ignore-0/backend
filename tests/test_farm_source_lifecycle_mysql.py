@@ -22,6 +22,7 @@ from farms import services as lifecycle
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships import csa_rounds
 from memberships.models import CSAQuotaHold, CSASelection, CSASelectionLine, CSAStockHold
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_product_lifecycle_locking import (
@@ -80,7 +81,7 @@ def test_remove_and_store_checkout_share_product_lock(
     command = source_command(source, active_user)
 
     removing, checkout = run_in_lock_order(
-        lambda: lifecycle.remove_farm_product(**command),
+        lambda: remove_source(**command),
         checkout_operation,
         left_first=remove_first,
     )
@@ -124,7 +125,7 @@ def test_remove_and_approval_protect_assigned_then_allocated_source(
     approval_key = uuid.uuid4()
 
     removing, approving = run_in_lock_order(
-        lambda: lifecycle.remove_farm_product(**source_command(source, active_user)),
+        lambda: remove_source(**source_command(source, active_user)),
         lambda: approve_store_order(
             order_id=order.pk,
             actor=active_user,
@@ -158,7 +159,7 @@ def test_remove_and_csa_save_keep_a_committed_stock_hold_covered(context, remove
     source = product.farm_offers.get()
 
     removing, selecting = run_in_lock_order(
-        lambda: lifecycle.remove_farm_product(**source_command(source, actor)),
+        lambda: remove_source(**source_command(source, actor)),
         lambda: save_selection(context),
         left_first=remove_first,
     )
@@ -205,7 +206,7 @@ def test_remove_serializes_with_an_ordinary_batch_write(
         return lifecycle.cancel_stock_batch(**batch_command)
 
     removing, writing = run_in_lock_order(
-        lambda: lifecycle.remove_farm_product(**command),
+        lambda: remove_source(**command),
         write_batch,
         left_first=remove_first,
     )
@@ -242,13 +243,13 @@ def test_concurrent_source_intents_apply_once(store_product, active_user, operat
     source = store_product.farm_offers.get()
     original = source.stock_batches.get()
     if operation == "readd":
-        source = lifecycle.remove_farm_product(**source_command(source, active_user))
+        source = remove_source(**source_command(source, active_user))
     command = source_command(source, active_user)
 
     def apply_intent():
         if operation == "remove":
-            return lifecycle.remove_farm_product(**command)
-        return lifecycle.readd_farm_product(**command, idempotency_key=uuid.uuid4())
+            return remove_source(**command)
+        return readd_source(**command, idempotency_key=uuid.uuid4())
 
     winning, stale = run_in_lock_order(apply_intent, apply_intent, left_first=True)
 
@@ -281,11 +282,11 @@ def test_readd_rechecks_product_status_after_waiting_for_lock(
     store_product, active_user, readd_first
 ):
     source = store_product.farm_offers.get()
-    source = lifecycle.remove_farm_product(**source_command(source, active_user))
+    source = remove_source(**source_command(source, active_user))
     command = source_command(source, active_user)
 
     readding, discontinuing = run_in_lock_order(
-        lambda: lifecycle.readd_farm_product(**command, idempotency_key=uuid.uuid4()),
+        lambda: readd_source(**command, idempotency_key=uuid.uuid4()),
         lambda: discontinue(store_product, active_user),
         left_first=readd_first,
     )

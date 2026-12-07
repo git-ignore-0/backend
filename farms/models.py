@@ -149,6 +149,9 @@ class FarmProductStockBatch(models.Model):
         blank=True,
         on_delete=models.PROTECT,
     )
+    # When the supply this batch belongs to was removed. Set as the product is re-added,
+    # since re-adding clears the source's ``removed_at``.
+    retired_at = models.DateTimeField(null=True, blank=True, editable=False)
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -185,6 +188,62 @@ class FarmProductStockBatch(models.Model):
             self.unit_label_vi_snapshot = product.unit_label_vi
             self.unit_label_en_snapshot = product.unit_label_en
         return super().save(*args, **kwargs)
+
+
+class FarmStockWriteOffKind(models.TextChoices):
+    EXPIRED = "expired", "Expired"
+    CANCELLED = "cancelled", "Cancelled"
+    DAMAGED = "damaged", "Damaged"
+    LOST = "lost", "Lost"
+
+
+AUTOMATIC_WRITE_OFF_KINDS = (FarmStockWriteOffKind.EXPIRED, FarmStockWriteOffKind.CANCELLED)
+MANUAL_WRITE_OFF_KINDS = (FarmStockWriteOffKind.DAMAGED, FarmStockWriteOffKind.LOST)
+
+
+class FarmStockWriteOff(models.Model):
+    """Append-only stock that left a batch without a sale."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(
+        FarmProductStockBatch, related_name="write_offs", on_delete=models.PROTECT
+    )
+    kind = models.CharField(max_length=10, choices=FarmStockWriteOffKind.choices)
+    quantity = models.PositiveIntegerField()
+    effective_date = models.DateField()
+    reason = models.CharField(max_length=500, blank=True, default="")
+    idempotency_key = models.UUIDField()
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="farm_stock_write_offs",
+        on_delete=models.SET_NULL,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        indexes = [
+            models.Index(fields=["batch", "kind"], name="farms_writeoff_batch_kind_idx"),
+            models.Index(fields=["effective_date"], name="farms_writeoff_date_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["batch", "idempotency_key"], name="farms_writeoff_idempotent"
+            ),
+            models.CheckConstraint(
+                condition=Q(quantity__gt=0), name="farms_writeoff_quantity_positive"
+            ),
+            models.CheckConstraint(
+                condition=Q(kind__in=[kind.value for kind in AUTOMATIC_WRITE_OFF_KINDS])
+                | (Q(kind__in=[kind.value for kind in MANUAL_WRITE_OFF_KINDS]) & ~Q(reason="")),
+                name="farms_writeoff_kind_reason",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.kind}:{self.batch_id}:{self.quantity}"
 
 
 class FarmFarmerLink(models.Model):

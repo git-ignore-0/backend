@@ -15,6 +15,7 @@ from content.models import AdminCreationReceipt, ContentAuditLog
 from farms import services
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from farms.serializers import BulkStockBatchWriteSerializer
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_bulk_supply import bulk_payload
@@ -77,7 +78,7 @@ def test_overlapping_bulk_reversed_input(store_product, active_user, same_key, b
 def test_bulk_against_supply_and_farm_writers(store_product, active_user, bulk_first, operation):
     source = store_product.farm_offers.get()
     if operation == "readd":
-        services.remove_farm_product(
+        remove_source(
             farm_id=source.farm_id,
             product_id=source.product_id,
             expected_link_id=source.pk,
@@ -96,8 +97,8 @@ def test_bulk_against_supply_and_farm_writers(store_product, active_user, bulk_f
     values = {"start_date": bulk["start_date"], "end_date": bulk["end_date"], "quantity_units": 2}
     writers = {
         "single": lambda: services.create_stock_batch(**revision, data=values),
-        "remove": lambda: services.remove_farm_product(**revision),
-        "readd": lambda: services.readd_farm_product(**revision, idempotency_key=uuid4()),
+        "remove": lambda: remove_source(**revision),
+        "readd": lambda: readd_source(**revision, idempotency_key=uuid4()),
         "product": lambda: transition_product(
             actor=active_user,
             product_id=source.product_id,

@@ -8,8 +8,8 @@ from django.utils import timezone
 
 from commerce.models import StoreStockAllocation, StoreStockMovement
 from content.models import ContentAuditLog
-from farms import services
 from farms.models import FarmProduct, FarmProductStockBatch
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.historical_csa_helpers import (
     legacy_cancel_order,
     legacy_membership,
@@ -255,9 +255,9 @@ def test_lifecycle_rollback_blocks_after_source_has_real_transitions(
         "expected_link_id": source.pk,
         "actor": active_user,
     }
-    removed = services.remove_farm_product(**intent, expected_version=source.version)
+    removed = remove_source(**intent, expected_version=source.version)
     if readded:
-        services.readd_farm_product(
+        readd_source(
             **intent,
             expected_version=removed.version,
             idempotency_key=uuid4(),

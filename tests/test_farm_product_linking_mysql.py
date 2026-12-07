@@ -14,6 +14,7 @@ from farms import services, supply_requests
 from farms.farmer_links import write_farmer_link
 from farms.models import Farm, FarmProduct, FarmProductStockBatch, FarmSupplyRequest
 from memberships.models import CSAStockHold
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_bulk_supply_mysql import command as supply_command
@@ -87,7 +88,7 @@ def assert_links(farm, product_ids, *, restored=None):
 
 def removed_source(farm, product_id, actor):
     source = FarmProduct.objects.create(farm=farm, product_id=product_id)
-    return services.remove_farm_product(**source_command(source, actor))
+    return remove_source(**source_command(source, actor))
 
 
 @pytest.mark.parametrize("left_first", [True, False], ids=["left-first", "right-first"])
@@ -292,10 +293,8 @@ def submit_for_empty_source(source, actor):
 
 def test_concurrent_readd_with_the_same_key_replays_once(active_user):
     source = FarmProduct.objects.create(farm=make_farm(), product=make_product())
-    source = services.remove_farm_product(**source_command(source, active_user))
-    readd = partial(
-        services.readd_farm_product, **source_command(source, active_user), idempotency_key=uuid4()
-    )
+    source = remove_source(**source_command(source, active_user))
+    readd = partial(readd_source, **source_command(source, active_user), idempotency_key=uuid4())
 
     restoring, replaying = run_in_lock_order(readd, readd, left_first=True)
 
@@ -318,10 +317,10 @@ def test_readd_serializes_with_stale_source_operations(
     source = FarmProduct.objects.create(farm=make_farm(), product=make_product())
     if operation == "farmer-approval":
         entry = submit_for_empty_source(source, active_user)
-    source = services.remove_farm_product(**source_command(source, active_user))
+    source = remove_source(**source_command(source, active_user))
     revision = source_command(source, active_user)
     if operation == "remove":
-        other = partial(services.remove_farm_product, **revision)
+        other = partial(remove_source, **revision)
     elif operation == "farmer-approval":
         other = partial(
             supply_requests.decide_supply_request,
@@ -333,7 +332,7 @@ def test_readd_serializes_with_stale_source_operations(
     else:
         other = partial(services.create_stock_batches_bulk, **supply_command([source], active_user))
 
-    restoring_operation = partial(services.readd_farm_product, **revision, idempotency_key=uuid4())
+    restoring_operation = partial(readd_source, **revision, idempotency_key=uuid4())
     if revision_aware:
         new = make_product("NEW")
         restoring_operation = link_operation(
@@ -380,9 +379,7 @@ def test_mixed_and_single_readd_do_not_both_change_the_same_generation(active_us
     new, product = make_product("NEW"), make_product("RESTORE")
     source = removed_source(farm, product.pk, active_user)
     mixed = link_operation(farm, active_user, [new.pk, product.pk], removed=source)
-    single = partial(
-        services.readd_farm_product, **source_command(source, active_user), idempotency_key=uuid4()
-    )
+    single = partial(readd_source, **source_command(source, active_user), idempotency_key=uuid4())
     results = run_in_lock_order(mixed, single, left_first=mixed_first)
 
     winning, losing = results if mixed_first else reversed(results)

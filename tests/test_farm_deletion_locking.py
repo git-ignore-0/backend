@@ -32,11 +32,10 @@ from farms.services import (
     delete_farm,
     delete_growth_tracker_profile,
     link_farm_products,
-    readd_farm_product,
-    remove_farm_product,
     update_farm,
     update_growth_tracker_profile,
 )
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_farm_lifecycle_locking import record_resource_locks, second_product_at_same_farm
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
 from tests.test_product_lifecycle_locking import run_in_lock_order
@@ -64,7 +63,7 @@ def another_farm():
 
 
 def remove_supply(source, actor):
-    return remove_farm_product(
+    return remove_source(
         farm_id=source.farm_id,
         product_id=source.product_id,
         expected_link_id=source.pk,
@@ -94,8 +93,7 @@ def test_farm_deletion_locks_only_its_stock_sources_in_order(
     first_batch = first_source.stock_batches.get()
     second_batch = second_product_at_same_farm(store_product)
     second_source = second_batch.farm_product
-    remove_supply(first_source, active_user)
-    remove_supply(second_source, active_user)
+    # Untouched batches are deleted with the Farm; another Farm covers no order here.
     farm_id = first_source.farm_id
     product_ids = sorted([first_source.product_id, second_source.product_id])
     other_source, other_batch = alternate_supply(store_product, active_user, stock_data)
@@ -116,6 +114,8 @@ def test_farm_deletion_locks_only_its_stock_sources_in_order(
     )
     assert not Farm.objects.filter(pk=farm_id).exists()
     assert Product.objects.filter(pk__in=product_ids).count() == 2
+    deleted = [first_batch.pk, second_batch.pk]
+    assert not FarmProductStockBatch.objects.filter(pk__in=deleted).exists()
     assert FarmProduct.objects.filter(pk=other_source.pk).exists()
     assert FarmProductStockBatch.objects.filter(pk=other_batch.pk).exists()
 
@@ -213,7 +213,7 @@ def test_mysql_farm_deletion_and_attachment_serialize(
         lock_model = Product
 
         def attach():
-            return readd_farm_product(
+            return readd_source(
                 farm_id=farm_id,
                 product_id=store_product.pk,
                 expected_link_id=removed.pk,

@@ -42,6 +42,12 @@ After editing translations, run the command below and commit both the `.po` and 
 
 Run this worker periodically to process eligible orders that have reached `expires_at`, including new orders created in the CMS. See the [command](../commerce/management/commands/expire_store_orders.py) and [Store service](../commerce/store_orders.py).
 
+```bash
+.venv/bin/python manage.py close_stock_batches --batch-size 500 --verbosity 0
+```
+
+Run this worker once a day shortly after midnight Vietnam time. It writes off the stock left in expired, cancelled, and retired Farm stock batches as `FarmStockWriteOff` rows, so every unit that leaves a batch has a record. It is safe to rerun. Stock still in a batch on the day it closed is written off on that day; stock that a cancelled order returns after the batch closed is written off on the day a run finds it, so the closing day never goes below zero. The first run after deploying also backfills older batches. Deactivating a Farm does not close its batches, because the Farm can be reactivated; they still close when they expire or are cancelled. See the [command](../farms/management/commands/close_stock_batches.py) and [write-off service](../farms/write_offs.py).
+
 Use the [CSA expiry command](../memberships/management/commands/expire_csa_purchase_requests.py) to preview overdue purchase requests. Run without `--dry-run` to expire eligible requests.
 
 ```bash

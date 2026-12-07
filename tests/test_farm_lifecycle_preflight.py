@@ -214,3 +214,44 @@ def test_current_preflight_checks_exact_user_quota_owner_without_writes(
     with pytest.raises(FarmProductLifecyclePreflightError, match="store_quota_reservation_scope"):
         validate_lifecycle_preflight(apps, connection)
     assert StoreOrder.objects.get(pk=order.pk).buyer_user_id == other.pk
+
+
+def test_preflight_coverage_subtracts_written_off_stock(store_product, payment_settings):
+    from farms.models import FarmStockWriteOff
+    from farms.preflight import (
+        FarmProductLifecyclePreflightError,
+        validate_lifecycle_preflight,
+    )
+
+    batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
+    _place_guest_order(store_product)
+    # Written before the hold could stop it: 10 received, 6 lost, 10 still held.
+    FarmStockWriteOff.objects.create(
+        batch=batch,
+        kind="damaged",
+        quantity=6,
+        reason="Dập",
+        effective_date=timezone.localdate(),
+        idempotency_key=uuid.uuid4(),
+    )
+    with pytest.raises(
+        FarmProductLifecyclePreflightError,
+        match=rf"coverage_deficit.*{store_product.pk}.*available=4.*demand=10",
+    ):
+        validate_lifecycle_preflight(apps, connection)
+
+
+def test_preflight_runs_on_a_schema_before_write_offs(store_product):
+    from farms.preflight import validate_lifecycle_preflight
+
+    class Before0011:
+        # farms 0010: the write-off table does not exist yet.
+        def get_model(self, app, model):
+            if (app, model) == ("farms", "FarmStockWriteOff"):
+                raise LookupError(model)
+            return apps.get_model(app, model)
+
+        def __getattr__(self, name):
+            return getattr(apps, name)
+
+    validate_lifecycle_preflight(Before0011(), connection)

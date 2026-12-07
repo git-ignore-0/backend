@@ -24,6 +24,7 @@ from farms import services
 from farms.models import Farm, FarmProduct
 from memberships.csa_rounds import effective_stock_hold_rows
 from memberships.models import CSAStockHold
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save
 from tests.test_farms_api import farm_payload
@@ -54,12 +55,9 @@ def values(quantity, *, days=0):
     }
 
 
-def readd_source(removed, actor):
-    receipt, created = services.readd_farm_product(
-        **intent(removed, actor), idempotency_key=uuid.uuid4()
-    )
+def restore(removed, actor):
+    _receipt, created = readd_source(**intent(removed, actor), idempotency_key=uuid.uuid4())
     assert created is True
-    assert receipt.resource_id == removed.pk
     return FarmProduct.objects.get(pk=removed.pk)
 
 
@@ -73,7 +71,7 @@ def test_remove_preserves_link_and_batches_for_every_product_status(
         status=status, is_active=status != "discontinued", is_published=status == "active"
     )
 
-    removed = services.remove_farm_product(**intent(source, active_user))
+    removed = remove_source(**intent(source, active_user))
 
     assert removed.pk == source.pk
     assert removed.removed_by_id == active_user.pk
@@ -98,7 +96,7 @@ def test_readd_preserves_id_and_excludes_all_past_generations(store_product, act
     source = store_product.farm_offers.get()
     old = source.stock_batches.get()
     source.stock_batches.create(**values(50, days=1))
-    removed = services.remove_farm_product(**intent(source, active_user))
+    removed = remove_source(**intent(source, active_user))
     with pytest.raises(services.FarmConflict, match="^farm_product_removed$"):
         services.link_farm_products(
             farm_id=source.farm_id,
@@ -106,7 +104,7 @@ def test_readd_preserves_id_and_excludes_all_past_generations(store_product, act
             actor=active_user,
             idempotency_key=uuid.uuid4(),
         )
-    restored = readd_source(removed, active_user)
+    restored = restore(removed, active_user)
     assert restored.pk == source.pk
     assert restored.removed_at is None and restored.removed_by is None
     assert (restored.version, restored.supply_generation) == (3, 2)
@@ -134,8 +132,8 @@ def test_readd_preserves_id_and_excludes_all_past_generations(store_product, act
         services.cancel_stock_batch(**kwargs)
 
     restored.refresh_from_db()
-    removed_again = services.remove_farm_product(**intent(restored, active_user))
-    current = readd_source(removed_again, active_user)
+    removed_again = remove_source(**intent(restored, active_user))
+    current = restore(removed_again, active_user)
     assert current.pk == source.pk
     assert current.supply_generation == 3
     assert source.stock_batches.count() == 4
@@ -149,17 +147,15 @@ def test_readd_preserves_id_and_excludes_all_past_generations(store_product, act
 def test_stale_or_wrong_link_intent_and_non_selling_readd_are_rejected(store_product, active_user):
     source = store_product.farm_offers.get()
     with pytest.raises(services.FarmConflict, match="farm_product_identity_changed"):
-        services.remove_farm_product(
-            **(intent(source, active_user) | {"expected_link_id": uuid.uuid4()})
-        )
-    removed = services.remove_farm_product(**intent(source, active_user))
+        remove_source(**(intent(source, active_user) | {"expected_link_id": uuid.uuid4()}))
+    removed = remove_source(**intent(source, active_user))
     with pytest.raises(services.FarmConflict, match="farm_product_version_conflict"):
-        services.readd_farm_product(**intent(source, active_user), idempotency_key=uuid.uuid4())
+        readd_source(**intent(source, active_user), idempotency_key=uuid.uuid4())
     Product.objects.filter(pk=store_product.pk).update(
         status="discontinued", is_active=False, is_published=False
     )
-    with pytest.raises(services.FarmConflict, match="product_not_selling"):
-        services.readd_farm_product(**intent(removed, active_user), idempotency_key=uuid.uuid4())
+    with pytest.raises(services.FarmConflict, match="product_inactive"):
+        readd_source(**intent(removed, active_user), idempotency_key=uuid.uuid4())
     assert source.stock_batches.count() == 1
 
 
@@ -167,15 +163,15 @@ def test_source_transition_rolls_back_if_audit_cannot_be_saved(
     store_product, active_user, monkeypatch
 ):
     source = store_product.farm_offers.get()
-    removed = services.remove_farm_product(**intent(source, active_user))
+    removed = remove_source(**intent(source, active_user))
 
-    def fail(**kwargs):
+    def fail(*args, **kwargs):
         raise RuntimeError("audit write failed")
 
     key = uuid.uuid4()
-    monkeypatch.setattr(services, "audit", fail)
+    monkeypatch.setattr(ContentAuditLog.objects, "bulk_create", fail)
     with pytest.raises(RuntimeError, match="audit write failed"):
-        services.readd_farm_product(**intent(removed, active_user), idempotency_key=key)
+        readd_source(**intent(removed, active_user), idempotency_key=key)
     removed.refresh_from_db()
     assert (removed.is_active, removed.version, removed.supply_generation) == (False, 2, 1)
     assert removed.removed_by_id == active_user.pk
@@ -212,7 +208,7 @@ def test_remove_covers_legacy_store_and_csa_demand_without_assigning_holds(
     other.stock_batches.create(**values(remaining))
     if remaining == 3:
         with pytest.raises(services.FarmConflict, match="farm_product_supply_shortfall") as error:
-            services.remove_farm_product(**intent(source, actor))
+            remove_source(**intent(source, actor))
         assert error.value.context == {
             "required_units": 2,
             "remaining_units": 1,
@@ -220,13 +216,34 @@ def test_remove_covers_legacy_store_and_csa_demand_without_assigning_holds(
         }
         assert not ContentAuditLog.objects.filter(action="farm.product.remove").exists()
     else:
-        services.remove_farm_product(**intent(source, actor))
+        remove_source(**intent(source, actor))
     source.refresh_from_db()
     assert (source.removed_at is not None) == (remaining == 5)
     reservation = order.lines.get().stock_reservations.get()
     assert (reservation.farm_id, reservation.released_at) == (None, None)
     hold = CSAStockHold.objects.get(selection=selection)
     assert (hold.farm_id, hold.quantity) == (None, 2)
+
+
+def test_source_without_stock_is_not_blocked_by_a_shortfall_it_does_not_change(
+    context, payment_settings
+):
+    actor, product, _, _, _ = context
+    source = product.farm_offers.get()
+    selection = save(context)
+    order = order_for(product, expected_available=8)
+    selection.stock_holds.update(farm=None)
+    order.lines.get().stock_reservations.update(farm=None)
+    # The only stock ended yesterday, so the 4 unplaced units are already short.
+    source.stock_batches.update(end_date=timezone.localdate() - timedelta(days=1))
+    empty = FarmProduct.objects.create(
+        farm=Farm.objects.create(**farm_payload(name_en="Empty farm")), product=product
+    )
+
+    assert services.farm_product_deletion_blocker(empty) is None
+    remove_source(**intent(empty, actor))
+    empty.refresh_from_db()
+    assert empty.removed_at is not None
 
 
 @pytest.mark.parametrize("terminal", [StoreOrderStatus.DELIVERED, StoreOrderStatus.CANCELLED])
@@ -250,20 +267,20 @@ def test_open_allocation_blocks_even_with_other_farm_and_terminal_keeps_history(
     # An elapsed payment deadline does not make an allocated order terminal.
     StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
     with pytest.raises(services.FarmConflict, match="farm_product_has_open_allocations") as error:
-        services.remove_farm_product(**intent(source, active_user))
+        remove_source(**intent(source, active_user))
     assert error.value.context["orders"] == [
         {"id": str(order.pk), "reference_code": order.reference_code}
     ]
 
     StoreOrder.objects.filter(pk=order.pk).update(status=terminal)
-    removed = services.remove_farm_product(**intent(source, active_user))
+    removed = remove_source(**intent(source, active_user))
     assert removed.removed_at is not None
     allocation = StoreStockAllocation.objects.get(line=line, batch=batch)
     assert StoreStockMovement.objects.get(allocation=allocation, kind="sale").quantity == 2
     assert order.lines.get().sku_snapshot == store_product.sku
 
     if terminal == StoreOrderStatus.CANCELLED:
-        restored = readd_source(removed, active_user)
+        restored = restore(removed, active_user)
         services.create_stock_batch(**intent(restored, active_user), data=values(4))
         with pytest.raises(StoreOrderError, match="store_restock_invalid") as error:
             restock_store_order(
@@ -289,14 +306,14 @@ def test_only_current_generation_enters_public_farm_store_and_csa_totals(context
 
     actor, product, _, _, _ = context
     source = product.farm_offers.get()
-    removed = services.remove_farm_product(**intent(source, actor))
+    removed = remove_source(**intent(source, actor))
     alternate = FarmProduct.objects.create(
         farm=Farm.objects.create(**farm_payload(name_en="Alternate stock")), product=product
     )
     alternate.stock_batches.create(**values(5))
     selection = save(context)
 
-    current = readd_source(removed, actor)
+    current = restore(removed, actor)
     assert active_product_stock_totals([product.pk]) == {product.pk: 5}
     first = services.create_stock_batch(**intent(current, actor), data=values(4))
     assert first.supply_generation == 2
@@ -351,7 +368,7 @@ def test_remove_checks_shortfall_even_if_target_already_contributes_zero(removal
     )
 
     with pytest.raises(services.FarmConflict, match="farm_product_supply_shortfall") as error:
-        services.remove_farm_product(**intent(source, actor))
+        remove_source(**intent(source, actor))
 
     assert error.value.context == {"required_units": 2, "remaining_units": 0, "shortfall_units": 2}
     assert services.farm_product_queryset().get(pk=source.pk).available_quantity == 0
@@ -400,7 +417,7 @@ def test_removing_last_source_preserves_public_product_and_activation_does_not_r
     public = f"/api/v1/public/store-products/{store_product.slug}?locale=vi"
     assert client.get(public).json()["data"]["available_quantity"] == 10
 
-    services.remove_farm_product(**intent(source, active_user))
+    remove_source(**intent(source, active_user))
     still_listed = client.get(public)
     assert still_listed.status_code == 200
     assert still_listed.json()["data"]["id"] == str(store_product.pk)

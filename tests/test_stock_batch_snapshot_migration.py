@@ -13,6 +13,12 @@ PRODUCTS = ("commerce", "0019_product_sale_mode")
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
+def migrate_to_latest():
+    """Leave every later migration applied, as the other tests expect."""
+    executor = MigrationExecutor(connection)
+    executor.migrate(executor.loader.graph.leaf_nodes())
+
+
 def old_schema():
     executor = MigrationExecutor(connection)
     executor.migrate([PREVIOUS, PRODUCTS])
@@ -99,7 +105,7 @@ def test_backfills_proven_configuration_and_keeps_batch_data(mode, case):
             finally:
                 products.update(sale_mode=mode, min_order_quantity=product.min_order_quantity)
     finally:
-        MigrationExecutor(connection).migrate([SNAPSHOTS])
+        migrate_to_latest()
 
 
 @pytest.mark.parametrize("removed", [True, False])
@@ -130,7 +136,7 @@ def test_refuses_ambiguous_historical_batch_before_creating_columns(removed):
             updated_at=min(batch.created_at, source.removed_at or batch.created_at)
             - timedelta(seconds=1)
         )
-        MigrationExecutor(connection).migrate([SNAPSHOTS])
+        migrate_to_latest()
 
 
 @pytest.mark.parametrize(
@@ -180,7 +186,9 @@ def test_snapshot_rollback_requires_exact_original_units(changed):
             with pytest.raises(RuntimeError, match="Rollback would lose history"):
                 executor.migrate(target)
             assert SNAPSHOTS in MigrationExecutor(connection).loader.applied_migrations
-            assert batches.values().get(pk=batch.pk) == original
+            # Later batch columns were unapplied before the snapshot migration refused.
+            kept = [field for field in original if field != "retired_at"]
+            assert batches.values(*kept).get(pk=batch.pk) == {k: original[k] for k in kept}
         else:
             executor.migrate(target)
             assert SNAPSHOTS not in MigrationExecutor(connection).loader.applied_migrations

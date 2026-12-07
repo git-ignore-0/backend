@@ -1,5 +1,5 @@
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from uuid import uuid4
 
 import pytest
@@ -29,9 +29,12 @@ from farms.models import (
     FarmPhoto,
     FarmProduct,
     FarmProductStockBatch,
+    FarmStockWriteOff,
     LegacyFarmWeeklySupply,
 )
 from farms.services import FarmConflict, delete_farm
+from farms.write_offs import close_stock_batches
+from tests.farm_source_helpers import delete_farm_request, readd_request, remove_request
 from tests.test_farm_stock_batches import make_product
 from tests.test_product_lifecycle_locking import checkout_operation as checkout_operation
 from tests.test_store_orders import approve_review_order
@@ -82,7 +85,7 @@ def test_admin_can_manage_canonical_farm_without_creating_tracker_profile(farm_a
     detail = farm_admin_api.get(f"/api/v1/admin/farms/{data['id']}")
     assert detail["Cache-Control"] == "private, no-store"
     assert detail.json()["data"]["capabilities"] == {
-        "delete": {"allowed": True, "reasons": []},
+        "delete": {"allowed": True, "reasons": [], "revision": ANY},
         "can_add_supply": False,
     }
 
@@ -347,7 +350,7 @@ def test_farm_api_handles_records_removed_after_preflight(farm_admin_api):
         unit_label_en="pack",
         retail_price_vnd=10000,
     )
-    link = FarmProduct.objects.create(farm=farm, product=product)
+    FarmProduct.objects.create(farm=farm, product=product)
     base = f"/api/v1/admin/farms/{farm.pk}"
     with patch("farms.views.AdminFarmBulkProductLinkView.write", side_effect=Farm.DoesNotExist):
         response = farm_admin_api.post(
@@ -356,13 +359,6 @@ def test_farm_api_handles_records_removed_after_preflight(farm_admin_api):
             format="json",
         )
     assert response.status_code == 404
-    with patch("farms.views.remove_farm_product", side_effect=FarmConflict("farm_product_changed")):
-        response = farm_admin_api.post(
-            f"{base}/products/{product.pk}/remove", lifecycle_command(link), format="json"
-        )
-    assert response.status_code == 409
-    assert FarmProduct.objects.filter(pk=link.pk).exists()
-
     with patch("farms.views.update_farm", side_effect=Farm.DoesNotExist):
         response = farm_admin_api.patch(
             base, {"version": farm.version, "name_en": "Changed"}, format="json"
@@ -413,13 +409,8 @@ def test_farm_api_requires_admin(active_user, access_token):
     source = FarmProduct.objects.create(farm=farm, product=make_product())
     base = f"/api/v1/admin/farms/{farm.pk}/products/{source.product_id}"
     assert client.get(base).status_code == 403
-    assert client.get(f"{base}/history").status_code == 403
-    assert (
-        client.post(f"{base}/remove", lifecycle_command(source), format="json").status_code == 403
-    )
-    assert (
-        client.post(f"{base}/re-add", lifecycle_command(source), format="json").status_code == 403
-    )
+    assert remove_request(client, farm.pk, source.product_id, source.pk, 1).status_code == 403
+    assert readd_request(client, farm.pk, source.product_id, source.pk, 1).status_code == 403
 
 
 @pytest.mark.django_db
@@ -805,7 +796,7 @@ def test_tracker_count_only_update_does_not_change_shared_farm_version(farm_admi
 
 
 @pytest.mark.django_db
-def test_legacy_link_writes_are_blocked_but_a_removed_unused_source_can_be_deleted(farm_admin_api):
+def test_legacy_link_patch_is_blocked_and_only_untouched_supply_is_deleted(farm_admin_api):
     farm = Farm.objects.create(**farm_payload())
     category = Category.objects.create(slug="root-4", is_active=True)
     product = Product.objects.create(
@@ -820,35 +811,94 @@ def test_legacy_link_writes_are_blocked_but_a_removed_unused_source_can_be_delet
     relation = FarmProduct.objects.create(farm=farm, product=product)
     farm_url = f"/api/v1/admin/farms/{farm.pk}"
     link_url = f"{farm_url}/products/{product.pk}"
-    assert farm_admin_api.delete(farm_url).status_code == 409
-    for response in (
-        farm_admin_api.patch(link_url, {"is_active": False}, format="json"),
-        farm_admin_api.delete(link_url),
-    ):
-        assert response.status_code == 409
-        assert response.json()["errors"][0]["code"] == "farm_product_legacy_write_disabled"
-    relation.refresh_from_db()
-    assert relation.removed_at is None
-    assert (
-        farm_admin_api.post(
-            f"{link_url}/remove", lifecycle_command(relation), format="json"
-        ).status_code
-        == 200
-    )
-    assert FarmProduct.objects.get(pk=relation.pk).removed_at is not None
-    batch = FarmProductStockBatch.objects.create(
+    response = farm_admin_api.patch(link_url, {"is_active": False}, format="json")
+    assert response.status_code == 409
+    assert response.json()["errors"][0]["code"] == "farm_product_legacy_write_disabled"
+    assert farm_admin_api.delete(link_url).status_code == 400
+    assert farm_admin_api.get(link_url).json()["data"]["capabilities"]["can_delete"] is True
+
+    # A removed product whose unsold batch was booked as cancelled is stock history.
+    removed = remove_request(farm_admin_api, farm.pk, product.pk, relation.pk, relation.version)
+    assert removed.status_code == 200
+    FarmProductStockBatch.objects.create(
         farm_product=relation,
         start_date=timezone.localdate(),
         end_date=timezone.localdate(),
         quantity_units=10,
     )
-    assert farm_admin_api.get(farm_url).json()["data"]["capabilities"]["delete"]["allowed"]
-    assert farm_admin_api.delete(farm_url).status_code == 204
-    assert not FarmProductStockBatch.objects.filter(pk=batch.pk).exists()
+    assert close_stock_batches() == 1
+    reason = {
+        "code": "stock_history",
+        "id": str(product.pk),
+        "label": "CUCUMBER-1",
+        "name_vi": "CUCUMBER-1",
+        "name_en": "CUCUMBER-1",
+    }
+    assert farm_admin_api.get(farm_url).json()["data"]["capabilities"]["delete"] == {
+        "revision": ANY,
+        "allowed": False,
+        "reasons": [reason],
+    }
+    assert delete_farm_request(farm_admin_api, farm_url).json()["errors"] == [
+        {"code": "farm_in_use", "context": {"reasons": [reason]}}
+    ]
+    relation.refresh_from_db()
+    deleted = farm_admin_api.delete(link_url, lifecycle_command(relation), format="json")
+    assert deleted.json()["errors"] == [
+        {"code": "farm_product_in_use", "context": {"reasons": [reason]}}
+    ]
+    assert FarmStockWriteOff.objects.filter(batch__farm_product=relation).exists()
+    assert Farm.objects.filter(pk=farm.pk).exists()
+
+
+@pytest.mark.django_db
+def test_farm_with_untouched_supply_is_deleted_with_its_links_and_batches(farm_admin_api):
+    # Created by mistake: still supplying, with a batch nobody bought from.
+    farm = Farm.objects.create(**farm_payload())
+    product = make_product()
+    relation = FarmProduct.objects.create(farm=farm, product=product)
+    batch = FarmProductStockBatch.objects.create(
+        farm_product=relation,
+        start_date=timezone.localdate(),
+        end_date=timezone.localdate() + timedelta(days=2),
+        quantity_units=10,
+    )
+    farm_url = f"/api/v1/admin/farms/{farm.pk}"
+    assert farm_admin_api.get(farm_url).json()["data"]["capabilities"]["delete"] == {
+        "revision": ANY,
+        "allowed": True,
+        "reasons": [],
+    }
+    assert delete_farm_request(farm_admin_api, farm_url).status_code == 204
+    assert not Farm.objects.filter(pk=farm.pk).exists()
     assert not FarmProduct.objects.filter(pk=relation.pk).exists()
-    assert Product.objects.filter(pk=product.pk).exists()
-    unreferenced = Farm.objects.create(**farm_payload(name_en="Second Farm"))
-    assert farm_admin_api.delete(f"/api/v1/admin/farms/{unreferenced.pk}").status_code == 204
+    assert not FarmProductStockBatch.objects.filter(pk=batch.pk).exists()
+    assert set(ContentAuditLog.objects.values_list("action", "entity_id")) >= {
+        ("farm.stock_batch.delete", str(batch.pk)),
+        ("farm.product.delete", str(relation.pk)),
+        ("farm.delete", str(farm.pk)),
+    }
+
+
+@pytest.mark.django_db
+def test_source_with_untouched_batches_is_deleted_alone(farm_admin_api):
+    farm = Farm.objects.create(**farm_payload())
+    product = make_product()
+    relation = FarmProduct.objects.create(farm=farm, product=product)
+    FarmProductStockBatch.objects.create(
+        farm_product=relation,
+        start_date=timezone.localdate() + timedelta(days=1),
+        end_date=timezone.localdate() + timedelta(days=2),
+        quantity_units=10,
+    )
+    link_url = f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}"
+    stale = {**lifecycle_command(relation), "expected_version": relation.version + 1}
+    assert farm_admin_api.delete(link_url, stale, format="json").status_code == 409
+    deleted = farm_admin_api.delete(link_url, lifecycle_command(relation), format="json")
+    assert deleted.status_code == 204, deleted.content
+    assert not FarmProduct.objects.filter(pk=relation.pk).exists()
+    assert not FarmProductStockBatch.objects.exists()
+    assert Farm.objects.filter(pk=farm.pk).exists()
 
 
 @pytest.mark.django_db
@@ -875,15 +925,12 @@ def test_archived_zero_weekly_history_survives_soft_removal(farm_admin_api):
     assert listed.status_code == 200
     assert listed.json()["data"][0]["has_supply_history"] is True
 
-    response = farm_admin_api.post(
-        f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}/remove",
-        lifecycle_command(relation),
-        format="json",
-    )
+    response = remove_request(farm_admin_api, farm.pk, product.pk, relation.pk, relation.version)
     assert response.status_code == 200
-    assert response.json()["data"]["has_supply_history"] is True
+    source_url = f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}"
+    assert farm_admin_api.get(source_url).json()["data"]["has_supply_history"] is True
     assert LegacyFarmWeeklySupply.objects.filter(pk=archived.pk, farm_product=relation).exists()
-    blocked = farm_admin_api.delete(f"/api/v1/admin/farms/{farm.pk}")
+    blocked = delete_farm_request(farm_admin_api, f"/api/v1/admin/farms/{farm.pk}")
     assert blocked.status_code == 409
     assert blocked.json()["errors"][0]["context"]["reasons"][0]["code"] == "legacy_supply"
     assert LegacyFarmWeeklySupply.objects.filter(pk=archived.pk).exists()
@@ -910,7 +957,7 @@ def test_delete_farm_cascades_tracker_and_cleans_only_orphaned_media(
         patch("farms.services.request_frontend_revalidation") as revalidate,
         django_capture_on_commit_callbacks(execute=True),
     ):
-        response = farm_admin_api.delete(url)
+        response = delete_farm_request(farm_admin_api, url)
         assert response.status_code == 204
         assert response["Cache-Control"] == "private, no-store"
         revalidate.assert_not_called()
@@ -994,7 +1041,7 @@ def test_farm_delete_preserves_allocation_history_across_generations(
     assert capability["allowed"] is False
     assert capability["reasons"] == [
         {
-            "code": "supplying_product",
+            "code": "stock_history",
             "id": str(product.pk),
             "label": product.sku,
             "name_vi": "Cà chua",
@@ -1002,18 +1049,17 @@ def test_farm_delete_preserves_allocation_history_across_generations(
         },
         {"code": "store_order", "id": str(order.pk), "label": order.reference_code},
     ]
-    assert farm_admin_api.delete(url).json()["errors"] == [
+    assert delete_farm_request(farm_admin_api, url).json()["errors"] == [
         {"code": "farm_in_use", "context": {"reasons": capability["reasons"]}},
     ]
-    removed = farm_admin_api.post(
-        f"{url}/products/{product.pk}/remove", lifecycle_command(source), format="json"
-    )
+    removed = remove_request(farm_admin_api, farm.pk, product.pk, source.pk, source.version)
     assert removed.status_code == 200
     assert farm_admin_api.get(url).json()["data"]["capabilities"]["delete"] == {
+        "revision": ANY,
         "allowed": False,
-        "reasons": capability["reasons"][1:],
+        "reasons": capability["reasons"],
     }
-    assert farm_admin_api.delete(url).status_code == 409
+    assert delete_farm_request(farm_admin_api, url).status_code == 409
     assert Farm.objects.filter(pk=farm.pk).exists()
     assert TrackerFarm.objects.filter(pk=tracker.pk).exists()
     assert StoreStockAllocation.objects.filter(pk=allocation.pk).exists()
@@ -1056,9 +1102,16 @@ def test_delete_recognizes_stock_movement_attached_to_a_batch_even_without_its_o
     movement.batch = batch
     movement.save(update_fields=["batch"])
     url = f"/api/v1/admin/farms/{farm.pk}"
-    response = farm_admin_api.delete(url)
+    response = delete_farm_request(farm_admin_api, url)
     assert response.status_code == 409
     assert response.json()["errors"][0]["context"]["reasons"] == [
+        {
+            "code": "stock_history",
+            "id": str(product.pk),
+            "label": product.sku,
+            "name_vi": "Cà chua",
+            "name_en": "Cà chua",
+        },
         {"code": "store_order", "id": str(order.pk), "label": order.reference_code},
     ]
     assert FarmProductStockBatch.objects.filter(pk=batch.pk).exists()
@@ -1071,9 +1124,8 @@ def test_delete_rolls_back_tracker_batches_sources_and_audit_on_unexpected_prote
 ):
     farm = Farm.objects.create(**farm_payload())
     tracker = TrackerFarm.objects.create(farm=farm)
-    source = FarmProduct.objects.create(
-        farm=farm, product=make_product(), removed_at=timezone.now(), is_active=False
-    )
+    # Untouched supply is deleted with the Farm, so the failure must roll it back.
+    source = FarmProduct.objects.create(farm=farm, product=make_product())
     batch = FarmProductStockBatch.objects.create(
         farm_product=source,
         start_date=timezone.localdate(),
@@ -1082,7 +1134,7 @@ def test_delete_rolls_back_tracker_batches_sources_and_audit_on_unexpected_prote
     )
     url = f"/api/v1/admin/farms/{farm.pk}"
     with patch("farms.models.Farm.delete", side_effect=ProtectedError("dependency", {farm})):
-        response = farm_admin_api.delete(url)
+        response = delete_farm_request(farm_admin_api, url)
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "farm_delete_protected"}]
     assert Farm.objects.filter(pk=farm.pk).exists()
@@ -1090,8 +1142,12 @@ def test_delete_rolls_back_tracker_batches_sources_and_audit_on_unexpected_prote
     assert FarmProduct.objects.filter(pk=source.pk).exists()
     assert FarmProductStockBatch.objects.filter(pk=batch.pk).exists()
     assert not ContentAuditLog.objects.filter(
-        action__in=["farm.delete", "tracker_farm.delete"],
-        entity_id__in=[str(farm.pk), str(tracker.pk)],
+        action__in=[
+            "farm.delete",
+            "tracker_farm.delete",
+            "farm.product.delete",
+            "farm.stock_batch.delete",
+        ],
     ).exists()
 
 
@@ -1125,7 +1181,7 @@ def test_delete_rolls_back_earlier_asset_cleanup_and_on_commit_work_on_unexpecte
         patch.object(MediaAsset, "delete", new=restrict_second_asset),
         django_capture_on_commit_callbacks(execute=True) as callbacks,
     ):
-        response = farm_admin_api.delete(f"/api/v1/admin/farms/{farm.pk}")
+        response = delete_farm_request(farm_admin_api, f"/api/v1/admin/farms/{farm.pk}")
 
     assert response.status_code == 409
     assert response.json()["errors"] == [{"code": "farm_delete_protected"}]
@@ -1142,11 +1198,20 @@ def test_delete_rolls_back_earlier_asset_cleanup_and_on_commit_work_on_unexpecte
 def test_farm_delete_capability_bounds_detail_queries_and_references(farm_admin_api):
     farm = Farm.objects.create(**farm_payload())
     url = f"/api/v1/admin/farms/{farm.pk}"
-    FarmProduct.objects.create(farm=farm, product=make_product("FIRST"))
+    yesterday = timezone.localdate() - timedelta(days=1)
+
+    def expired_supply(sku):
+        # An expired batch is stock history, so each product blocks the deletion.
+        source = FarmProduct.objects.create(farm=farm, product=make_product(sku))
+        FarmProductStockBatch.objects.create(
+            farm_product=source, start_date=yesterday, end_date=yesterday, quantity_units=1
+        )
+
+    expired_supply("FIRST")
     with CaptureQueriesContext(connection) as first:
         assert len(farm_admin_api.get(url).json()["data"]["capabilities"]["delete"]["reasons"]) == 1
     for index in range(12):
-        FarmProduct.objects.create(farm=farm, product=make_product(f"SKU-{index}"))
+        expired_supply(f"SKU-{index}")
     with CaptureQueriesContext(connection) as many:
         assert len(farm_admin_api.get(url).json()["data"]["capabilities"]["delete"]["reasons"]) == 1
     assert len(many) == len(first)
@@ -1193,14 +1258,15 @@ def test_source_transitions_return_committed_identity_and_fresh_stock(farm_admin
     live = farm_admin_api.get(detail).json()["data"]
     assert live["capabilities"] == {
         "can_remove": True,
+        "can_delete": True,
         "can_readd": False,
         "can_create_batch": True,
         "blockers": {"readd": {"code": "farm_product_not_removed"}},
     }
 
-    removed = farm_admin_api.post(f"{detail}/remove", lifecycle_command(source), format="json")
+    removed = remove_request(farm_admin_api, farm.pk, product.pk, source.pk, source.version)
     assert removed.status_code == 200
-    data = removed.json()["data"]
+    data = farm_admin_api.get(detail).json()["data"]
     assert (data["id"], data["supply_status"], data["version"], data["supply_generation"]) == (
         str(source.pk),
         "removed",
@@ -1212,26 +1278,16 @@ def test_source_transitions_return_committed_identity_and_fresh_stock(farm_admin
     assert farm_admin_api.get(f"{detail}/batches?scope=current").json()["data"] == []
     removed_history = farm_admin_api.get(f"{detail}/batches?scope=history").json()["data"]
     assert [(row["id"], row["is_historical"]) for row in removed_history] == [(str(first.pk), True)]
-    assert (
-        farm_admin_api.post(
-            f"{detail}/re-add",
-            lifecycle_command(source, idempotency_key=str(uuid4())),
-            format="json",
-        ).json()["errors"][0]["code"]
-        == "farm_product_version_conflict"
-    )
+    stale = readd_request(farm_admin_api, farm.pk, product.pk, source.pk, source.version)
+    assert stale.json()["errors"][0]["code"] == "farm_product_version_conflict"
     source.refresh_from_db()
     removed_detail = farm_admin_api.get(detail).json()["data"]
     assert removed_detail["capabilities"]["can_readd"] is True
     assert removed_detail["capabilities"]["can_create_batch"] is False
 
-    readded = farm_admin_api.post(
-        f"{detail}/re-add",
-        lifecycle_command(source, idempotency_key=str(uuid4())),
-        format="json",
-    )
-    assert readded.status_code == 200
-    data = readded.json()["data"]
+    readded = readd_request(farm_admin_api, farm.pk, product.pk, source.pk, source.version)
+    assert readded.status_code == 201
+    data = farm_admin_api.get(detail).json()["data"]
     assert (data["id"], data["version"], data["supply_generation"]) == (str(source.pk), 4, 2)
     assert "first_batch_id" not in data
     assert data["removed_at"] is None
@@ -1245,10 +1301,12 @@ def test_source_transitions_return_committed_identity_and_fresh_stock(farm_admin
     assert supplied.status_code == 201, supplied.json()
     second = source.stock_batches.exclude(pk=first.pk).get()
 
-    history = farm_admin_api.get(f"{detail}/batches?scope=history&status=active").json()["data"]
+    # Re-adding starts a new supply; the earlier one's open batch reads as cancelled.
+    history = farm_admin_api.get(f"{detail}/batches?scope=history").json()["data"]
     assert [
-        (row["id"], row["available_quantity"], row["remaining_quantity"]) for row in history
-    ] == [(str(first.pk), 0, 10)]
+        (row["id"], row["status"], row["available_quantity"], row["remaining_quantity"])
+        for row in history
+    ] == [(str(first.pk), "cancelled", 0, 10)]
     assert history[0]["is_historical"] is True
     assert history[0]["supply_generation"] == 1
     current = farm_admin_api.get(f"{detail}/batches?scope=current").json()["data"]
@@ -1316,22 +1374,10 @@ def test_source_writers_reject_unversioned_malformed_and_changed_identity(farm_a
     date = timezone.localdate().isoformat()
     batch = {"start_date": date, "end_date": date, "quantity_units": 5}
 
-    for path, values in (("remove", {}), ("re-add", batch), ("batches", batch)):
-        assert farm_admin_api.post(f"{base}/{path}", values, format="json").status_code == 400
-    for values in (
-        lifecycle_command(source, expected_link_id="not-a-uuid"),
-        lifecycle_command(source, expected_version=0),
-        lifecycle_command(source, supply_generation=2),
-    ):
-        assert farm_admin_api.post(f"{base}/remove", values, format="json").status_code == 400
-
-    mismatch = farm_admin_api.post(f"{base}/remove", lifecycle_command(other_source), format="json")
+    assert farm_admin_api.post(f"{base}/batches", batch, format="json").status_code == 400
+    mismatch = remove_request(farm_admin_api, farm.pk, product.pk, other_source.pk, 1)
     assert mismatch.status_code == 409
     assert mismatch.json()["errors"][0]["code"] == "farm_product_identity_changed"
-    assert (
-        farm_admin_api.get(f"/api/v1/admin/farms/{farm.pk}/products/{uuid4()}/history").status_code
-        == 404
-    )
     assert source.stock_batches.count() == 0
     source.refresh_from_db()
     assert source.removed_at is None
@@ -1350,73 +1396,6 @@ def test_source_writers_reject_unversioned_malformed_and_changed_identity(farm_a
 
 
 @pytest.mark.django_db
-def test_lifecycle_history_is_scoped_and_stably_paginated(farm_admin_api, active_user):
-    farm = Farm.objects.create(**farm_payload())
-    product = make_product("FIRST")
-    other = make_product("OTHER")
-    source = FarmProduct.objects.create(farm=farm, product=product)
-    second = FarmProduct.objects.create(farm=farm, product=other)
-    events = ContentAuditLog.objects.bulk_create(
-        [
-            ContentAuditLog(
-                action="farm.product.lifecycle_backfill" if index == 0 else "farm.product.update",
-                actor=active_user if index else None,
-                entity_type="farmproduct",
-                entity_id=str(source.pk),
-                context={
-                    "farm_id": str(farm.pk),
-                    "product_id": str(product.pk),
-                    "provenance": "legacy_disabled_link",
-                    "classified_at": "2026-10-14T01:00:00+00:00",
-                    "supply_generation": 1,
-                }
-                if index == 0
-                else {
-                    "is_active": True,
-                    "stock_batch_id": "invalid-id",
-                    "supply_generation": True,
-                    "email": "private@example.invalid",
-                },
-            )
-            for index in range(21)
-        ]
-    )
-    ContentAuditLog.objects.filter(pk__in=[event.pk for event in events]).update(
-        created_at=timezone.now()
-    )
-    ContentAuditLog.objects.create(
-        action="farm.product.add", entity_type="farmproduct", entity_id=str(second.pk)
-    )
-    ContentAuditLog.objects.create(
-        action="farm.update", entity_type="farm", entity_id=str(source.pk)
-    )
-
-    url = f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}/history"
-    first = farm_admin_api.get(url)
-    assert first.status_code == 200
-    assert first.json()["meta"] == {"page": 1, "page_size": 20, "total": 21}
-    page2 = farm_admin_api.get(f"{url}?page=2").json()["data"]
-    rows = first.json()["data"] + page2
-    assert [row["id"] for row in rows] == sorted(str(event.pk) for event in events)
-    assert {row["action"] for row in rows} == {
-        "farm.product.lifecycle_backfill",
-        "farm.product.update",
-    }
-    migrated = next(row for row in rows if row["action"] == "farm.product.lifecycle_backfill")
-    assert migrated["context"] == {
-        "farm_id": str(farm.pk),
-        "product_id": str(product.pk),
-        "provenance": "legacy_disabled_link",
-        "classified_at": "2026-10-14T01:00:00+00:00",
-        "supply_generation": 1,
-    }
-    assert migrated["actor"] is None
-    legacy = next(row for row in rows if row["action"] == "farm.product.update")
-    assert legacy["context"] == {"is_active": True}
-    assert legacy["actor"] == {"id": str(active_user.pk), "name": active_user.name}
-
-
-@pytest.mark.django_db
 def test_source_removal_returns_the_same_blocker_as_detail(
     farm_admin_api, store_product, checkout_operation, active_user
 ):
@@ -1431,9 +1410,17 @@ def test_source_removal_returns_the_same_blocker_as_detail(
         capabilities = response.json()["data"]["capabilities"]
         assert capabilities["can_remove"] is False
         assert capabilities["can_create_batch"] is True
-        rejected = farm_admin_api.post(f"{base}/remove", lifecycle_command(source), format="json")
+        rejected = remove_request(
+            farm_admin_api, source.farm_id, store_product.pk, source.pk, source.version
+        )
         assert rejected.status_code == 409
-        blocker = rejected.json()["errors"][0]
+        error = rejected.json()["errors"][0]
+        # Bulk removal adds the item it rejected to the same blocker.
+        item = {"item_index", "product_id", "source_id", "version"}
+        blocker = {
+            "code": error["code"],
+            "context": {k: v for k, v in error["context"].items() if k not in item},
+        }
         assert blocker == capabilities["blockers"]["remove"]
         return blocker
 

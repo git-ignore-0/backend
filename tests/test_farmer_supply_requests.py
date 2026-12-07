@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from hashlib import sha256
+from unittest.mock import ANY
 from uuid import uuid4
 
 import pytest
@@ -21,6 +22,7 @@ from farms.models import (
     LegacyFarmWeeklySupply,
 )
 from farms.supply_request_views import FarmerSubmitThrottle
+from tests.farm_source_helpers import delete_farm_request, readd_request, remove_request
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_bulk_supply import bulk_payload
@@ -463,22 +465,13 @@ def test_one_changed_source_blocks_entire_approval(
     source.version = 2
     source.save(update_fields=["version"])
     entry = submit(farmer, supply_payload(sources)).json()["data"]
-    source_url = f"/api/v1/admin/farms/{source.farm_id}/products/{source.product_id}"
     if change in {"removed", "readd"}:
-        identity = {"expected_link_id": str(source.pk), "expected_version": 2}
-        response = farm_admin_api.post(f"{source_url}/remove", identity, format="json")
+        identity = (farm_admin_api, source.farm_id, source.product_id, source.pk)
+        response = remove_request(*identity, 2)
         assert response.status_code == 200, response.content
         if change == "readd":
-            response = farm_admin_api.post(
-                f"{source_url}/re-add",
-                {
-                    **identity,
-                    "expected_version": 3,
-                    "idempotency_key": str(uuid4()),
-                },
-                format="json",
-            )
-            assert response.status_code == 200, response.content
+            response = readd_request(*identity, 3)
+            assert response.status_code == 201, response.content
     elif change == "discontinued":
         source.product.status = "discontinued"
         source.product.is_active = source.product.is_published = False
@@ -560,18 +553,15 @@ def test_remove_all_sources_keeps_history_and_blocks_farm_delete(farm_admin_api,
     assert decide(farm_admin_api, entry["id"], "reject", reason="Test").status_code == 200
     url = f"/api/v1/admin/farms/{sources[0].farm_id}"
     for source in sources:
-        response = farm_admin_api.post(
-            f"{url}/products/{source.product_id}/remove",
-            {"expected_link_id": str(source.pk), "expected_version": 1},
-            format="json",
-        )
+        response = remove_request(farm_admin_api, source.farm_id, source.product_id, source.pk, 1)
         assert response.status_code == 200, response.content
     expected = {"code": "farm_supply_request", "id": entry["id"], "label": entry["code"]}
     assert farm_admin_api.get(url).json()["data"]["capabilities"]["delete"] == {
+        "revision": ANY,
         "allowed": False,
         "reasons": [expected],
     }
-    assert_error(farm_admin_api.delete(url), "farm_in_use", reasons=[expected])
+    assert_error(delete_farm_request(farm_admin_api, url), "farm_in_use", reasons=[expected])
     response = farmer.get(f"{FARMER}/supply-requests/{entry['id']}")
     assert response.json()["data"]["items"] == entry["items"]
 
@@ -610,7 +600,7 @@ def test_deleting_unused_farm_revokes_its_link(farm_admin_api):
     url = f"/api/v1/admin/farms/{farm.pk}"
     link = farm_admin_api.post(f"{url}/farmer-link", {}, format="json")
     assert link.status_code == 201
-    assert farm_admin_api.delete(url).status_code == 204
+    assert delete_farm_request(farm_admin_api, url).status_code == 204
     assert not FarmFarmerLink.objects.filter(farm_id=farm.pk).exists()
     assert_error(farmer_client(link).get(f"{FARMER}/farm"), "invalid_farm_token", http_status=403)
 

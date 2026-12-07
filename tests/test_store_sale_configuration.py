@@ -12,8 +12,9 @@ from commerce.models import (
     StoreStockReservation,
 )
 from commerce.services import update_product
-from farms.services import create_stock_batch, readd_farm_product, remove_farm_product
+from farms.services import create_stock_batch
 from memberships.models import MembershipCycleQuota
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_farm_source_lifecycle import intent, values
 from tests.test_product_lifecycle_locking import run_in_lock_order
@@ -109,7 +110,7 @@ def test_round_trip_requires_requote_with_same_price_and_stock(
     request = quote_request(product, before)
     checkout = checkout_from_quote(client, request)
     source = product.farm_offers.get()
-    source = remove_farm_product(**intent(source, active_user), contract_version=2)
+    source = remove_source(**intent(source, active_user), contract_version=2)
     url = f"/api/v1/admin/store-products/{product.pk}"
     for version, mode in [(1, "weight"), (2, "unit")]:
         conversion = {
@@ -125,7 +126,7 @@ def test_round_trip_requires_requote_with_same_price_and_stock(
                 reason="sale_mode_changed",
             )
     source.refresh_from_db()
-    readd_farm_product(**intent(source, active_user), idempotency_key=uuid4(), contract_version=2)
+    readd_source(**intent(source, active_user), idempotency_key=uuid4(), contract_version=2)
     source.refresh_from_db()
     create_stock_batch(
         **intent(source, active_user),

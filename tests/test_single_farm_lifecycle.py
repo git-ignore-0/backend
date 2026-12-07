@@ -7,6 +7,7 @@ from commerce.models import StoreOrder, StoreStockReservation
 from farms import services
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from farms.views import source_capabilities
+from tests.farm_source_helpers import remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_source_lifecycle import order_for
@@ -70,7 +71,7 @@ def test_removal_capability_and_mutation_protect_csa_hold_on_assigned_source(con
     capability = source_capabilities(source, now=timezone.now())
     assert capability["can_remove"] is False
     with pytest.raises(services.FarmConflict, match="^farm_product_supply_shortfall$") as exc:
-        services.remove_farm_product(**source_command(source, actor))
+        remove_source(**source_command(source, actor))
     assert capability["blockers"]["remove"] == {
         "code": exc.value.code,
         "context": {"required_units": 4, "remaining_units": 0, "shortfall_units": 4},
@@ -107,7 +108,7 @@ def test_removal_reports_legacy_hold_shortfall_when_backup_stock_is_fragmented(
     StoreStockReservation.objects.filter(line__order=order).update(farm=None)
 
     with pytest.raises(services.FarmConflict, match="^farm_product_supply_shortfall$") as exc:
-        services.remove_farm_product(**source_command(source, active_user))
+        remove_source(**source_command(source, active_user))
     assert exc.value.context == {"required_units": 8, "remaining_units": 6, "shortfall_units": 2}
     assert order.lines.get().stock_reservations.get().farm_id is None
 
@@ -118,10 +119,10 @@ def test_delete_capability_and_mutation_guard_active_reservation_then_keep_histo
 ):
     source = store_product.farm_offers.get()
     order = order_for(store_product, quantity=8)
-    # Exercise the final preflight for a source withdrawn before this check was introduced.
-    FarmProduct.objects.filter(pk=source.pk).update(is_active=False, removed_at=timezone.now())
+    # The batch is untouched, so only the order's hold blocks deleting the Farm.
     decision = services.farm_capabilities(source.farm_id)["delete"]
     assert decision == {
+        "revision": services.farm_supply_revision(source.farm_id),
         "allowed": False,
         "reasons": [{"code": "store_order", "id": str(order.pk), "label": order.reference_code}],
     }
@@ -136,7 +137,11 @@ def test_delete_capability_and_mutation_guard_active_reservation_then_keep_histo
         StoreOrder.objects.filter(pk=order.pk).update(
             expires_at=timezone.now() - timedelta(seconds=1)
         )
-    assert services.farm_capabilities(source.farm_id)["delete"] == {"allowed": True, "reasons": []}
+    assert services.farm_capabilities(source.farm_id)["delete"] == {
+        "allowed": True,
+        "reasons": [],
+        "revision": services.farm_supply_revision(source.farm_id),
+    }
 
     services.delete_farm(farm_id=source.farm_id, actor=active_user)
     reservation.refresh_from_db()
@@ -166,7 +171,7 @@ def test_recovery_source_changes_cannot_strand_existing_order(
         with pytest.raises(
             services.FarmConflict, match="^farm_product_supply_shortfall$"
         ) as caught:
-            services.remove_farm_product(**source_command(source, active_user))
+            remove_source(**source_command(source, active_user))
         assert capability["blockers"]["remove"] == {
             "code": caught.value.code,
             "context": {"required_units": 4, "remaining_units": 0, "shortfall_units": 4},

@@ -7,6 +7,7 @@ from django.utils import timezone
 from commerce.models import Product, StoreOrder, StoreOrderLine, StoreStockReservation
 from content.creation_receipts import creation_fingerprint
 from farms.models import FarmProduct, FarmProductStockBatch, FarmSupplyRequestItem
+from tests.farm_source_helpers import readd_request, remove_request
 from tests.test_farm_bulk_supply import bulk_payload, bulk_url
 from tests.test_farm_stock_batches import batch_payload, make_farm, make_product
 from tests.test_farmer_supply_requests import ADMIN, FARMER, farmer_client, link_url, supply_payload
@@ -192,29 +193,22 @@ def test_weight_batch_create_patch_cancel_and_v1_gate(farm_admin_api, weight_sou
 
 def test_weight_source_remove_readd_and_history_preserve_mode(farm_admin_api, weight_source):
     url = source_url(weight_source)
-    revision = {"expected_link_id": str(weight_source.pk), "expected_version": 1}
-    assert_upgrade(farm_admin_api.post(f"{url}/remove", revision, format="json"))
-    removed = farm_admin_api.post(f"{url}/remove", revision, format="json", **V2)
+    farm_id, product_id = weight_source.farm_id, weight_source.product_id
+    assert_upgrade(remove_request(farm_admin_api, farm_id, product_id, weight_source.pk, 1))
+    removed = remove_request(farm_admin_api, farm_id, product_id, weight_source.pk, 1, **V2)
     assert removed.status_code == 200, removed.content
-    assert removed.json()["data"]["sale_mode"] == "weight"
+    assert farm_admin_api.get(url, **V2).json()["data"]["sale_mode"] == "weight"
 
     available_url = f"/api/v1/admin/farms/{weight_source.farm_id}/available-products"
     assert_upgrade(farm_admin_api.get(available_url, {"search": "FARM-WEIGHT"}))
     available = farm_admin_api.get(available_url, {"search": "FARM-WEIGHT"}, **V2)
     assert available.json()["data"][0]["sale_mode"] == "weight"
 
-    readd_url = f"{url}/re-add"
-    key = str(uuid4())
-    intent = {**revision, "expected_version": 2, "idempotency_key": key}
-    assert_upgrade(farm_admin_api.post(readd_url, intent, format="json"))
-    restored = farm_admin_api.post(readd_url, intent, format="json", **V2)
-    assert restored.status_code == 200, restored.content
-    assert restored.json()["data"]["sale_mode"] == "weight"
-    assert restored.json()["data"]["supply_generation"] == 2
-    assert_upgrade(farm_admin_api.get(readd_url, {"creation_key": key}))
-    assert_upgrade(farm_admin_api.get(f"{url}/history"))
-    history = farm_admin_api.get(f"{url}/history", **V2)
-    assert [row["sale_mode"] for row in history.json()["data"]] == ["weight", "weight"]
+    assert_upgrade(readd_request(farm_admin_api, farm_id, product_id, weight_source.pk, 2))
+    restored = readd_request(farm_admin_api, farm_id, product_id, weight_source.pk, 2, **V2)
+    assert restored.status_code == 201, restored.content
+    data = farm_admin_api.get(url, **V2).json()["data"]
+    assert (data["sale_mode"], data["supply_generation"]) == ("weight", 2)
 
 
 def test_weight_bulk_batch_replays_only_under_v2(farm_admin_api, weight_source):
@@ -379,23 +373,27 @@ def test_weight_supply_changes_keep_gram_reservations_on_assigned_farm(
         assert rejected.json()["errors"] == [
             {"code": "stock_reserved", "context": {"sale_mode": "weight"}}
         ]
-    revision = {
-        "expected_link_id": str(weight_source.pk),
-        "expected_version": weight_source.version,
-    }
-    removed = farm_admin_api.post(f"{url}/remove", revision, format="json", **V2)
+    removed = remove_request(
+        farm_admin_api,
+        weight_source.farm_id,
+        weight_source.product_id,
+        weight_source.pk,
+        weight_source.version,
+        **V2,
+    )
     assert removed.status_code == 409, removed.content
-    assert removed.json()["errors"] == [
-        {
-            "code": "farm_product_supply_shortfall",
-            "context": {
-                "required_units": 2000,
-                "remaining_units": 0,
-                "shortfall_units": 2000,
-                "sale_mode": "weight",
-            },
+    [error] = removed.json()["errors"]
+    assert error["code"] == "farm_product_supply_shortfall"
+    assert (
+        error["context"]
+        | {
+            "required_units": 2000,
+            "remaining_units": 0,
+            "shortfall_units": 2000,
+            "sale_mode": "weight",
         }
-    ]
+        == error["context"]
+    )
     deactivated = farm_admin_api.patch(
         f"/api/v1/admin/farms/{weight_source.farm_id}",
         {"version": 1, "is_active": False},

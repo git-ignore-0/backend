@@ -62,9 +62,9 @@ from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from farms.stock import (
     batch_net_sold,
     batch_remaining_units,
+    consumed_by_batch,
     is_current_stock_batch,
     product_stock_totals_query,
-    stock_movement_totals,
 )
 from identity.locks import lock_user_for_shared_read
 from members.administrative_units import province_exists, ward_choices
@@ -212,11 +212,6 @@ def _translation(product, locale):
     return translations.get(locale) or translations.get("vi") or translations.get("en")
 
 
-def _net_sold_by_batch(batch_ids):
-    rows = stock_movement_totals(StoreStockMovement.objects.filter(batch_id__in=batch_ids))
-    return defaultdict(int, rows.values_list("batch_id", "net_sold"))
-
-
 def active_product_stock_totals(
     product_ids, *, now=None, exclude_source_id=None, exclude_farm_id=None
 ):
@@ -239,10 +234,10 @@ def ensure_batch_change_preserves_reservations(
     now = now or timezone.now()
     today = timezone.localdate(now)
     source = batch.farm_product
-    net_sold = _net_sold_by_batch([batch.pk]).get(batch.pk, 0)
+    consumed = consumed_by_batch([batch.pk]).get(batch.pk, 0)
     proposed = copy(batch)
     proposed.quantity_units = batch.quantity_units if quantity_units is None else quantity_units
-    if proposed.quantity_units < net_sold:
+    if proposed.quantity_units < consumed:
         raise StoreOrderError("stock_sold")
     proposed.start_date = start_date if start_date is not None else batch.start_date
     proposed.end_date = end_date if end_date is not None else batch.end_date
@@ -250,10 +245,10 @@ def ensure_batch_change_preserves_reservations(
         proposed.cancelled_at = now
 
     current_remaining = (
-        max(0, batch.quantity_units - net_sold) if is_current_stock_batch(batch, today=today) else 0
+        max(0, batch.quantity_units - consumed) if is_current_stock_batch(batch, today=today) else 0
     )
     next_remaining = (
-        max(0, proposed.quantity_units - net_sold)
+        max(0, proposed.quantity_units - consumed)
         if is_current_stock_batch(proposed, today=today)
         else 0
     )
@@ -261,14 +256,19 @@ def ensure_batch_change_preserves_reservations(
     if delta >= 0:
         return
 
-    product_id = source.product_id
-    key = (product_id, source.farm_id)
-    capacity = inventory_capacity([product_id], now=now, stock_adjustments={key: delta})
-    if (
+    key = (source.product_id, source.farm_id)
+    capacity = inventory_capacity([source.product_id], now=now, stock_adjustments={key: delta})
+    if stock_loss_breaks_holds(capacity, key):
+        raise StoreOrderError("stock_reserved")
+
+
+def stock_loss_breaks_holds(capacity, key):
+    """Whether a capacity read with less stock at ``key`` leaves holds uncovered."""
+    product_id = key[0]
+    return (
         capacity.physical.get(key, 0) < capacity.assigned.get(key, 0)
         or product_id in capacity.recovery_shortfalls
-    ):
-        raise StoreOrderError("stock_reserved")
+    )
 
 
 def ensure_farm_deactivation_preserves_reservations(farm):
@@ -277,9 +277,18 @@ def ensure_farm_deactivation_preserves_reservations(farm):
         return
     now = timezone.now()
     capacity = inventory_capacity(sources, now=now, exclude_farm_id=farm.pk)
-    if any(sources[product_id] is None for product_id in capacity.recovery_shortfalls) or any(
-        capacity.assigned.get((product_id, farm.pk), 0) for product_id in sources
-    ):
+    # Only stock the Farm has now can be lost: a shortfall elsewhere is not its doing.
+    stocked = set(
+        active_stock_batches(now=now)
+        .filter(farm_product__farm=farm)
+        .alias(remaining=batch_remaining_units(batch_net_sold()))
+        .filter(remaining__gt=0)
+        .values_list("farm_product__product_id", flat=True)
+    )
+    if any(
+        sources[product_id] is None and product_id in stocked
+        for product_id in capacity.recovery_shortfalls
+    ) or any(capacity.assigned.get((product_id, farm.pk), 0) for product_id in sources):
         raise StoreOrderError("stock_reserved")
 
 
@@ -1391,8 +1400,8 @@ def close_store_refund_request(*, order_id, actor, idempotency_key, reason, cont
     return order
 
 
-def _batch_available(batch, net_sold):
-    return max(0, batch.quantity_units - net_sold.get(batch.pk, 0))
+def _batch_available(batch, consumed):
+    return max(0, batch.quantity_units - consumed.get(batch.pk, 0))
 
 
 def _batch_allocation_plan(line, batch_quantities):
@@ -1803,9 +1812,9 @@ def _approve_store_order_atomic(
     if len(batches) != len(batch_sources):
         raise StoreOrderError("store_allocation_stale")
     today = timezone.localdate(decision_at)
-    net_sold = _net_sold_by_batch(batches)
+    consumed = consumed_by_batch(batches)
     available_by_batch = {
-        batch.pk: _batch_available(batch, net_sold)
+        batch.pk: _batch_available(batch, consumed)
         for batch in batches.values()
         if is_current_stock_batch(batch, today=today)
     }

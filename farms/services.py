@@ -1,8 +1,12 @@
+import hashlib
+
 from django.db import IntegrityError, transaction
 from django.db.models import (
     BigIntegerField,
+    BooleanField,
     Count,
     Exists,
+    ExpressionWrapper,
     F,
     IntegerField,
     Max,
@@ -40,13 +44,21 @@ from farms.models import (
     FarmPhoto,
     FarmProduct,
     FarmProductStockBatch,
+    FarmStockWriteOff,
     FarmSupplyRequest,
     LegacyFarmWeeklySupply,
 )
 from farms.stock import (
+    OPEN_STOCK_BATCH_STATUSES,
+    STOCK_DATE_MAX,
+    STOCK_DATE_MIN,
     batch_net_sold,
     batch_remaining_units,
+    batch_written_off,
     current_stock_batch_q,
+    deletable_stock_batch_q,
+    is_current_stock_batch,
+    stock_batch_records_q,
     stock_batch_source_blocker,
     stock_batch_source_q,
     stock_batch_status,
@@ -164,6 +176,7 @@ def farm_product_queryset(*, today=None):
                 _batch_total(current_batches, Sum(net_sold)),
                 output_field=BigIntegerField(),
             ),
+            written_off_quantity=_batch_total(current_batches, Sum(batch_written_off())),
             available_quantity=_batch_total(current_batches, Sum(batch_remaining_units(net_sold))),
             batch_count=_batch_total(all_batches, Count("pk")),
             active_batch_count=_batch_total(current_batches, Count("pk")),
@@ -177,11 +190,14 @@ def farm_product_queryset(*, today=None):
 
 def stock_batch_queryset():
     net_sold = batch_net_sold()
+    written_off = batch_written_off()
     return FarmProductStockBatch.objects.select_related(
         "farm_product__farm", "farm_product__product"
     ).annotate(
         net_sold_quantity=Greatest(Value(0), net_sold, output_field=BigIntegerField()),
-        remaining_quantity=batch_remaining_units(net_sold),
+        written_off_quantity=written_off,
+        remaining_quantity=batch_remaining_units(net_sold, written_off),
+        has_stock_records=ExpressionWrapper(stock_batch_records_q(), output_field=BooleanField()),
     )
 
 
@@ -352,13 +368,14 @@ def _farm_delete_product_reference(rows, code):
     }
 
 
-def _farm_delete_reservation_reference(farm_id, *, now):
+def _supply_reservation_reference(*, farm_id, product_id=None, now):
     from commerce.inventory import effective_store_stock_reservations
     from memberships.csa_rounds import effective_stock_hold_rows
 
+    scope = {"farm_id": farm_id, **({"product_id": product_id} if product_id else {})}
     order = (
         effective_store_stock_reservations(now=now)
-        .filter(farm_id=farm_id)
+        .filter(**scope)
         .order_by("pk")
         .values_list("line__order_id", "line__order__reference_code")
         .first()
@@ -366,14 +383,23 @@ def _farm_delete_reservation_reference(farm_id, *, now):
     if order:
         return {"code": "store_order", "id": str(order[0]), "label": order[1]}
     return _farm_delete_product_reference(
-        effective_stock_hold_rows(now=now).filter(farm_id=farm_id), "supplying_product"
+        effective_stock_hold_rows(now=now).filter(**scope), "supplying_product"
     )
 
 
-def farm_capabilities(farm_id):
-    sources = FarmProduct.objects.filter(farm_id=farm_id)
-    supplying = _farm_delete_product_reference(
-        sources.filter(removed_at__isnull=True), "supplying_product"
+def supply_deletion_reasons(sources, *, farm_id, product_id=None, now=None):
+    """Why supply links cannot be deleted together with their batches.
+
+    Deleting is for what was created by mistake. A link whose batches were used (sold,
+    returned, written off, created from a farmer request) or have closed is stock
+    history; deactivate the Farm or remove the product instead.
+    """
+    now = now or timezone.now()
+    today = timezone.localdate(now)
+    batches = FarmProductStockBatch.objects.filter(farm_product__in=sources)
+    used = batches.exclude(deletable_stock_batch_q(today=today))
+    history = _farm_delete_product_reference(
+        sources.filter(Exists(used.filter(farm_product=OuterRef("pk")))), "stock_history"
     )
     archived = _farm_delete_product_reference(
         sources.filter(
@@ -384,7 +410,7 @@ def farm_capabilities(farm_id):
     order = None
     for model in (StoreStockAllocation, StoreStockMovement):
         row = (
-            model.objects.filter(batch__farm_product__farm_id=farm_id)
+            model.objects.filter(batch__in=batches)
             .order_by("pk")
             .values("line__order_id", "line__order__reference_code")
             .first()
@@ -396,22 +422,88 @@ def farm_capabilities(farm_id):
                 "label": row["line__order__reference_code"],
             }
             break
-    reasons = [reason for reason in (supplying, order, archived) if reason]
+    reasons = [reason for reason in (history, order, archived) if reason]
     if not reasons:
-        request = FarmSupplyRequest.objects.filter(farm_id=farm_id).values("id", "code").first()
+        requests = (
+            FarmSupplyRequest.objects.filter(farm_id=farm_id)
+            if product_id is None
+            else FarmSupplyRequest.objects.filter(items__source__in=sources)
+        )
+        request = requests.order_by("pk").values("id", "code").first()
         if request:
             reasons.append(
                 {"code": "farm_supply_request", "id": str(request["id"]), "label": request["code"]}
             )
     if not reasons and (
-        reservation := _farm_delete_reservation_reference(farm_id, now=timezone.now())
+        reservation := _supply_reservation_reference(
+            farm_id=farm_id, product_id=product_id, now=now
+        )
     ):
         reasons.append(reservation)
-    return {"delete": {"allowed": not reasons, "reasons": reasons}}
+    return reasons
+
+
+def farm_supply_revision(farm_id):
+    """Changes whenever the Farm's supply does: a link added, removed or deleted, or a
+    batch received or edited (each raises its link's ``version``).
+
+    Read before the reasons, so a write in between makes the deletion conflict.
+    """
+    links = FarmProduct.objects.filter(farm_id=farm_id).order_by("pk").values_list("pk", "version")
+    return hashlib.sha256(";".join(f"{pk}:{version}" for pk, version in links).encode()).hexdigest()
+
+
+def farm_capabilities(farm_id):
+    revision = farm_supply_revision(farm_id)
+    reasons = supply_deletion_reasons(FarmProduct.objects.filter(farm_id=farm_id), farm_id=farm_id)
+    if not reasons and (blocker := _farm_stock_loss_blocker(farm_id)):
+        reasons.append({"code": blocker})
+    return {"delete": {"allowed": not reasons, "reasons": reasons, "revision": revision}}
+
+
+def _farm_stock_loss_blocker(farm_id):
+    """Deleting a Farm takes its stock away, like deactivating it: orders must stay covered."""
+    from commerce.store_orders import (
+        StoreOrderError,
+        ensure_farm_deactivation_preserves_reservations,
+    )
+
+    try:
+        ensure_farm_deactivation_preserves_reservations(Farm.objects.get(pk=farm_id))
+    except StoreOrderError:
+        # Any failed requote means an order would lose its stock; report it as held stock.
+        return "stock_reserved"
+    return None
+
+
+def _delete_untouched_supply(sources, *, actor):
+    """Delete supply links and their untouched batches, keeping each in the audit log."""
+    for batch in (
+        FarmProductStockBatch.objects.filter(farm_product__in=sources)
+        .select_related("farm_product")
+        .order_by("pk")
+    ):
+        audit(
+            actor=actor,
+            action="farm.stock_batch.delete",
+            entity=batch,
+            context=_stock_batch_snapshot(batch),
+        )
+    FarmProductStockBatch.objects.filter(farm_product__in=sources).delete()
+    for source in sources:
+        audit(
+            actor=actor,
+            action="farm.product.delete",
+            entity=source,
+            context={"farm_id": str(source.farm_id), "product_id": str(source.product_id)},
+        )
+    FarmProduct.objects.filter(pk__in=[source.pk for source in sources]).delete()
 
 
 @transaction.atomic
-def delete_farm(*, farm_id, actor):
+def delete_farm(*, farm_id, actor, expected_revision=None, authorize_write=None):
+    """Delete a Farm created by mistake. Admin requests pass the ``farm_supply_revision``
+    their confirmation showed; ``None`` is for callers that decide at the lock."""
     from content.models import TrackerFarm
 
     # Match Store and supply mutations. Add can attach a different Product
@@ -425,7 +517,13 @@ def delete_farm(*, farm_id, actor):
         sources.select_for_update().filter(product_id__in=product_ids).order_by("pk")
     )
     farm = Farm.objects.select_for_update().get(pk=farm_id)
+    # Deletion cannot be undone: the Admin may have lost access while this waited.
+    if authorize_write is not None:
+        authorize_write()
     if sources.exclude(product_id__in=product_ids).exists():
+        raise FarmConflict("farm_product_changed")
+    # The confirmation must still describe what is deleted: no batch received or edited since.
+    if expected_revision is not None and farm_supply_revision(farm_id) != expected_revision:
         raise FarmConflict("farm_product_changed")
 
     batches = FarmProductStockBatch.objects.filter(
@@ -446,8 +544,8 @@ def delete_farm(*, farm_id, actor):
         if tracker:
             audit(actor=actor, action="tracker_farm.delete", entity=tracker)
             tracker.delete()
-        batches.delete()
-        sources.delete()
+        # Only untouched batches are left: everything else blocked the deletion.
+        _delete_untouched_supply(locked_sources, actor=actor)
         audit(actor=actor, action="farm.delete", entity=farm)
         farm.delete()
         for asset_id in sorted(asset_ids):
@@ -460,10 +558,57 @@ def delete_farm(*, farm_id, actor):
         schedule_store_revalidation(slugs=[product.slug for product in products])
 
 
+def farm_product_deletion_blocker(source, *, now=None, contract_version=1):
+    """Why a product link cannot be deleted, or None when it was created by mistake."""
+    reasons = supply_deletion_reasons(
+        FarmProduct.objects.filter(pk=source.pk),
+        farm_id=source.farm_id,
+        product_id=source.product_id,
+        now=now,
+    )
+    if reasons:
+        return FarmConflict("farm_product_in_use", context={"reasons": reasons})
+    # Deleting a supplied product takes its stock away, like removing it.
+    if source.removed_at is None:
+        return farm_product_removal_blocker(source, now=now, contract_version=contract_version)
+    return None
+
+
+@transaction.atomic
+def delete_farm_product(
+    *,
+    farm_id,
+    product_id,
+    expected_link_id,
+    expected_version,
+    actor,
+    contract_version=1,
+    authorize_write=None,
+):
+    """Delete a product link created by mistake, with its untouched batches."""
+    source = _locked_supply(farm_id, product_id)
+    if authorize_write is not None:
+        authorize_write()
+    require_weight_contract(source.product.sale_mode, contract_version)
+    _require_source_revision(source, expected_link_id, expected_version)
+    list(source.stock_batches.select_for_update().only("pk").order_by("pk"))
+    if blocker := farm_product_deletion_blocker(source, contract_version=contract_version):
+        raise blocker
+    try:
+        _delete_untouched_supply([source], actor=actor)
+    except (ProtectedError, RestrictedError) as error:
+        raise FarmConflict("farm_product_in_use") from error
+    schedule_store_revalidation(slugs=[source.product.slug])
+
+
 def _validate_stock_batch_values(*, start_date, end_date, quantity_units, today=None):
     current_date = today or timezone.localdate()
     errors = {}
-    if end_date < start_date:
+    if start_date < STOCK_DATE_MIN:
+        errors["start_date"] = f"Start date must be on or after {STOCK_DATE_MIN}."
+    if end_date > STOCK_DATE_MAX:
+        errors["end_date"] = f"End date must be on or before {STOCK_DATE_MAX}."
+    elif end_date < start_date:
         errors["end_date"] = "End date must not precede start date."
     elif end_date < current_date:
         errors["end_date"] = "An expired stock batch cannot be saved."
@@ -542,6 +687,9 @@ def farm_product_removal_blocker(source, *, now=None, contract_version=1):
     product_id = source.product_id
     capacity = inventory_capacity([product_id], now=decision_at, exclude_source_id=source.pk)
     assigned = capacity.assigned.get((product_id, source.farm_id), 0)
+    if not assigned and not _source_has_stock(source, now=decision_at):
+        # Taking away no stock cannot cause a shortfall another Farm already has.
+        return None
     required, remaining = (
         (assigned, 0) if assigned else capacity.recovery_shortfalls.get(product_id, (0, 0))
     )
@@ -555,6 +703,17 @@ def farm_product_removal_blocker(source, *, now=None, contract_version=1):
             "shortfall_units": inventory_wire_quantity(required - remaining),
             **({"sale_mode": source.product.sale_mode} if contract_version == 2 else {}),
         },
+    )
+
+
+def _source_has_stock(source, *, now):
+    return (
+        FarmProductStockBatch.objects.filter(
+            current_stock_batch_q(today=timezone.localdate(now)), farm_product=source
+        )
+        .alias(remaining=batch_remaining_units(batch_net_sold()))
+        .filter(remaining__gt=0)
+        .exists()
     )
 
 
@@ -589,32 +748,6 @@ def _source_removal_audit_context(source):
     }
 
 
-@transaction.atomic
-def remove_farm_product(
-    *, farm_id, product_id, expected_link_id, expected_version, actor, contract_version=1
-):
-    source = _locked_supply(farm_id, product_id)
-    require_weight_contract(source.product.sale_mode, contract_version)
-    decision_at = timezone.now()
-    _validate_source_removal(
-        source,
-        expected_link_id=expected_link_id,
-        expected_version=expected_version,
-        decision_at=decision_at,
-        contract_version=contract_version,
-    )
-    _mark_source_removed(source, actor=actor, decision_at=decision_at)
-    source.save(update_fields=FARM_PRODUCT_REMOVE_FIELDS)
-    audit(
-        actor=actor,
-        action="farm.product.remove",
-        entity=source,
-        context=_source_removal_audit_context(source),
-    )
-    schedule_store_revalidation(slugs=[source.product.slug])
-    return source
-
-
 FARM_PRODUCT_READD_FIELDS = (
     "supply_generation",
     "version",
@@ -633,6 +766,19 @@ def _validate_farm_product_readd(source, expected_link_id, expected_version):
         raise FarmConflict("product_not_selling")
 
 
+def _retire_supply_batches(sources):
+    """Keep the removal day on the removed supplies' batches before re-adding clears it."""
+    FarmProductStockBatch.objects.filter(
+        farm_product__in=sources,
+        supply_generation=F("farm_product__supply_generation"),
+        retired_at__isnull=True,
+    ).update(
+        retired_at=Subquery(
+            FarmProduct.objects.filter(pk=OuterRef("farm_product_id")).values("removed_at")[:1]
+        )
+    )
+
+
 def _restore_removed_farm_product(source, *, now):
     source.supply_generation += 1
     source.version += 1
@@ -640,63 +786,6 @@ def _restore_removed_farm_product(source, *, now):
     source.removed_by = None
     source.is_active = True
     source.updated_at = now
-
-
-@transaction.atomic
-def readd_farm_product(
-    *,
-    farm_id,
-    product_id,
-    expected_link_id,
-    expected_version,
-    actor,
-    idempotency_key,
-    authorize_write=None,
-    contract_version=1,
-):
-    action = AdminCreationReceipt.Action.FARM_PRODUCT_READD
-    scope = {"farm_id": str(farm_id), "product_id": str(product_id)}
-    fingerprint = creation_fingerprint(
-        {**scope, "expected_link_id": expected_link_id, "expected_version": expected_version}
-    )
-    if receipt := _matching_farm_receipt(actor, action, idempotency_key, fingerprint):
-        return receipt, False
-
-    product = Product.objects.select_for_update().filter(pk=product_id).first()
-    receipt, created = claim_creation_receipt(
-        actor=actor, action=action, key=idempotency_key, fingerprint=fingerprint
-    )
-    if not created:
-        if authorize_write is not None:
-            authorize_write()
-        return receipt, False
-    if product is None:
-        raise FarmProduct.DoesNotExist
-    try:
-        source = _locked_supply_source(farm_id, product)
-    except FarmConflict as error:
-        # Preserve the Admin re-add route's not-found behavior for missing sources.
-        raise FarmProduct.DoesNotExist from error
-    if authorize_write is not None:
-        authorize_write()
-    require_weight_contract(product.sale_mode, contract_version)
-    _validate_farm_product_readd(source, expected_link_id, expected_version)
-    _restore_removed_farm_product(source, now=timezone.now())
-    source.save(update_fields=FARM_PRODUCT_READD_FIELDS)
-    audit(
-        actor=actor,
-        action="farm.product.readd",
-        entity=source,
-        context={**scope, "supply_generation": source.supply_generation},
-    )
-    receipt.resource_id = source.pk
-    receipt.resource_scope = {
-        **scope,
-        **({"sale_mode": SaleMode.WEIGHT} if product.sale_mode == SaleMode.WEIGHT else {}),
-    }
-    receipt.save(update_fields=["resource_id", "resource_scope"])
-    schedule_store_revalidation(slugs=[product.slug])
-    return receipt, True
 
 
 def _validate_stock_batch_creation(*, source, expected_link_id, expected_version, data, today=None):
@@ -936,6 +1025,7 @@ def link_farm_products(
             raise
     if restored_sources:
         now = timezone.now()
+        _retire_supply_batches(restored_sources)
         for source in restored_sources:
             _restore_removed_farm_product(source, now=now)
         FarmProduct.objects.bulk_update(restored_sources, FARM_PRODUCT_READD_FIELDS)
@@ -1093,13 +1183,12 @@ def update_stock_batch(
     batch = _locked_current_batch(source, batch_id, expected_version)
     decision_at = timezone.now()
     today = timezone.localdate(decision_at)
-    status = stock_batch_status(batch, today=today)
-    if status == "cancelled":
-        raise FarmConflict("stock_batch_cancelled")
-    if status == "expired":
-        raise FarmConflict("stock_batch_expired")
-    if status == "active" and "start_date" in values and values["start_date"] != batch.start_date:
-        raise FarmConflict("stock_batch_start_locked")
+    status = require_open_stock_batch(batch, today=today)
+    if "start_date" in values and values["start_date"] != batch.start_date:
+        # Sales and write-offs are dated from the selling start; moving it would
+        # leave them before the receipt in the ledger.
+        if status == "active" or FarmStockWriteOff.objects.filter(batch=batch).exists():
+            raise FarmConflict("stock_batch_start_locked")
     start_date = values.get("start_date", batch.start_date)
     end_date = values.get("end_date", batch.end_date)
     quantity_units = values.get("quantity_units", batch.quantity_units)
@@ -1115,19 +1204,15 @@ def update_stock_batch(
         quantity_units=quantity_units,
         today=today,
     )
-    from commerce.store_orders import StoreOrderError, ensure_batch_change_preserves_reservations
-
-    try:
-        ensure_batch_change_preserves_reservations(
-            batch,
-            quantity_units=quantity_units,
-            start_date=start_date,
-            end_date=end_date,
-            now=decision_at,
-        )
-    except StoreOrderError as error:
-        context = {"sale_mode": source.product.sale_mode} if contract_version == 2 else None
-        raise FarmConflict(error.code, context=context) from error
+    ensure_batch_change_keeps_holds(
+        source,
+        batch,
+        contract_version=contract_version,
+        quantity_units=quantity_units,
+        start_date=start_date,
+        end_date=end_date,
+        now=decision_at,
+    )
     before = {
         "start_date": batch.start_date.isoformat(),
         "end_date": batch.end_date.isoformat(),
@@ -1138,6 +1223,10 @@ def update_stock_batch(
     batch.quantity_units = quantity_units
     batch.version += 1
     batch.save(update_fields=["start_date", "end_date", "quantity_units", "version", "updated_at"])
+    # Deleting the source deletes this batch too; a confirmation made before the change
+    # must not delete what it did not show.
+    source.version += 1
+    source.save(update_fields=["version", "updated_at"])
     audit(
         actor=actor,
         action="farm.stock_batch.update",
@@ -1148,26 +1237,80 @@ def update_stock_batch(
     return batch
 
 
-@transaction.atomic
-def cancel_stock_batch(
-    *, farm_id, product_id, batch_id, actor, expected_version, contract_version=1
-):
+def _locked_open_batch(*, farm_id, product_id, batch_id, expected_version, contract_version):
+    """Lock a batch that still sells or will sell."""
     source = _locked_supply(farm_id, product_id)
     require_weight_contract(source.product.sale_mode, contract_version)
     batch = _locked_current_batch(source, batch_id, expected_version)
     decision_at = timezone.now()
-    status = stock_batch_status(batch, today=timezone.localdate(decision_at))
-    if status == "cancelled":
-        raise FarmConflict("stock_batch_cancelled")
-    if status == "expired":
-        raise FarmConflict("stock_batch_expired")
+    require_open_stock_batch(batch, today=timezone.localdate(decision_at))
+    return source, batch, decision_at
+
+
+def require_open_stock_batch(batch, *, today):
+    """Only a batch that still sells or will sell can change; closed batches are history."""
+    status = stock_batch_status(batch, today=today)
+    if status not in OPEN_STOCK_BATCH_STATUSES:
+        raise FarmConflict(f"stock_batch_{status}")
+    return status
+
+
+def stock_batches_holding_reservations(batches, *, now=None):
+    """Untouched current batches that orders or CSA need: deleting one is ``stock_reserved``.
+
+    Each batch's ``farm_product`` is its source. Products nothing holds need no check.
+    """
+    from commerce.inventory import read_inventory
+    from commerce.store_orders import stock_loss_breaks_holds
+
+    now = now or timezone.now()
+    today = timezone.localdate(now)
+    # Untouched batches have nothing consumed: deleting one takes all its units away.
+    candidates = [
+        batch
+        for batch in batches
+        if not batch.has_stock_records and is_current_stock_batch(batch, today=today)
+    ]
+    if not candidates:
+        return set()
+    # One read; each deletion is then tried in memory, like ``delete_stock_batch`` checks it.
+    reading = read_inventory({batch.farm_product.product_id for batch in candidates}, now=now)
+    held = set()
+    for batch in candidates:
+        source = batch.farm_product
+        if not reading.total_demand.get(source.product_id):
+            continue
+        key = (source.product_id, source.farm_id)
+        if stock_loss_breaks_holds(reading.capacity({key: -batch.quantity_units}), key):
+            held.add(batch.pk)
+    return held
+
+
+def ensure_batch_change_keeps_holds(source, batch, *, contract_version, **change):
+    """A batch change must leave enough stock for what orders and CSA hold."""
     from commerce.store_orders import StoreOrderError, ensure_batch_change_preserves_reservations
 
     try:
-        ensure_batch_change_preserves_reservations(batch, cancelling=True, now=decision_at)
+        ensure_batch_change_preserves_reservations(batch, **change)
     except StoreOrderError as error:
         context = {"sale_mode": source.product.sale_mode} if contract_version == 2 else None
         raise FarmConflict(error.code, context=context) from error
+
+
+@transaction.atomic
+def cancel_stock_batch(
+    *, farm_id, product_id, batch_id, actor, expected_version, contract_version=1
+):
+    source, batch, decision_at = _locked_open_batch(
+        farm_id=farm_id,
+        product_id=product_id,
+        batch_id=batch_id,
+        expected_version=expected_version,
+        contract_version=contract_version,
+    )
+    ensure_batch_change_keeps_holds(
+        source, batch, contract_version=contract_version, cancelling=True, now=decision_at
+    )
     batch.cancelled_at = decision_at
     batch.cancelled_by = actor
     batch.version += 1
@@ -1175,6 +1318,67 @@ def cancel_stock_batch(
     audit(actor=actor, action="farm.stock_batch.cancel", entity=batch)
     schedule_store_revalidation(slugs=[batch.farm_product.product.slug])
     return batch
+
+
+@transaction.atomic
+def delete_stock_batch(
+    *,
+    farm_id,
+    product_id,
+    batch_id,
+    actor,
+    expected_version,
+    contract_version=1,
+    authorize_write=None,
+):
+    """Delete a batch entered by mistake, while nothing has happened to it.
+
+    A batch that was used (sold, returned, written off, created from a farmer supply
+    request) or has closed is stock history: cancel it instead.
+    """
+    source, batch, decision_at = _locked_open_batch(
+        farm_id=farm_id,
+        product_id=product_id,
+        batch_id=batch_id,
+        expected_version=expected_version,
+        contract_version=contract_version,
+    )
+    if authorize_write is not None:
+        authorize_write()
+    if FarmProductStockBatch.objects.filter(stock_batch_records_q(), pk=batch.pk).exists():
+        raise FarmConflict("stock_batch_in_use")
+    ensure_batch_change_keeps_holds(
+        source, batch, contract_version=contract_version, cancelling=True, now=decision_at
+    )
+    audit(
+        actor=actor,
+        action="farm.stock_batch.delete",
+        entity=batch,
+        context=_stock_batch_snapshot(batch),
+    )
+    try:
+        batch.delete()
+    except (ProtectedError, RestrictedError) as error:
+        raise FarmConflict("stock_batch_in_use") from error
+    # Readers recheck the source version to notice a batch that went away mid-read.
+    source.version += 1
+    source.save(update_fields=["version", "updated_at"])
+    schedule_store_revalidation(slugs=[source.product.slug])
+
+
+def _stock_batch_snapshot(batch):
+    """What a deleted batch was, kept in the audit log."""
+    return {
+        "farm_id": str(batch.farm_product.farm_id),
+        "product_id": str(batch.farm_product.product_id),
+        "start_date": batch.start_date.isoformat(),
+        "end_date": batch.end_date.isoformat(),
+        "quantity_units": batch.quantity_units,
+        "sale_mode": batch.sale_mode_snapshot,
+        "unit_size": str(batch.unit_size_snapshot),
+        "unit_label_vi": batch.unit_label_vi_snapshot,
+        "unit_label_en": batch.unit_label_en_snapshot,
+    }
 
 
 def _schedule_tracker_revalidation():

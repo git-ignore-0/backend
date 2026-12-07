@@ -134,6 +134,49 @@ def inventory_capacity(
     stock_adjustments=None,
 ):
     """Read bounded capacity. Writers call while holding the sorted Product mutexes."""
+    return read_inventory(
+        product_ids,
+        now=now,
+        exclude_order=exclude_order,
+        exclude_selection=exclude_selection,
+        recover_stranded=recover_stranded,
+        exclude_farm_id=exclude_farm_id,
+        exclude_source_id=exclude_source_id,
+    ).capacity(stock_adjustments)
+
+
+@dataclass(frozen=True)
+class InventoryReading:
+    """What one read of stock and demand found, before holds are placed.
+
+    ``capacity`` places holds in memory, so one reading can answer several what-ifs.
+    """
+
+    product_ids: tuple
+    physical: FarmStock
+    earliest_end: dict
+    assigned: FarmStock
+    assigned_sizes: dict
+    own_holds: dict
+    legacy_quantities: dict
+    total_demand: dict[UUID, int]
+    recover_stranded: bool
+
+    def capacity(self, stock_adjustments=None):
+        return _place_holds(self, stock_adjustments)
+
+
+def read_inventory(
+    product_ids,
+    *,
+    now,
+    exclude_order=None,
+    exclude_selection=None,
+    recover_stranded=False,
+    exclude_farm_id=None,
+    exclude_source_id=None,
+):
+    """Read stock and demand in one statement; see ``inventory_capacity``."""
     product_ids = tuple(product_ids)
     physical = {}
     earliest_end = {}
@@ -224,6 +267,27 @@ def inventory_capacity(
                     assigned[product_id, farm_id] += int(units)
                     assigned_sizes[product_id][farm_id][size] += count
 
+    return InventoryReading(
+        product_ids,
+        physical,
+        earliest_end,
+        dict(assigned),
+        assigned_sizes,
+        own_holds,
+        legacy_quantities,
+        dict(total_demand),
+        recover_stranded,
+    )
+
+
+def _place_holds(reading, stock_adjustments):
+    product_ids = reading.product_ids
+    physical = dict(reading.physical)
+    earliest_end = reading.earliest_end
+    assigned_sizes = reading.assigned_sizes
+    own_holds = reading.own_holds
+    legacy_quantities = reading.legacy_quantities
+    recover_stranded = reading.recover_stranded
     for pair, delta in (stock_adjustments or {}).items():
         physical[pair] = max(0, physical.get(pair, 0) + delta)
 
@@ -260,12 +324,12 @@ def inventory_capacity(
 
     return InventoryCapacity(
         physical,
-        dict(assigned),
+        dict(reading.assigned),
         free,
         shortfalls,
         {product_id: quantities.total() for product_id, quantities in legacy_quantities.items()},
         stranded_counts,
-        dict(total_demand),
+        dict(reading.total_demand),
         dict(farms_by_product),
     )
 

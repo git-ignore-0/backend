@@ -227,7 +227,7 @@ def test_first_supply_batch_rejects_expired_or_nonpositive_values(farm_admin_api
 
 
 @pytest.mark.django_db
-def test_admin_can_add_overlapping_batches_and_filter_computed_statuses(farm_admin_api):
+def test_admin_can_add_overlapping_batches_and_list_computed_statuses(farm_admin_api):
     farm = make_farm()
     product = make_product()
     relation = FarmProduct.objects.create(farm=farm, product=product)
@@ -288,9 +288,107 @@ def test_admin_can_add_overlapping_batches_and_filter_computed_statuses(farm_adm
         next(row for row in listed.json()["data"] if row["id"] == str(cancelled.pk))["status"]
         == "cancelled"
     )
-    active = farm_admin_api.get(f"{base}?status=active")
-    assert active.json()["meta"]["total"] == 2
-    assert sum(row["quantity_units"] for row in active.json()["data"]) == 20
+    active = [row for row in listed.json()["data"] if row["status"] == "active"]
+    assert sum(row["quantity_units"] for row in active) == 20
+    # The list has no status filter: the stock screen shows every batch of a period.
+    assert farm_admin_api.get(f"{base}?status=active").status_code == 400
+
+
+@pytest.mark.django_db
+def test_batch_list_keeps_batches_whose_selling_days_overlap_the_period(farm_admin_api):
+    farm = make_farm()
+    product = make_product()
+    relation = FarmProduct.objects.create(farm=farm, product=product)
+    base = f"/api/v1/admin/farms/{farm.pk}/products/{product.pk}/batches"
+    day = timezone.localdate().replace(day=1)
+
+    def batch(start, end):
+        return FarmProductStockBatch.objects.create(
+            farm_product=relation,
+            start_date=day + timedelta(days=start),
+            end_date=day + timedelta(days=end),
+            quantity_units=5,
+        )
+
+    before = batch(-10, -1)
+    ends_inside = batch(-3, 2)
+    inside = batch(3, 6)
+    spanning = batch(-2, 12)
+    starts_inside = batch(8, 15)
+    after = batch(11, 20)
+    period = f"start={day + timedelta(days=0)}&end={day + timedelta(days=9)}"
+
+    listed = farm_admin_api.get(f"{base}?{period}")
+    assert listed.status_code == 200, listed.json()
+    assert {row["id"] for row in listed.json()["data"]} == {
+        str(row.pk) for row in (ends_inside, inside, spanning, starts_inside)
+    }
+    assert listed.json()["meta"]["total"] == 4
+    one_day = farm_admin_api.get(
+        f"{base}?start={day - timedelta(days=1)}&end={day - timedelta(days=1)}"
+    )
+    assert {row["id"] for row in one_day.json()["data"]} == {
+        str(before.pk),
+        str(ends_inside.pk),
+        str(spanning.pk),
+    }
+    assert str(after.pk) not in {row["id"] for row in listed.json()["data"]}
+
+    for query in (f"start={day}", f"end={day}", f"start={day}&end={day - timedelta(days=1)}"):
+        rejected = farm_admin_api.get(f"{base}?{query}")
+        assert rejected.status_code == 400, query
+
+
+@pytest.mark.django_db
+def test_batches_of_a_removed_or_earlier_supply_read_as_cancelled_unless_already_expired(
+    farm_admin_api,
+):
+    today = timezone.localdate()
+    farm = make_farm()
+    removed = FarmProduct.objects.create(
+        farm=farm,
+        product=make_product(),
+        is_active=False,
+        removed_at=timezone.now() - timedelta(days=3),
+    )
+    readded = FarmProduct.objects.create(
+        farm=farm, product=make_product("CABBAGE-1KG"), supply_generation=2
+    )
+
+    def batch(source, start, end, *, generation=1, cancelled=False):
+        return FarmProductStockBatch.objects.create(
+            farm_product=source,
+            start_date=today + timedelta(days=start),
+            end_date=today + timedelta(days=end),
+            quantity_units=5,
+            supply_generation=generation,
+            cancelled_at=timezone.now() if cancelled else None,
+        )
+
+    expected = {
+        # Removed three days ago: what ended before then expired, the rest was closed.
+        batch(removed, -12, -5): "expired",
+        batch(removed, -6, -2): "cancelled",
+        batch(removed, -1, 4): "cancelled",
+        batch(removed, 3, 6): "cancelled",
+        batch(removed, -10, -8, cancelled=True): "cancelled",
+        # An earlier generation has no recorded removal day; today stands in for it.
+        batch(readded, -9, -4): "expired",
+        batch(readded, -1, 4): "cancelled",
+        batch(readded, -1, 4, generation=2): "active",
+        batch(readded, 2, 5, generation=2): "upcoming",
+        batch(readded, -6, -2, generation=2): "expired",
+    }
+
+    def statuses(source):
+        response = farm_admin_api.get(
+            f"/api/v1/admin/farms/{farm.pk}/products/{source.product_id}/batches"
+        )
+        assert response.status_code == 200, response.json()
+        return {row["id"]: row["status"] for row in response.json()["data"]}
+
+    listed = statuses(removed) | statuses(readded)
+    assert listed == {str(row.pk): status for row, status in expected.items()}
 
 
 @pytest.mark.django_db

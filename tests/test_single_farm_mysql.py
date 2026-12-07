@@ -19,6 +19,7 @@ from commerce.store_orders import (
 from farms import services
 from memberships import csa_rounds
 from memberships.models import CSASelection, CSAStockHold
+from tests.farm_source_helpers import remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import overlapping_reservation_case as overlapping_reservation_case
 from tests.test_csa_rounds import save as save_selection
@@ -322,7 +323,7 @@ def test_approval_switch_and_target_source_lifecycle_are_atomic(
                 farm_id=target.pk, actor=active_user, expected_version=1, data={"is_active": False}
             )
         if operation == "remove":
-            return services.remove_farm_product(**source_command(source, active_user))
+            return remove_source(**source_command(source, active_user))
         if operation == "cancel":
             return services.cancel_stock_batch(**batch_command(source, batch, active_user))
         return services.update_stock_batch(

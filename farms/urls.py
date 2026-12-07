@@ -1,7 +1,7 @@
 from django.urls import path
 
+from farms import ledger_views, views
 from farms import supply_request_views as supply
-from farms import views
 
 urlpatterns = [
     path("farmer/farm", supply.FarmerFarmView.as_view()),
@@ -26,6 +26,8 @@ urlpatterns = [
     path(
         "admin/farms/<uuid:farm_id>/stock-batches/bulk", views.AdminFarmBulkStockBatchView.as_view()
     ),
+    path("admin/stock-history", ledger_views.AdminStockHistoryView.as_view()),
+    path("admin/stock-ledger", ledger_views.AdminStockLedgerView.as_view()),
     path("admin/farms", views.AdminFarmListView.as_view()),
     path("admin/farms/media", views.AdminFarmMediaUploadView.as_view()),
     path("admin/farms/media/<uuid:media_id>", views.AdminFarmMediaDetailView.as_view()),
@@ -50,23 +52,15 @@ urlpatterns = [
         views.AdminFarmProductDetailView.as_view(),
     ),
     path(
-        "admin/farms/<uuid:farm_id>/products/<uuid:product_id>/remove",
-        views.AdminFarmProductRemoveView.as_view(),
-    ),
-    path(
-        "admin/farms/<uuid:farm_id>/products/<uuid:product_id>/re-add",
-        views.AdminFarmProductReaddView.as_view(),
-    ),
-    path(
-        "admin/farms/<uuid:farm_id>/products/<uuid:product_id>/history",
-        views.AdminFarmProductHistoryView.as_view(),
-    ),
-    path(
         "admin/farms/<uuid:farm_id>/products/<uuid:product_id>/batches/<uuid:batch_id>",
         views.AdminFarmStockBatchDetailView.as_view(),
     ),
     path(
         "admin/farms/<uuid:farm_id>/products/<uuid:product_id>/batches/<uuid:batch_id>/cancel",
         views.AdminFarmStockBatchCancelView.as_view(),
+    ),
+    path(
+        "admin/farms/<uuid:farm_id>/products/<uuid:product_id>/batches/<uuid:batch_id>/write-offs",
+        views.AdminFarmStockWriteOffView.as_view(),
     ),
 ]

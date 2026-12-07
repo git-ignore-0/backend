@@ -21,6 +21,7 @@ from farms import services as lifecycle
 from farms.models import Farm, FarmProduct
 from memberships import csa_rounds
 from memberships.models import CSASelection, MembershipCycleQuota
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_lifecycle_locking import allocated_selection as allocated_selection
@@ -76,7 +77,7 @@ def test_remove_and_csa_reselection_decisions_keep_holds_covered(context, operat
         )
 
     removing, changing = run_in_lock_order(
-        lambda: lifecycle.remove_farm_product(**source_command(source, actor)),
+        lambda: remove_source(**source_command(source, actor)),
         change_selection,
         left_first=remove_first,
     )
@@ -132,7 +133,7 @@ def test_remove_and_store_cancellation_serialize_open_allocation(
     source = allocation.batch.farm_product
 
     removing, cancelling = run_in_lock_order(
-        lambda: lifecycle.remove_farm_product(**source_command(source, active_user)),
+        lambda: remove_source(**source_command(source, active_user)),
         lambda: cancel_store_order(
             order_id=paid_order.pk,
             actor=active_user,
@@ -170,14 +171,12 @@ def test_source_transition_and_manual_restock_keep_original_batch_scope(
     original = allocation.batch
     source = original.farm_product
     if transition == "readd":
-        source = lifecycle.remove_farm_product(**source_command(source, actor))
+        source = remove_source(**source_command(source, actor))
 
     def change_source():
         if transition == "readd":
-            return lifecycle.readd_farm_product(
-                **source_command(source, actor), idempotency_key=uuid.uuid4()
-            )
-        return lifecycle.remove_farm_product(**source_command(source, actor))
+            return readd_source(**source_command(source, actor), idempotency_key=uuid.uuid4())
+        return remove_source(**source_command(source, actor))
 
     changing, restocking = run_in_lock_order(
         change_source,
@@ -227,7 +226,7 @@ def test_remove_and_delivery_use_only_committed_terminal_state(
     paused, completed = Event(), Event()
 
     def remove():
-        return lifecycle.remove_farm_product(**source_command(source, active_user))
+        return remove_source(**source_command(source, active_user))
 
     def deliver():
         return deliver_store_order(
@@ -285,15 +284,13 @@ def test_farm_deactivation_and_source_transition_keep_availability_derived(
 ):
     source = store_product.farm_offers.get()
     if transition == "readd":
-        source = lifecycle.remove_farm_product(**source_command(source, active_user))
+        source = remove_source(**source_command(source, active_user))
     farm = source.farm
 
     def change_source():
         if transition == "readd":
-            return lifecycle.readd_farm_product(
-                **source_command(source, active_user), idempotency_key=uuid.uuid4()
-            )
-        return lifecycle.remove_farm_product(**source_command(source, active_user))
+            return readd_source(**source_command(source, active_user), idempotency_key=uuid.uuid4())
+        return remove_source(**source_command(source, active_user))
 
     changing, deactivating = run_in_lock_order(
         change_source,

@@ -15,6 +15,7 @@ from farms import services
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships import csa_rounds
 from memberships.models import CSAQuotaHold, CSASelection, CSAStockHold
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_bulk_supply_mysql import run_at_receipt_insert
@@ -151,7 +152,7 @@ def test_bulk_and_single_remove_serialize_on_shared_source(active_user, bulk_fir
     source, other = make_source(farm, "SINGLE"), make_source(farm)
     bulk, single = run_in_lock_order(
         remove_operation([other, source], active_user),
-        partial(services.remove_farm_product, **source_command(source, active_user)),
+        partial(remove_source, **source_command(source, active_user)),
         left_first=bulk_first,
     )
 
@@ -171,13 +172,13 @@ def test_bulk_and_single_remove_serialize_on_shared_source(active_user, bulk_fir
 def test_bulk_remove_rechecks_source_state_during_readd(store_product, active_user, bulk_first):
     source = store_product.farm_offers.get()
     batch_id = source.stock_batches.get().pk
-    source = services.remove_farm_product(**source_command(source, active_user))
+    source = remove_source(**source_command(source, active_user))
     other = make_source(source.farm)
 
     bulk, readd = run_in_lock_order(
         remove_operation([other, source], active_user),
         partial(
-            services.readd_farm_product,
+            readd_source,
             **source_command(source, active_user),
             idempotency_key=uuid4(),
         ),

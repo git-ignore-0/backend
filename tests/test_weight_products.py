@@ -29,6 +29,7 @@ from farms.models import Farm, FarmProduct, FarmProductStockBatch, LegacyFarmWee
 from farms.preflight import validate_lifecycle_preflight
 from memberships import csa_rounds
 from memberships.models import CSASelection, CSASelectionLine, CSAStockHold
+from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_commerce_catalog_api import product_payload
 from tests.test_csa_rounds import context as context
@@ -919,12 +920,13 @@ def test_sale_mode_historical_batch_allows_conversion_without_restoring_stock(
     source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
     batch = source.stock_batches.create(**values(1000))
     before_batch = FarmProductStockBatch.objects.values().get(pk=batch.pk)
-    source = farm_services.remove_farm_product(**intent(source, active_user), contract_version=2)
+    source = remove_source(**intent(source, active_user), contract_version=2)
     if readded:
-        farm_services.readd_farm_product(
-            **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
-        )
+        readd_source(**intent(source, active_user), idempotency_key=uuid4(), contract_version=2)
         source.refresh_from_db()
+        # Re-adding dates the earlier supply's removal on its batch.
+        before_batch = FarmProductStockBatch.objects.values().get(pk=batch.pk)
+        assert before_batch["retired_at"] is not None
     before_source = FarmProduct.objects.values().get(pk=source.pk)
     legacy = services.product_capabilities(product)
     caps = services.product_capabilities(product, include_sale_mode=True)
@@ -975,16 +977,17 @@ def test_sale_mode_historical_batch_allows_conversion_without_restoring_stock(
         else ("weight", "1.000", "kg", "kg")
     )
     if source.removed_at is not None:
-        farm_services.readd_farm_product(
-            **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
-        )
+        readd_source(**intent(source, active_user), idempotency_key=uuid4(), contract_version=2)
         source.refresh_from_db()
     assert active_product_stock_totals([product.pk]).get(product.pk, 0) == 0
     new_batch = farm_services.create_stock_batch(
         **intent(source, active_user), data={**values(3), "sale_mode": target}, contract_version=2
     )
     assert active_product_stock_totals([product.pk]) == {product.pk: 3}
-    assert FarmProductStockBatch.objects.values().get(pk=batch.pk) == before_batch
+    # Re-adding only dates the earlier supply's removal on its batch.
+    kept = FarmProductStockBatch.objects.values().get(pk=batch.pk)
+    assert kept.pop("retired_at") is not None
+    assert kept == {k: v for k, v in before_batch.items() if k != "retired_at"}
     batch_url = f"{source_url(source)}/batches"
     mixed = admin_api.get(batch_url, **V2).json()["data"]
     by_id = {row["id"]: row for row in mixed}
@@ -1029,7 +1032,7 @@ def test_unit_round_trip_checks_legacy_batch_configuration(
     product.save()
     source = product.farm_offers.create(farm=Farm.objects.create(name_vi="Farm", name_en="Farm"))
     historic = source.stock_batches.create(**values(10, days=-7))
-    source = farm_services.remove_farm_product(**intent(source, active_user), contract_version=2)
+    source = remove_source(**intent(source, active_user), contract_version=2)
 
     product_url = f"{ADMIN_PRODUCTS}/{product.pk}"
     weight = admin_api.patch(product_url, conversion_payload("weight"), format="json", **V2)
@@ -1040,9 +1043,7 @@ def test_unit_round_trip_checks_legacy_batch_configuration(
     )
     assert unit.status_code == 200, unit.data
     source.refresh_from_db()
-    farm_services.readd_farm_product(
-        **intent(source, active_user), idempotency_key=uuid4(), contract_version=2
-    )
+    readd_source(**intent(source, active_user), idempotency_key=uuid4(), contract_version=2)
     source.refresh_from_db()
     current = farm_services.create_stock_batch(
         **intent(source, active_user), data={**values(3), "sale_mode": "unit"}, contract_version=2
@@ -1064,10 +1065,9 @@ def test_unit_round_trip_checks_legacy_batch_configuration(
             assert legacy.data["errors"][0]["code"] == "commerce_contract_upgrade_required"
         else:
             assert legacy.status_code == 200, legacy.data
-    for query in ["?scope=current", "?status=active"]:
-        legacy = admin_api.get(f"{batch_url}{query}")
-        assert legacy.status_code == 200, legacy.data
-        assert [row["id"] for row in legacy.data["data"]] == [str(current.pk)]
+    legacy = admin_api.get(f"{batch_url}?scope=current")
+    assert legacy.status_code == 200, legacy.data
+    assert [row["id"] for row in legacy.data["data"]] == [str(current.pk)]
 
 
 @pytest.mark.parametrize("current_state", ["active", "expired", "cancelled", "farm_inactive"])

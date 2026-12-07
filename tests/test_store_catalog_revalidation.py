@@ -12,9 +12,10 @@ from commerce.services import schedule_store_revalidation, update_category, upda
 from content.models import MediaAsset, TrackerFarm
 from content.services import update_tracker_farm
 from farms.models import Farm, FarmProduct
-from farms.services import readd_farm_product, remove_farm_product, update_farm
+from farms.services import update_farm
 from memberships.models import Product as MembershipProduct
 from memberships.models import ProductTranslation as MembershipProductTranslation
+from tests.farm_source_helpers import readd_source, remove_source
 
 
 def category_with_product(*, slug="vegetables", product_slug="tomato", quota_group=None):
@@ -224,7 +225,7 @@ def test_farm_presentation_and_source_lifecycle_revalidate_only_linked_product(
 
         request_revalidation.reset_mock()
         with django_capture_on_commit_callbacks(execute=True):
-            removed = remove_farm_product(
+            removed = remove_source(
                 farm_id=farm.pk,
                 product_id=product.pk,
                 expected_link_id=source.pk,
@@ -238,7 +239,7 @@ def test_farm_presentation_and_source_lifecycle_revalidate_only_linked_product(
 
         request_revalidation.reset_mock()
         with django_capture_on_commit_callbacks(execute=True):
-            readd_farm_product(
+            readd_source(
                 farm_id=farm.pk,
                 product_id=product.pk,
                 expected_link_id=removed.pk,
