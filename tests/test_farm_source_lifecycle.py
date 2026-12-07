@@ -225,17 +225,23 @@ def test_remove_covers_legacy_store_and_csa_demand_without_assigning_holds(
     assert (hold.farm_id, hold.quantity) == (None, 2)
 
 
+@pytest.mark.parametrize(
+    "removal_context_at",
+    [pytest.param(datetime(2026, 11, 27, 17, 1, tzinfo=UTC), id="after-vietnam-midnight")],
+    indirect=True,
+)
 def test_source_without_stock_is_not_blocked_by_a_shortfall_it_does_not_change(
-    context, payment_settings
+    removal_context_at, payment_settings
 ):
-    actor, product, _, _, _ = context
+    actor, product, _, _, decision_at = removal_context_at
     source = product.farm_offers.get()
-    selection = save(context)
+    selection = save(removal_context_at)
     order = order_for(product, expected_available=8)
     selection.stock_holds.update(farm=None)
     order.lines.get().stock_reservations.update(farm=None)
     # The only stock ended yesterday, so the 4 unplaced units are already short.
-    source.stock_batches.update(end_date=timezone.localdate() - timedelta(days=1))
+    expired_on = timezone.localdate(decision_at) - timedelta(days=1)
+    source.stock_batches.update(start_date=expired_on, end_date=expired_on)
     empty = FarmProduct.objects.create(
         farm=Farm.objects.create(**farm_payload(name_en="Empty farm")), product=product
     )
