@@ -1047,7 +1047,12 @@ def test_farm_delete_preserves_allocation_history_across_generations(
             "name_vi": "Cà chua",
             "name_en": "Cà chua",
         },
-        {"code": "store_order", "id": str(order.pk), "label": order.reference_code},
+        {
+            "code": "store_order",
+            "id": str(order.pk),
+            "label": order.reference_code,
+            "deleted": False,
+        },
     ]
     assert delete_farm_request(farm_admin_api, url).json()["errors"] == [
         {"code": "farm_in_use", "context": {"reasons": capability["reasons"]}},
@@ -1112,7 +1117,12 @@ def test_delete_recognizes_stock_movement_attached_to_a_batch_even_without_its_o
             "name_vi": "Cà chua",
             "name_en": "Cà chua",
         },
-        {"code": "store_order", "id": str(order.pk), "label": order.reference_code},
+        {
+            "code": "store_order",
+            "id": str(order.pk),
+            "label": order.reference_code,
+            "deleted": False,
+        },
     ]
     assert FarmProductStockBatch.objects.filter(pk=batch.pk).exists()
     assert StoreStockMovement.objects.filter(pk=movement.pk, batch=batch).exists()

@@ -144,7 +144,14 @@ def test_store_order_line_prevents_deletion_and_retains_order_reference(admin_ap
 
     assert capabilities["delete"] == {
         "allowed": False,
-        "reasons": [{"code": "store_order", "id": str(line.order_id), "label": "CAP-ORDER"}],
+        "reasons": [
+            {
+                "code": "store_order",
+                "id": str(line.order_id),
+                "label": "CAP-ORDER",
+                "deleted": False,
+            }
+        ],
     }
     assert_delete_protected(admin_api, product)
     line.refresh_from_db()
@@ -163,7 +170,14 @@ def test_store_reservation_independently_protects_referenced_product(admin_api):
 
     assert capabilities["delete"] == {
         "allowed": False,
-        "reasons": [{"code": "store_reservation", "id": str(line.order_id), "label": "CAP-ORDER"}],
+        "reasons": [
+            {
+                "code": "store_reservation",
+                "id": str(line.order_id),
+                "label": "CAP-ORDER",
+                "deleted": False,
+            }
+        ],
     }
     assert_delete_protected(admin_api, inventory_product)
     reservation.refresh_from_db()
