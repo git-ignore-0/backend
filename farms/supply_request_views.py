@@ -10,6 +10,7 @@ from rest_framework.settings import api_settings
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
+from commerce.catalog_filters import product_category_filter
 from commerce.contract import commerce_contract
 from commerce.models import ProductTranslation
 from commerce.sale_quantity import SaleMode
@@ -193,6 +194,8 @@ class FarmerProductListView(FarmerView):
                 product_id=OuterRef("product_id"), name__icontains=search
             )
             rows = rows.filter(Q(product__sku__icontains=search) | Exists(matching_translation))
+        if category_id := query.get("category_id"):
+            rows = rows.filter(product_category_filter(category_id, product_path="product"))
         return _page(
             rows, query["page"], partial(_source_payload, contract_version=self.contract_version)
         )

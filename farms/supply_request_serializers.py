@@ -55,15 +55,20 @@ class QueryPageField(serializers.IntegerField):
         return super().to_internal_value(data)
 
 
-class FarmerProductListQuerySerializer(FarmProductQuerySerializer):
+class FarmerPageQuerySerializer(FarmProductQuerySerializer):
     page = QueryPageField(min_value=1, max_value=10000, default=1)
+
+
+class FarmerProductListQuerySerializer(FarmerPageQuerySerializer):
+    # The same filter as the Admin receipt list, so both receipt screens narrow alike.
+    category_id = serializers.UUIDField(required=False)
 
 
 class FarmerHistoryQuerySerializer(FarmProductHistoryQuerySerializer):
     page = QueryPageField(min_value=1, max_value=10000, default=1)
 
 
-class SupplyRequestQuerySerializer(FarmerProductListQuerySerializer):
+class SupplyRequestQuerySerializer(FarmerPageQuerySerializer):
     farm_id = JSONUUIDField(required=False)
     status = serializers.ChoiceField(choices=FarmSupplyRequest.Status.choices, required=False)
 

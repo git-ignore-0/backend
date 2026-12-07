@@ -219,6 +219,29 @@ def stock_batch_payload(batch, *, contract_version, today=None, holding=None):
     }
 
 
+def require_batch_contract(rows, product, contract_version):
+    """A v1 client cannot read weight batches or packs that differ from the product's.
+
+    Its batch has no unit of its own, so it would show the product's pack size instead.
+    """
+    if contract_version != 1:
+        return
+    # Compare exact label bytes even when MySQL ignores case and accents.
+    incompatible = rows.alias(
+        unit_label_vi_hex=Func("unit_label_vi_snapshot", function="HEX"),
+        unit_label_en_hex=Func("unit_label_en_snapshot", function="HEX"),
+    ).filter(
+        Q(sale_mode_snapshot=SaleMode.WEIGHT)
+        | ~Q(
+            unit_size_snapshot=product.unit_size,
+            unit_label_vi_hex=product.unit_label_vi.encode("utf-8").hex().upper(),
+            unit_label_en_hex=product.unit_label_en.encode("utf-8").hex().upper(),
+        )
+    )
+    if incompatible.exists():
+        require_weight_contract(SaleMode.WEIGHT, contract_version)
+
+
 def stock_write_off_payload(write_off):
     return {
         "id": str(write_off.pk),
@@ -606,22 +629,7 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
             rows = rows.exclude(supply_generation=relation.supply_generation)
         if "start" in filters:
             rows = rows.filter(start_date__lte=filters["end"], end_date__gte=filters["start"])
-        if self.contract_version == 1:
-            product = relation.product
-            # Compare exact label bytes even when MySQL ignores case and accents.
-            incompatible = rows.alias(
-                unit_label_vi_hex=Func("unit_label_vi_snapshot", function="HEX"),
-                unit_label_en_hex=Func("unit_label_en_snapshot", function="HEX"),
-            ).filter(
-                Q(sale_mode_snapshot=SaleMode.WEIGHT)
-                | ~Q(
-                    unit_size_snapshot=product.unit_size,
-                    unit_label_vi_hex=product.unit_label_vi.encode("utf-8").hex().upper(),
-                    unit_label_en_hex=product.unit_label_en.encode("utf-8").hex().upper(),
-                )
-            )
-            if incompatible.exists():
-                require_weight_contract(SaleMode.WEIGHT, self.contract_version)
+        require_batch_contract(rows, relation.product, self.contract_version)
         page = filters["page"]
         page_size = 20
         total = rows.count()
@@ -675,6 +683,36 @@ class AdminFarmStockBatchListView(AdminFarmCommerceView):
 
 
 class AdminFarmStockBatchDetailView(AdminFarmCommerceView):
+    def get(self, request, farm_id, product_id, batch_id):
+        """One batch by id, wherever it falls in the list: a 404 means it is gone.
+
+        The CMS settles an unconfirmed delete or reloads a batch after a conflict with it.
+        """
+        # The Farm is read now: a later lazy read would fail if it were deleted meanwhile.
+        relation = get_object_or_404(
+            FarmProduct.objects.select_related("farm", "product"),
+            farm_id=farm_id,
+            product_id=product_id,
+        )
+        batch = get_object_or_404(
+            stock_batch_queryset()
+            .select_related(None)
+            .filter(farm_product=relation, supply_generation__lte=relation.supply_generation),
+            pk=batch_id,
+        )
+        require_weight_contract(relation.product.sale_mode, self.contract_version)
+        require_batch_contract(
+            FarmProductStockBatch.objects.filter(pk=batch.pk),
+            relation.product,
+            self.contract_version,
+        )
+        batch.farm_product = relation
+        holding = stock_batches_holding_reservations([batch])
+        payload = stock_batch_payload(
+            batch, contract_version=self.contract_version, holding=holding
+        )
+        return no_store(Response({"data": payload}))
+
     @transaction.atomic
     def patch(self, request, farm_id, product_id, batch_id):
         get_object_or_404(

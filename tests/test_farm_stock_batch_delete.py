@@ -388,3 +388,46 @@ def test_farm_update_is_not_found_when_the_farm_is_deleted_mid_response(admin, b
         format="json",
     )
     assert response.status_code == 404
+
+
+def test_one_batch_is_read_by_id_and_is_not_found_once_deleted(admin, batch):
+    url = _batch_url(batch)
+    response = admin.get(url)
+    assert response.status_code == 200, response.json()
+    data = response.json()["data"]
+    assert (data["id"], data["version"], data["deletable"]) == (str(batch.pk), batch.version, True)
+    assert _delete(admin, batch).status_code == 204
+    assert admin.get(url).status_code == 404
+
+
+def test_one_batch_by_id_needs_the_same_contract_as_the_list(admin, batch):
+    """A v1 client cannot read a pack the product no longer sells, by id or in the list."""
+    product = batch.farm_product.product
+    type(batch).objects.filter(pk=batch.pk).update(unit_size_snapshot=product.unit_size * 2)
+    list_url = _batch_url(batch).rsplit("/", 1)[0]
+    for url in (list_url, _batch_url(batch)):
+        old = admin.get(url)
+        assert old.status_code == 409, old.content
+        assert old.json()["errors"][0]["code"] == "commerce_contract_upgrade_required"
+        assert admin.get(url, HTTP_X_NFV_COMMERCE_CONTRACT="2").status_code == 200
+
+
+def test_one_batch_read_survives_its_farm_being_deleted_mid_read(admin, batch, monkeypatch):
+    """The Farm is read with the source, so a deletion after that cannot raise a 500."""
+    from farms import views
+    from farms.models import Farm, FarmProduct
+
+    holding = views.stock_batches_holding_reservations
+
+    def farm_deleted_meanwhile(rows):
+        # What deleting the Farm does: its untouched batches and links go with it.
+        farm_id = batch.farm_product.farm_id
+        FarmProductStockBatch.objects.filter(farm_product__farm_id=farm_id).delete()
+        FarmProduct.objects.filter(farm_id=farm_id).delete()
+        Farm.objects.filter(pk=farm_id).delete()
+        return holding(rows)
+
+    monkeypatch.setattr(views, "stock_batches_holding_reservations", farm_deleted_meanwhile)
+    response = admin.get(_batch_url(batch))
+    assert response.status_code == 200, response.content
+    assert response.json()["data"]["id"] == str(batch.pk)

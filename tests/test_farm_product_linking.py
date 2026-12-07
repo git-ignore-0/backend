@@ -23,7 +23,7 @@ from commerce.models import (
 from content.models import AdminCreationReceipt, ContentAuditLog, MediaAsset
 from farms import services
 from farms.models import FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
-from farms.supply_request_serializers import FarmerProductListQuerySerializer
+from farms.supply_request_serializers import SupplyRequestQuerySerializer
 from memberships.models import CSAStockHold
 from tests.farm_source_helpers import readd_request, remove_request
 from tests.test_farm_stock_batches import make_farm, make_product
@@ -242,10 +242,29 @@ def test_available_products_rejects_invalid_category_id(farm_admin_api, category
     assert "category_id" in response.json()
 
 
-def test_category_filter_is_not_added_to_farmer_queries():
-    serializer = FarmerProductListQuerySerializer(data={"category_id": str(uuid4())})
-    assert not serializer.is_valid()
-    assert "category_id" in serializer.errors
+def test_farmer_products_filter_by_category_like_the_admin_receipt(farm_admin_api):
+    """The Farmer receipt narrows by category, its subcategories included, as Admin does."""
+    farm = make_farm()
+    root = make_category("root")
+    leaf = make_category("leaf", parent=make_category("branch", parent=root))
+    inside = FarmProduct.objects.create(farm=farm, product=make_public_product("leaf-crop", leaf))
+    FarmProduct.objects.create(
+        farm=farm, product=make_public_product("outside-crop", make_category("outside"))
+    )
+    farmer = farmer_client(farm_admin_api.post(f"{farm_url(farm)}/farmer-link", {}, format="json"))
+    url = "/api/v1/farmer/products"
+
+    for category in (root, leaf):
+        response = farmer.get(url, {"category_id": str(category.pk), "search": "LEAF"})
+        assert response.status_code == 200, response.json()
+        assert [row["source_id"] for row in response.json()["data"]] == [str(inside.pk)]
+    assert farmer.get(url, {"category_id": str(uuid4())}).json()["meta"]["total"] == 0
+    assert farmer.get(url).json()["meta"]["total"] == 2
+    assert farmer.get(url, {"category_id": "not-a-uuid"}).status_code == 400
+    # Only the product picker gains the filter; supply request lists do not.
+    requests = SupplyRequestQuerySerializer(data={"category_id": str(uuid4())})
+    assert not requests.is_valid()
+    assert "category_id" in requests.errors
 
 
 @pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
