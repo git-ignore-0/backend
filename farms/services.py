@@ -28,6 +28,7 @@ from commerce.models import (
     ProductTranslation,
     StoreStockAllocation,
     StoreStockMovement,
+    store_order_reference,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.services import schedule_store_revalidation
@@ -409,18 +410,9 @@ def supply_deletion_reasons(sources, *, farm_id, product_id=None, now=None):
     )
     order = None
     for model in (StoreStockAllocation, StoreStockMovement):
-        row = (
-            model.objects.filter(batch__in=batches)
-            .order_by("pk")
-            .values("line__order_id", "line__order__reference_code")
-            .first()
-        )
+        row = store_order_reference(model.objects.filter(batch__in=batches), "line__order__")
         if row:
-            order = {
-                "code": "store_order",
-                "id": str(row["line__order_id"]),
-                "label": row["line__order__reference_code"],
-            }
+            order = {"code": "store_order", **row}
             break
     reasons = [reason for reason in (history, order, archived) if reason]
     if not reasons:

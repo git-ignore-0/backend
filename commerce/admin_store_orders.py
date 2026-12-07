@@ -424,6 +424,41 @@ def _confirmation(actor, intent, preview):
     ).hexdigest()
 
 
+def admin_store_order_farm_options(*, payload):
+    """Farms whose batches selling today can fill each line, before the rest of the order.
+
+    Stock does not depend on the buyer or the delivery date: Core sells from today's batches.
+    """
+    products = _store_products(
+        payload["lines"],
+        eligible=_public_product_filter(),
+        lock=False,
+        include_unavailable_ids=True,
+    )
+    for item in payload["lines"]:
+        validate_store_sale_line(item, products[item["product_id"]], historical=False)
+    inventory = inventory_capacity(products, now=timezone.now())
+    name_field = "name_vi" if payload["locale"] == "vi" else "name_en"
+    farm_names = dict(
+        Farm.objects.filter(
+            pk__in={farm for farms in inventory.farms_by_product.values() for farm in farms}
+        ).values_list("pk", name_field)
+    )
+    lines = []
+    for item in payload["lines"]:
+        farms, suggested_farm_id = _recorded_farm_rows(
+            inventory, products[item["product_id"]], item, farm_names
+        )
+        lines.append(
+            {
+                "product_id": str(item["product_id"]),
+                "farms": farms,
+                "suggested_farm_id": suggested_farm_id,
+            }
+        )
+    return {"lines": lines}
+
+
 def quote_admin_store_order(*, actor, payload):
     user = _buyer(payload)
     snapshot_locale = payload["locale"] if payload.get("include_line_snapshot") else None

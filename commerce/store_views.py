@@ -19,6 +19,7 @@ from rest_framework.views import APIView
 
 from commerce.admin_store_orders import (
     CREATION_ACTION,
+    admin_store_order_farm_options,
     close_admin_store_order_creation,
     create_admin_store_order,
     quote_admin_store_order,
@@ -41,6 +42,7 @@ from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode, price_basis_quan
 from commerce.serializers import (
     AdminCreationQuerySerializer,
     AdminStoreOrderCreateSerializer,
+    AdminStoreOrderFarmOptionsSerializer,
     AdminStoreOrderQuerySerializer,
     AdminStoreOrderQuoteSerializer,
     PublicStoreLocaleSerializer,
@@ -69,6 +71,7 @@ from commerce.store_orders import (
     cancel_store_order,
     close_store_refund_request,
     create_store_checkout,
+    delete_store_order,
     deliver_store_order,
     expire_order_if_needed,
     get_or_create_store_order_share_token,
@@ -101,6 +104,9 @@ def no_store(response):
 
 class StoreAPIView(APIView):
     def handle_exception(self, exc):
+        # An order deleted by an Admin between two reads is gone, not a server error.
+        if isinstance(exc, StoreOrder.DoesNotExist):
+            return store_error(StoreOrderError("store_order_not_found"))
         return no_store(super().handle_exception(exc))
 
 
@@ -120,6 +126,8 @@ def store_error(error):
         "store_quota_changed",
         "store_order_expired",
         "store_order_state_conflict",
+        "store_order_delete_forbidden",
+        "store_order_delete_rewarded",
         "store_allocation_stale",
         "store_allocation_incomplete",
         "store_allocation_duplicate",
@@ -408,7 +416,8 @@ def public_order_response(order, request):
 def reconcile_public_order_lookup(order, request):
     require_order_contract(order, commerce_contract(request))
     expire_order_if_needed(order.pk)
-    order.refresh_from_db()
+    # Reread through the visible orders: an Admin may have deleted it meanwhile.
+    order.refresh_from_db(from_queryset=StoreOrder.objects.all())
 
 
 def overdue_csa_order_filter(*, now):
@@ -462,7 +471,10 @@ def order_list_page(rows, *, page, page_size, now, contract_version, admin=False
     overdue_ids = []
     for order in items:
         if order.csa_reselection_overdue:
-            expire_order_if_needed(order.pk, now=now)
+            try:
+                expire_order_if_needed(order.pk, now=now)
+            except StoreOrder.DoesNotExist:
+                pass  # Deleted by an Admin since the page was read; dropped below.
             overdue_ids.append(order.pk)
     if overdue_ids:
         refreshed = {
@@ -471,7 +483,12 @@ def order_list_page(rows, *, page, page_size, now, contract_version, admin=False
                 StoreOrder.objects.filter(pk__in=overdue_ids), admin=admin
             )
         }
-        items = [refreshed.get(order.pk, order) for order in items]
+        # An overdue order missing from the reread was deleted meanwhile.
+        items = [
+            refreshed.get(order.pk, order)
+            for order in items
+            if order.pk not in overdue_ids or order.pk in refreshed
+        ]
     return items
 
 
@@ -861,12 +878,30 @@ class AdminStoreOrderQuoteView(StoreAPIView):
         return no_store(Response({"data": quote}))
 
 
+class AdminStoreOrderFarmOptionsView(StoreAPIView):
+    """Farms that can fill the lines of an order being drafted, from today's batches."""
+
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request):
+        serializer = AdminStoreOrderFarmOptionsSerializer(
+            data=request.data, context={"commerce_contract": commerce_contract(request)}
+        )
+        serializer.is_valid(raise_exception=True)
+        try:
+            options = admin_store_order_farm_options(payload=serializer.validated_data)
+        except StoreOrderError as error:
+            return store_error(error)
+        return no_store(Response({"data": options}))
+
+
 class AdminStoreOrderDetailView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def get(self, request, order_id):
         rows = StoreOrder.objects.select_related("admin_creation_receipt")
-        order = get_object_or_404(rows, pk=order_id)
+        # A missing or deleted order answers with the code clients reconcile against.
+        order = rows.get(pk=order_id)
         require_order_contract(order, commerce_contract(request))
         # Prefilling the create form must leave the source order and its reservations alone.
         if request.query_params.get("prefill") != "1" and not order.is_historical:
@@ -890,7 +925,7 @@ class AdminStoreOrderShareView(StoreAPIView):
         return no_store(Response({"data": {"share_token": share_token}}))
 
 
-def _admin_action_response(request, order, *, action, idempotency_key):
+def _admin_action_response(request, order, *, action, idempotency_key, data=None):
     # The service has applied the operation or validated its replay fingerprint.
     # Confirm it from the persisted ledger, scoped to this exact action.
     try:
@@ -912,7 +947,9 @@ def _admin_action_response(request, order, *, action, idempotency_key):
     return no_store(
         Response(
             {
-                "data": order_payload(order, request=request, admin=True),
+                "data": (
+                    order_payload(order, request=request, admin=True) if data is None else data
+                ),
                 "meta": {"action_receipt": receipt},
             }
         )
@@ -1006,6 +1043,7 @@ class PublicStoreOrderLookupCurrentView(StoreAPIView):
             .filter(
                 token_hash=hashlib.sha256(token.encode()).hexdigest() if token else "",
                 expires_at__gt=timezone.now(),
+                order__deleted_at__isnull=True,
             )
             .first()
         )
@@ -1062,7 +1100,7 @@ class PublicStoreOrderDetailView(StoreAPIView):
         except (StoreOrderError, CouponError) as error:
             return store_error(error)
         expire_order_if_needed(order.pk)
-        order.refresh_from_db()
+        order.refresh_from_db(from_queryset=StoreOrder.objects.all())
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
@@ -1092,6 +1130,37 @@ class AdminStoreOrderCancelView(StoreAPIView):
             order,
             action="cancel",
             idempotency_key=serializer.validated_data["idempotency_key"],
+        )
+
+
+class AdminStoreOrderDeleteView(StoreAPIView):
+    """Soft-delete an Admin-created order. Afterwards every read of it is a 404."""
+
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request, order_id):
+        serializer = StoreActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        key = serializer.validated_data["idempotency_key"]
+        try:
+            order = delete_store_order(
+                order_id=order_id,
+                contract_version=commerce_contract(request),
+                actor=request.user,
+                idempotency_key=key,
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
+        return _admin_action_response(
+            request,
+            order,
+            action="delete",
+            idempotency_key=key,
+            data={"id": str(order.pk), "deleted": True},
         )
 
 

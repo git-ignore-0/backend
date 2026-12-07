@@ -2,7 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
@@ -281,6 +281,44 @@ class StoreStockMovementKind(models.TextChoices):
     RESTOCK = "restock", "Restock"
 
 
+class StoreStockMovementCause(models.TextChoices):
+    """Why a movement happened, when not by the plain order flow."""
+
+    NONE = "", "Order flow"
+    ORDER_DELETED = "order_deleted", "Order deleted"
+
+
+class VisibleStoreOrderManager(models.Manager):
+    """Orders an Admin has not deleted. Deleted orders stay for stock history only."""
+
+    def get_queryset(self):
+        return super().get_queryset().filter(deleted_at__isnull=True)
+
+
+class AllStoreOrderManager(models.Manager):
+    """Every order, deleted ones included."""
+
+
+def store_order_reference(rows, prefix):
+    """The order behind ``rows`` to name in a blocker, preferring one still shown.
+
+    ``prefix`` is the lookup path to the order ("order__" or "line__order__"). A deleted
+    order can still block, as stock history; it is flagged so clients do not link to it.
+    """
+    row = (
+        rows.order_by(F(f"{prefix}deleted_at").asc(nulls_first=True), "pk")
+        .values(f"{prefix}id", f"{prefix}reference_code", f"{prefix}deleted_at")
+        .first()
+    )
+    if row is None:
+        return None
+    return {
+        "id": str(row[f"{prefix}id"]),
+        "label": row[f"{prefix}reference_code"],
+        "deleted": row[f"{prefix}deleted_at"] is not None,
+    }
+
+
 class StoreOrder(models.Model):
     # Historical and CSA-native orders retain their original transitions/deadlines.
     workflow_version = models.PositiveSmallIntegerField(default=1, editable=False)
@@ -419,10 +457,26 @@ class StoreOrder(models.Model):
     )
     refund_amount_vnd = models.PositiveBigIntegerField(null=True, blank=True)
     refund_note = models.TextField(blank=True)
+    # Soft deletion of an Admin-created order: hidden everywhere, kept for stock history.
+    deleted_at = models.DateTimeField(null=True, blank=True, editable=False)
+    deleted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        editable=False,
+        related_name="deleted_store_orders",
+        on_delete=models.SET_NULL,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = VisibleStoreOrderManager()
+    # Sees deleted orders too: the delete service and stock history.
+    all_objects = AllStoreOrderManager()
+
     class Meta:
+        # Related lookups (line.order) still reach a deleted order.
+        base_manager_name = "all_objects"
         ordering = ["-created_at", "-id"]
         indexes = [
             models.Index(fields=["status", "expires_at"], name="commerce_order_expiry_idx"),
@@ -677,6 +731,13 @@ class StoreStockMovement(models.Model):
     )
     kind = models.CharField(max_length=12, choices=StoreStockMovementKind.choices)
     quantity = models.PositiveIntegerField()
+    cause = models.CharField(
+        max_length=16,
+        blank=True,
+        choices=StoreStockMovementCause.choices,
+        default=StoreStockMovementCause.NONE,
+        db_default=StoreStockMovementCause.NONE,
+    )
     idempotency_key = models.UUIDField()
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,

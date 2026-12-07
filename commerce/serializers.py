@@ -425,6 +425,19 @@ class AdminStoreOrderLineSerializer(StoreSaleLineSerializer):
     farm_id = serializers.UUIDField(required=False)
 
 
+class AdminStoreOrderFarmLineSerializer(StoreSaleLineSerializer):
+    quantity = StoreOrderQuantityField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
+
+
+class AdminStoreOrderFarmOptionsSerializer(StrictSerializer):
+    """The Products and quantities of an order still being drafted, nothing else."""
+
+    locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
+    lines = AdminStoreOrderFarmLineSerializer(
+        many=True, allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
+    )
+
+
 class AdminStoreOrderQuoteSerializer(StrictSerializer):
     kind = serializers.ChoiceField(choices=ADMIN_STORE_ORDER_KINDS)
     buyer_user_id = serializers.UUIDField(required=False)

@@ -398,6 +398,9 @@ def test_share_migration_preserves_existing_orders(admin, checkout):
         "admin_initial_status": "",
         "payment_method": "bank_transfer",
         "admin_note": "",
+        # Soft deletion arrived after this migration too.
+        "deleted_at": None,
+        "deleted_by_id": None,
     }
     assert {name: before.pop(name) for name in recorded} == recorded
     executor = MigrationExecutor(connection)

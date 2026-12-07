@@ -17,6 +17,7 @@ from commerce.models import (
     ProductStatus,
     ProductTranslation,
     StoreOrderLine,
+    store_order_reference,
 )
 from commerce.product_descriptions import prepare_product_translations
 from commerce.sale_quantity import DEFAULT_WEIGHT_MINIMUM, MAX_BASE_QUANTITY, SaleMode
@@ -391,20 +392,9 @@ def _identity_lock_references(product, *, stock_batch_filter=None):
         ref = _farm_stock_reason(rows, code)
         if ref:
             reasons.append(ref)
-    order = (
-        StoreOrderLine.objects.filter(product=product)
-        .order_by("pk")
-        .values("order_id", "order__reference_code")
-        .first()
-    )
+    order = store_order_reference(StoreOrderLine.objects.filter(product=product), "order__")
     if order:
-        reasons.append(
-            {
-                "code": "store_order",
-                "id": str(order["order_id"]),
-                "label": order["order__reference_code"],
-            }
-        )
+        reasons.append({"code": "store_order", **order})
     return reasons
 
 
@@ -503,19 +493,9 @@ def product_capabilities(product, *, include_sale_mode=False):
         if history:
             deletion.append(history)
     if not deletion:
-        reservation = (
-            product.store_stock_reservations.order_by("pk")
-            .values("line__order_id", "line__order__reference_code")
-            .first()
-        )
+        reservation = store_order_reference(product.store_stock_reservations.all(), "line__order__")
         if reservation:
-            deletion.append(
-                {
-                    "code": "store_reservation",
-                    "id": str(reservation["line__order_id"]),
-                    "label": reservation["line__order__reference_code"],
-                }
-            )
+            deletion.append({"code": "store_reservation", **reservation})
     pending = (
         any(r["code"] == "pending_supply_request" for r in sale_mode)
         if include_sale_mode

@@ -70,10 +70,12 @@ def test_history_lists_every_event_newest_first(admin, stock):
     assert by_type["sale"]["order"] == {
         "id": str(stock["order"].pk),
         "reference_code": stock["order"].reference_code,
+        "deleted": False,
     }
+    assert (by_type["sale"]["cause"], by_type["sale"]["reason"]) == (None, "")
     assert by_type["sale"]["actor"]["name"]
     assert by_type["damaged"]["quantity"] == -1
-    assert by_type["damaged"]["reason"] == "Dập"
+    assert (by_type["damaged"]["reason"], by_type["damaged"]["cause"]) == ("Dập", None)
     assert by_type["expired"]["quantity"] == -5
     assert by_type["expired"]["actor"] is None
     assert by_type["expired"]["batch"]["id"] == str(stock["old"].pk)

@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.db.models import F, Sum
 from django.db.models.functions import Round
@@ -36,6 +37,7 @@ from commerce.models import (
     StoreQuotaReservation,
     StoreStockAllocation,
     StoreStockMovement,
+    StoreStockMovementCause,
     StoreStockMovementKind,
     StoreStockReservation,
 )
@@ -67,6 +69,7 @@ from farms.stock import (
     product_stock_totals_query,
 )
 from identity.locks import lock_user_for_shared_read
+from identity.models import User
 from members.administrative_units import province_exists, ward_choices
 from memberships.coupons import (
     CouponError,
@@ -897,7 +900,8 @@ def _create_store_checkout(
         id=order_id,
         reference_code=_reference_code(),
         buyer_user=user if user and user.is_authenticated else None,
-        referral_rewards_eligible=store_referral_rewards_active(),
+        # Orders an Admin enters for a customer never earn referral points.
+        referral_rewards_eligible=receipt is None and store_referral_rewards_active(),
         create_idempotency_key=key,
         request_fingerprint=fingerprint,
         admin_creation_receipt=receipt,
@@ -1911,7 +1915,10 @@ def expire_store_orders(*, limit=200, now=None):
     )
     count = 0
     for order_id in ids:
-        _order, changed = expire_order_if_needed(order_id, now=now)
+        try:
+            _order, changed = expire_order_if_needed(order_id, now=now)
+        except StoreOrder.DoesNotExist:
+            continue  # Deleted by an Admin since the ids were read.
         count += int(changed)
     return count
 
@@ -2038,8 +2045,11 @@ def _restocked_by_allocation(allocation_ids):
     }
 
 
-def _restore_committed_stock(order, actor):
-    """Append reversal movements, including expired/disabled sources, exactly once."""
+def _restore_committed_stock(order, actor, *, cause=StoreStockMovementCause.NONE):
+    """Append reversal movements, including expired/disabled sources, exactly once.
+
+    ``cause`` marks restocks that are not a plain cancellation.
+    """
     allocations = list(_order_stock_allocations(order))
     _lock_order_stock_sources(allocations)
     restored = _restocked_by_allocation([item.pk for item in allocations])
@@ -2052,19 +2062,22 @@ def _restore_committed_stock(order, actor):
                 line_id=allocation.line_id,
                 kind=StoreStockMovementKind.RESTOCK,
                 quantity=remaining,
-                idempotency_key=uuid.uuid5(order.pk, f"cancel:{allocation.pk}"),
+                cause=cause,
+                idempotency_key=uuid.uuid5(
+                    order.pk, f"{'delete' if cause else 'cancel'}:{allocation.pk}"
+                ),
                 actor=actor,
             )
 
 
-def _cancel_resources(order, actor, reason):
+def _cancel_resources(order, actor, reason, *, cause=StoreStockMovementCause.NONE):
     from memberships.models import CSASelection
 
     # Future retail cancellations release committed batches in either workflow.
     # CSA-native fulfillment keeps its existing resource policy; historical
     # cancelled orders never enter this transition again.
     if order.workflow_version == 2 or not CSASelection.objects.filter(order=order).exists():
-        _restore_committed_stock(order, actor)
+        _restore_committed_stock(order, actor, cause=cause)
     if order.approved_at is not None:
         _reverse_store_quota(order, actor, reason)
     _release_reservations(order, reason)
@@ -2144,6 +2157,72 @@ def _cancel_store_order_atomic(
     )
     release_coupon(store_order=order, reason="cancelled")
     return order, False
+
+
+def _require_current_admin(actor):
+    """The view checked the actor before waiting for locks; check again before writing."""
+    current = User.objects.filter(pk=getattr(actor, "pk", None)).first()
+    if (
+        current is None
+        or not current.can_access_core()
+        or not current.groups.filter(name="website_admin").exists()
+    ):
+        raise PermissionDenied("Website administrator access is required.")
+
+
+@transaction.atomic
+def delete_store_order(*, order_id, actor, idempotency_key, contract_version=None):
+    """Soft-delete an Admin-created order: hide it everywhere, keep its stock history.
+
+    Stock it still holds returns to its batches as restocks marked ``order_deleted``,
+    whatever its status, since the order is treated as never having happened. An order
+    cancelled earlier is only hidden. A replay of the same key returns the deleted order;
+    any other request on a deleted order finds nothing.
+    """
+    order = StoreOrder.all_objects.select_for_update().get(pk=order_id)
+    fingerprint = request_fingerprint({})
+    # A deleted order answers its replay or "not found" before any contract check.
+    if _action_replay(order, "delete", idempotency_key, fingerprint):
+        return order
+    if order.deleted_at is not None:
+        raise StoreOrder.DoesNotExist
+    require_order_contract(order, contract_version)
+    if order.admin_creation_receipt_id is None:
+        raise StoreOrderError("store_order_delete_forbidden")
+    _lock_cancellation_resources(order, actor=actor)
+    _require_current_admin(actor)
+    from referrals.models import StoreReferralReward
+
+    # Points already credited stay in the referrer's ledger; deleting would hide their source.
+    if StoreReferralReward.objects.filter(order=order, point_transaction__isnull=False).exists():
+        raise StoreOrderError("store_order_delete_rewarded")
+    now = timezone.now()
+    fields = ["deleted_at", "deleted_by", "updated_at"]
+    # An order cancelled earlier already gave its stock, quota and coupon back. A
+    # historical order never held any and must stay delivered (a database constraint).
+    was_open = order.status != StoreOrderStatus.CANCELLED and not order.is_historical
+    if was_open:
+        _cancel_resources(order, actor, "deleted", cause=StoreStockMovementCause.ORDER_DELETED)
+        order.status = StoreOrderStatus.CANCELLED
+        order.cancelled_at = now
+        order.cancelled_by = actor
+        order.expires_at = None
+        fields += ["status", "cancelled_at", "cancelled_by", "expires_at"]
+    order.deleted_at = now
+    order.deleted_by = actor
+    order.save(update_fields=fields)
+    _record_action(order, "delete", idempotency_key, fingerprint, actor, context={})
+    if was_open:
+        release_coupon(store_order=order, reason="cancelled")
+    from content.services import audit
+
+    audit(
+        actor=actor,
+        action="store_order.delete",
+        entity=order,
+        context={"reference_code": order.reference_code},
+    )
+    return order
 
 
 def mark_payment_received(order, *, actor, at=None, method=None, refund_required=False):

@@ -29,7 +29,13 @@ from django.db.models.functions import Cast, Collate, TruncDate
 from django.utils import timezone
 
 from commerce.inventory import inventory_capacity
-from commerce.models import Product, ProductTranslation, StoreStockMovement, StoreStockMovementKind
+from commerce.models import (
+    Product,
+    ProductTranslation,
+    StoreOrder,
+    StoreStockMovement,
+    StoreStockMovementKind,
+)
 from farms.models import (
     Farm,
     FarmProduct,
@@ -203,7 +209,8 @@ def _history_sources(*, farm_id, product_id, types, start, end):
                     farm=F("batch__farm_product__farm_id"),
                     order_id=F("line__order_id"),
                     order_ref=F("line__order__reference_code"),
-                    reason=_NO_TEXT,
+                    # A movement has no reason; this slot carries its cause instead.
+                    reason=F("cause"),
                 ),
                 batch_ref=F("batch_id"),
                 event_actor_id=F("actor_id"),
@@ -273,6 +280,11 @@ def _history_page(events):
     actors = dict(
         User.objects.filter(pk__in={row[10] for row in events if row[10]}).values_list("pk", "name")
     )
+    deleted = set(
+        StoreOrder.all_objects.filter(
+            pk__in={row[7] for row in events if row[7]}, deleted_at__isnull=False
+        ).values_list("pk", flat=True)
+    )
     page = []
     for (
         pk,
@@ -288,6 +300,10 @@ def _history_page(events):
         actor,
     ) in events:
         kind = _history_kind(kind)
+        # Sales and returns carry their movement cause where other events keep a reason.
+        cause = None
+        if kind in ("sale", "return"):
+            cause, reason = reason or None, ""  # StoreStockMovementCause, "" is the plain flow
         batch = batches[batch_id]
         page.append(
             {
@@ -305,8 +321,13 @@ def _history_page(events):
                     "unit_label_vi": batch.unit_label_vi_snapshot,
                     "unit_label_en": batch.unit_label_en_snapshot,
                 },
-                "order": {"id": str(order), "reference_code": ref} if order else None,
+                "order": (
+                    {"id": str(order), "reference_code": ref, "deleted": order in deleted}
+                    if order
+                    else None
+                ),
                 "reason": reason,
+                "cause": cause,
                 "actor": {"id": str(actor), "name": actors.get(actor, "")} if actor else None,
             }
         )
