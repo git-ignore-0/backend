@@ -1,5 +1,5 @@
 import threading
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from io import BytesIO
 
@@ -28,6 +28,7 @@ from memberships.models import (
     CSAPurchasePaymentStatus,
     CSAPurchaseRequestStatus,
     Membership,
+    MembershipCycleQuota,
     MembershipPackage,
     MembershipPackageItem,
     MembershipPackagePriceOption,
@@ -47,7 +48,12 @@ from memberships.purchases import (
     reject_csa_purchase_request,
     update_membership_payment_settings,
 )
-from memberships.services import MembershipError, assign_membership
+from memberships.services import (
+    MembershipError,
+    assign_membership,
+    ensure_due_cycles,
+    quota_availability_rows,
+)
 from memberships.views import csa_purchase_admin_queryset
 from tests.csa_user_helpers import make_csa_user
 
@@ -1216,6 +1222,41 @@ def test_approve_rejects_start_date_in_the_past(admin_api, request_factory):
     assert response.status_code == 400
     assert response.json()["errors"] == [{"code": "csa_purchase_start_date_before_next_available"}]
     assert not Membership.objects.exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("approve_before_expiry", [True, False])
+def test_quota_renewal_uses_approval_date_when_transfer_reported_before_expiry(
+    active_user, request_factory, package_and_option, monkeypatch, approve_before_expiry
+):
+    package, option = package_and_option
+    owner = make_csa_user()
+    existing = assign_membership(
+        user_id=owner.pk,
+        package_id=package.pk,
+        price_option_id=option.pk,
+        farmbrite_order_reference="ONLINE-RENEWAL-PREVIOUS",
+        actor=active_user,
+    )
+    boundary = datetime.combine(existing.end_date, time.min, timezone.get_current_timezone())
+    clock = boundary - timedelta(minutes=1)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    item = request_factory(user=owner)
+    ensure_due_cycles(existing)
+    MembershipCycleQuota.objects.filter(cycle__membership=existing).update(remaining_units=1)
+    assert item.membership_id is None
+    if not approve_before_expiry:
+        clock = boundary + timedelta(minutes=1)
+    _, renewed = approve_csa_purchase_request(
+        request_id=item.pk,
+        start_date=existing.end_date,
+        actor=active_user,
+    )
+    clock = max(boundary, clock)
+    ensure_due_cycles(existing)
+    ensure_due_cycles(renewed)
+    expected = 5 if approve_before_expiry else 2
+    assert sum(row[2] for row in quota_availability_rows(renewed)) == expected
 
 
 @pytest.mark.django_db

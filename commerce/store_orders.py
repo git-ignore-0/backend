@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.db.models import F, Sum
+from django.db.models import F, Q, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
@@ -81,22 +81,20 @@ from memberships.coupons import (
 from memberships.models import (
     CouponUsage,
     Membership,
-    MembershipCycle,
     MembershipCycleQuota,
     MembershipPaymentSettings,
+    MembershipProductSnapshot,
     MembershipStatus,
     MembershipUsageAllocation,
     MembershipUsageLine,
     MembershipUsageOrder,
     MembershipUsageReversal,
-    QuotaPolicy,
     UsageOrderStatus,
 )
 from memberships.services import (
-    add_months,
-    due_cycle_count,
     ensure_due_cycles,
     quota_availability_rows,
+    quota_term_ended,
     sync_membership_status,
 )
 from memberships.voucher_usage import consume_coupon, lock_coupons, release_coupon
@@ -363,38 +361,19 @@ def _store_address_version(address, snapshot):
 
 
 def _available_quota_rows(membership, group_ids, *, lock=True, as_of):
-    rows = [
+    if not group_ids:
+        return []
+    return [
         (row, available)
         for row, _reserved, available, _current, _available_for_order in quota_availability_rows(
             membership,
             product_ids=group_ids,
             lock=lock,
             as_of=as_of,
+            project_missing=not lock,
         )
         if row.remaining_units > 0
     ]
-    if not lock:
-        # Project not-yet-materialized paid cycles without creating records.
-        existing = set(membership.cycles.values_list("sequence", flat=True))
-        for sequence in range(1, due_cycle_count(membership, as_of=as_of) + 1):
-            start = add_months(membership.start_date, sequence - 1)
-            end = min(add_months(membership.start_date, sequence), membership.end_date)
-            if sequence in existing or (
-                membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and end <= as_of
-            ):
-                continue
-            cycle = MembershipCycle(
-                membership=membership, sequence=sequence, start_date=start, end_date=end
-            )
-            for snapshot in membership.product_snapshots.filter(product_id__in=group_ids):
-                quota = MembershipCycleQuota(
-                    cycle=cycle,
-                    product_snapshot=snapshot,
-                    granted_units=snapshot.quota_units_per_cycle,
-                    remaining_units=snapshot.quota_units_per_cycle,
-                )
-                rows.append((quota, quota.remaining_units))
-    return rows
 
 
 def _reference_code():
@@ -979,18 +958,19 @@ def _release_reservations(order, reason):
     if quota_ids:
         quotas = {
             quota.pk: quota
-            for quota in MembershipCycleQuota.objects.select_for_update()
+            for quota in MembershipCycleQuota.objects.select_for_update(of=("self",))
             .select_related("cycle__membership")
             .filter(pk__in=quota_ids)
             .order_by("pk")
         }
         today = timezone.localdate()
+        ended = {}
         for quota_id in quota_ids:
             quota = quotas[quota_id]
-            if (
-                quota.cycle.membership.quota_policy_snapshot == QuotaPolicy.EXPIRE
-                and quota.cycle.end_date <= today
-            ):
+            membership = quota.cycle.membership
+            if membership.pk not in ended:
+                ended[membership.pk] = quota_term_ended(membership, as_of=today)
+            if ended[membership.pk]:
                 held_elsewhere = (
                     StoreQuotaReservation.objects.filter(
                         cycle_quota_id=quota_id,
@@ -1009,9 +989,7 @@ def _release_reservations(order, reason):
                 )
                 from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
 
-                if quota.cycle.membership.end_date <= today and preserve_expiring_quota(
-                    quota.cycle.membership
-                ):
+                if preserve_expiring_quota(membership):
                     continue
                 held_elsewhere += reserved_quota([quota_id]).get(quota_id, 0)
                 kept = min(quota.remaining_units, held_elsewhere)
@@ -1078,6 +1056,21 @@ def _lock_order_products(order):
     list(Product.objects.select_for_update().filter(pk__in=product_ids).order_by("pk"))
 
 
+def _store_order_membership_id(order):
+    day = timezone.localdate(order.created_at)
+    return (
+        Membership.objects.filter(
+            user_id=order.buyer_user_id,
+            start_date__lte=day,
+            end_date__gt=day,
+            activated_at__lte=order.created_at,
+        )
+        .filter(Q(revoked_at__isnull=True) | Q(revoked_at__gt=order.created_at))
+        .values_list("pk", flat=True)
+        .first()
+    )
+
+
 def _lock_order_memberships(order):
     from memberships.models import CSASelection
 
@@ -1092,7 +1085,13 @@ def _lock_order_memberships(order):
         CSASelection.objects.filter(order=order).order_by().values_list("membership_id", flat=True)
     )
     membership_ids = list(store_memberships.union(csa_memberships))
-    list(Membership.objects.select_for_update().filter(pk__in=membership_ids).order_by("pk"))
+    if membership_ids and order.buyer_user_id:
+        membership_ids.append(_store_order_membership_id(order))
+    list(
+        Membership.objects.select_for_update()
+        .filter(pk__in=membership_ids)
+        .order_by("-start_date", "pk")
+    )
 
 
 def _lock_order_quotas(order):
@@ -1609,17 +1608,24 @@ def _consume_reserved_quota(order, actor):
     )
     if not reservations:
         return
-    membership = reservations[0].cycle_quota.cycle.membership
+    membership_id = (
+        _store_order_membership_id(order) or reservations[0].cycle_quota.cycle.membership_id
+    )
     usage = MembershipUsageOrder.objects.create(
         store_order=order,
-        membership=membership,
+        membership_id=membership_id,
         idempotency_key=uuid.uuid4(),
         note=f"Store order {order.reference_code}",
         created_by=actor,
     )
+    snapshots = dict(
+        MembershipProductSnapshot.objects.filter(membership_id=membership_id)
+        .values_list("product_id", "id")
+    )
     by_snapshot = defaultdict(list)
     for reservation in reservations:
-        by_snapshot[reservation.cycle_quota.product_snapshot_id].append(reservation)
+        snapshot = reservation.cycle_quota.product_snapshot
+        by_snapshot[snapshots.get(snapshot.product_id, snapshot.pk)].append(reservation)
     for snapshot_id, items in by_snapshot.items():
         line = MembershipUsageLine.objects.create(
             order=usage,
@@ -1950,10 +1956,13 @@ def _reverse_store_quota(order, actor, reason):
         .order_by("pk")
     }
     today = timezone.localdate()
+    ended = {}
     for allocation in allocations:
         quota = quotas[allocation.cycle_quota_id]
         membership = allocation.cycle_quota.cycle.membership
-        if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and quota.cycle.end_date <= today:
+        if membership.pk not in ended:
+            ended[membership.pk] = quota_term_ended(membership, as_of=today)
+        if ended[membership.pk]:
             quota.expired_units += allocation.units
             quota.save(update_fields=["expired_units"])
         else:

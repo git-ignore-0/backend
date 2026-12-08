@@ -72,6 +72,7 @@ from memberships.models import (
     MembershipUsageOrder,
     Product,
     ProductTranslation,
+    QuotaPolicy,
 )
 from memberships.payment_plans import (
     PaymentPlanValidationError,
@@ -634,7 +635,7 @@ def package_payload(item, *, public=False, locale=MembershipContentLocale.VI):
         "id": str(item.pk),
         "name": content["name"],
         "description": content["description"],
-        "quota_policy": item.quota_policy,
+        "quota_policy": QuotaPolicy.ROLLOVER,
         "price_options": [
             price_option_payload(option, public=public)
             for option in item.price_options.all()
@@ -806,11 +807,12 @@ def quota_payload(
         membership,
         current_order_id=current_order_id,
     ):
-        key = str(quota.product_snapshot_id)
+        key = quota.product_snapshot.product_id
         totals = availability.setdefault(
             key,
             {
                 "reserved_units": 0,
+                "remaining_units": 0,
                 "used_units": 0,
                 "available_units": 0,
                 "current_order_reserved_units": 0,
@@ -818,6 +820,7 @@ def quota_payload(
             },
         )
         totals["reserved_units"] += reserved
+        totals["remaining_units"] += quota.remaining_units
         totals["used_units"] += max(
             0, quota.granted_units - quota.remaining_units - quota.expired_units
         )
@@ -838,7 +841,7 @@ def quota_payload(
             "quota_units_per_cycle": snapshot.quota_units_per_cycle,
             "remaining_units": balances.get(str(snapshot.pk), 0),
             **availability.get(
-                str(snapshot.pk),
+                snapshot.product_id,
                 {
                     "reserved_units": 0,
                     "used_units": 0,

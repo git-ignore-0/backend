@@ -434,7 +434,7 @@ class PackagePriceOptionWriteSerializer(StrictSerializer):
 
 class PackageWriteSerializer(StrictSerializer):
     translations = PackageTranslationWriteSerializer(many=True, required=False)
-    quota_policy = serializers.ChoiceField(choices=QuotaPolicy.choices)
+    quota_policy = serializers.ChoiceField(choices=QuotaPolicy.choices, required=False)
     is_active = serializers.BooleanField(required=False, default=True)
     items = PackageItemWriteSerializer(many=True, allow_empty=False)
     price_options = PackagePriceOptionWriteSerializer(many=True, allow_empty=False, required=False)
@@ -479,6 +479,7 @@ class PackageWriteSerializer(StrictSerializer):
             raise serializers.ValidationError(
                 {"price_options": "At least one active price option is required."}
             )
+        attrs["quota_policy"] = QuotaPolicy.ROLLOVER
         return attrs
 
 

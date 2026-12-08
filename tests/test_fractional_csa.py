@@ -219,7 +219,7 @@ def test_manual_service_rejects_invalid_fractional_debits(
 
 
 @pytest.mark.django_db
-def test_cycle_expiry_keeps_tenth_point_hold_without_precision_error(
+def test_membership_expiry_preserves_a_fractional_hold(
     zero_shipping_fee, active_user, store_product, csa_context
 ):
     from datetime import timedelta
@@ -235,6 +235,8 @@ def test_cycle_expiry_keeps_tenth_point_hold_without_precision_error(
     quota.remaining_units = 1
     quota.save(update_fields=["granted_units", "remaining_units"])
     boundary = timezone.localdate() + timedelta(days=1)
+    membership.end_date = boundary
+    membership.save(update_fields=["end_date"])
     quota.cycle.end_date = boundary
     quota.cycle.save(update_fields=["end_date"])
     data = checkout(client, store_product, active_user)

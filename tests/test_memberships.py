@@ -1,7 +1,7 @@
 import importlib
 import threading
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -56,6 +56,7 @@ from memberships.services import (
     assign_membership,
     create_usage_order,
     ensure_due_cycles,
+    quota_availability_rows,
     revoke_membership,
     sync_membership_status,
     undo_usage_order,
@@ -240,7 +241,6 @@ def product_api_payload():
 def package_api_payload(product_id, *, options=None):
     return {
         "translations": package_translations(),
-        "quota_policy": "expire",
         "items": [{"product_id": str(product_id), "quota_units": 2}],
         "price_options": options
         or [
@@ -718,6 +718,59 @@ def test_customer_memberships_cannot_overlap(active_user):
 
 
 @pytest.mark.django_db
+def test_existing_multi_month_plan_carries_unused_points_to_the_next_cycle(active_user):
+    package, _, option = create_package(quota=100, duration=3)
+    membership, _, _ = assign(active_user, package=package, option=option)
+    # Existing contracts can have the old policy on their immutable snapshot.
+    membership.quota_policy_snapshot = QuotaPolicy.EXPIRE
+    membership.save(update_fields=["quota_policy_snapshot"])
+    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
+    quota.remaining_units = 50
+    quota.expired_units = 10
+    quota.save(update_fields=["remaining_units", "expired_units"])
+    boundary = add_months(membership.start_date, 1)
+
+    preview = quota_availability_rows(membership, as_of=boundary, project_missing=True)
+    assert sum(row[2] for row in preview) == 150
+    assert membership.cycles.count() == 1
+    assert len(ensure_due_cycles(membership, as_of=boundary)) == 1
+    assert sum(row[2] for row in quota_availability_rows(membership, as_of=boundary)) == 150
+    quota.refresh_from_db()
+    assert quota.expired_units == 10
+    assert membership.quota_policy_snapshot == QuotaPolicy.EXPIRE
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("renewed_before_expiry", [True, False])
+def test_one_month_renewal_carries_points_only_if_approved_before_expiry(
+    active_user, access_token, monkeypatch, renewed_before_expiry
+):
+    package, _, option = create_package(quota=100, duration=1)
+    first, _, _ = assign(active_user, package=package, option=option)
+    assert first.quota_policy_snapshot == QuotaPolicy.ROLLOVER
+    MembershipCycleQuota.objects.filter(cycle__membership=first).update(remaining_units=50)
+    boundary = datetime.combine(first.end_date, time.min, timezone.get_current_timezone())
+    clock = boundary - timedelta(seconds=1) if renewed_before_expiry else boundary
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    renewed, _, _ = assign(active_user, package=package, option=option, start_date=first.end_date)
+    if renewed_before_expiry:
+        assert not renewed.cycles.exists()
+        assert not quota_availability_rows(renewed)
+    clock = boundary
+    access_token.expires = boundary + timedelta(hours=1)
+    access_token.save(update_fields=["expires"])
+
+    response = bearer_client(access_token).get("/api/v1/memberships/quota")
+    assert response.status_code == 200, response.json()
+    data = response.json()["data"]
+    assert data["membership_id"] == str(renewed.pk)
+    balance = 150 if renewed_before_expiry else 100
+    assert data["products"][0]["remaining_units"] == balance
+    assert data["products"][0]["available_units"] == balance
+    assert ensure_due_cycles(renewed) == []
+
+
+@pytest.mark.django_db
 def test_live_catalog_and_price_changes_do_not_change_membership_snapshot(active_user):
     package, product, option = create_package(quota=3)
     membership, _product, _option = assign(
@@ -783,7 +836,7 @@ def test_admin_assignment_api_rejects_unknown_fields_and_returns_snapshot(
     assert contract.terms_acceptance_method == CSAContractTermsAcceptanceMethod.IN_STORE
     assert contract.member_name_snapshot == customer.name
     assert contract.package_name_snapshot == data["package_name"]
-    assert contract.quota_snapshot["policy"] == package.quota_policy
+    assert contract.quota_snapshot["policy"] == QuotaPolicy.ROLLOVER
     assert contract.payment_snapshot == {
         "bank_bin": manual_payment_settings.bank_bin,
         "bank_name": manual_payment_settings.bank_name,

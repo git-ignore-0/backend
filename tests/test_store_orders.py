@@ -37,6 +37,7 @@ from memberships.models import (
     MembershipCycle,
     MembershipCycleQuota,
     MembershipPackage,
+    MembershipPackageItem,
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     MembershipProductSnapshot,
@@ -46,7 +47,12 @@ from memberships.models import (
 from memberships.models import (
     Product as QuotaGroup,
 )
-from memberships.services import InsufficientQuota, create_usage_order, ensure_due_cycles
+from memberships.services import (
+    InsufficientQuota,
+    assign_membership,
+    create_usage_order,
+    ensure_due_cycles,
+)
 
 PROVINCE = "66"
 WARD = "22015"
@@ -1179,7 +1185,7 @@ def test_existing_membership_usage_cannot_spend_store_reserved_quota(
 
 
 @pytest.mark.django_db
-def test_cycle_expiry_preserves_held_quota_then_cancel_expires_it(
+def test_membership_expiry_preserves_held_quota_then_cancel_expires_it(
     zero_shipping_fee, active_user, access_token, store_product
 ):
     membership = attach_active_membership(active_user, store_product)
@@ -1212,6 +1218,9 @@ def test_cycle_expiry_preserves_held_quota_then_cancel_expires_it(
     quota.cycle.start_date = timezone.localdate() - timedelta(days=1)
     quota.cycle.end_date = timezone.localdate()
     quota.cycle.save(update_fields=["start_date", "end_date"])
+    membership.start_date = quota.cycle.start_date
+    membership.end_date = quota.cycle.end_date
+    membership.save(update_fields=["start_date", "end_date"])
 
     ensure_due_cycles(membership, as_of=timezone.localdate())
     quota.refresh_from_db()
@@ -2292,6 +2301,69 @@ def test_quota_api_reports_raw_reserved_and_available_units(
     assert held["available_units"] == 2
     assert held["current_order_reserved_units"] == 0
     assert held["available_units_for_order"] == 2
+
+
+@pytest.mark.django_db
+def test_checkout_spends_renewed_points_without_reusing_a_hold_from_the_old_plan(
+    zero_shipping_fee, active_user, access_token, store_product, monkeypatch
+):
+    previous = attach_active_membership(active_user, store_product)
+    MembershipPackageItem.objects.create(
+        package=previous.package, product=store_product.csa_quota_group, quota_units=4
+    )
+    boundary = datetime.combine(previous.end_date, time.min, timezone.get_current_timezone())
+    clock = boundary - timedelta(minutes=10)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    access_token.expires = boundary + timedelta(hours=8)
+    access_token.save(update_fields=["expires"])
+    FarmProductStockBatch.objects.filter(farm_product__product=store_product).update(
+        end_date=previous.end_date + timedelta(days=2)
+    )
+    renewed = assign_membership(
+        user_id=active_user.pk,
+        package_id=previous.package_id,
+        price_option_id=previous.price_option_id,
+        start_date=previous.end_date,
+        farmbrite_order_reference="TEST-QUOTA-RENEWAL",
+        actor=active_user,
+    )
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    address = ShippingAddress.objects.get(user=active_user)
+    held_payload = quota_checkout_payload(store_product, address, quantity=1)
+    held_payload["delivery_date"] = (previous.end_date + timedelta(days=1)).isoformat()
+    held = client.post("/api/v1/public/store-checkouts", held_payload, format="json")
+    assert held.status_code == 201, held.json()
+
+    clock = boundary + timedelta(minutes=10)
+    payload = quota_checkout_payload(store_product, address, quantity=3, expected_available=9)
+    payload["delivery_date"] = held_payload["delivery_date"]
+    quote = client.post(
+        "/api/v1/public/store-quotes",
+        {
+            "locale": "vi",
+            "delivery_date": payload["delivery_date"],
+            "lines": [{"product_id": str(store_product.pk), "quantity": 3, "use_quota": True}],
+        },
+        format="json",
+    )
+    assert quote.status_code == 200, quote.json()
+    assert quote.json()["data"]["lines"][0]["expected_quota_quantity"] == 3
+    assert not renewed.cycles.exists()
+    placed = client.post("/api/v1/public/store-checkouts", payload, format="json")
+    assert placed.status_code == 201, placed.json()
+    order = StoreOrder.objects.get(pk=placed.json()["data"]["id"])
+    reservations = order.lines.get().quota_reservations
+    assert dict(reservations.values_list("cycle_quota__cycle__membership_id", "units")) == {
+        previous.pk: 2,
+        renewed.pk: 4,
+    }
+    approve_review_order(placed.json()["data"], active_user)
+    assert order.quota_usage.membership_id == renewed.pk
+    assert order.quota_usage.lines.get().units == 6
+    balance = client.get("/api/v1/memberships/quota").json()["data"]["products"][0]
+    assert balance["reserved_units"] == 2
+    assert balance["available_units"] == 0
 
 
 @pytest.mark.django_db

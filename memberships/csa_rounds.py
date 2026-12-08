@@ -542,10 +542,13 @@ def _quota_candidates(membership, selection, group_ids, *, lock=True):
     # reuse this selection's preserved hold/debit; never another order's balance.
     own = dict(selection.quota_holds.values_list("cycle_quota_id", "units"))
     extra = (
-        (MembershipCycleQuota.objects.select_for_update() if lock else MembershipCycleQuota.objects)
+        (
+            MembershipCycleQuota.objects.select_for_update(of=("self",))
+            if lock
+            else MembershipCycleQuota.objects
+        )
         .filter(
             pk__in=set(own) | set(credits),
-            cycle__membership=membership,
             product_snapshot__product_id__in=group_ids,
         )
         .exclude(pk__in=ids)
@@ -773,15 +776,15 @@ def _reverse_usage(selection, actor, reason):
         return
     usage = MembershipUsageOrder.objects.select_for_update().get(pk=selection.current_usage_id)
     if usage.status == "applied":
-        for item in usage.lines.all():
-            for allocation in item.allocations.select_related("cycle_quota").order_by(
-                "cycle_quota_id"
-            ):
-                quota = MembershipCycleQuota.objects.select_for_update().get(
-                    pk=allocation.cycle_quota_id
-                )
-                quota.remaining_units += allocation.units
-                quota.save(update_fields=["remaining_units"])
+        allocations = MembershipUsageAllocation.objects.filter(line__order=usage).order_by(
+            "cycle_quota_id"
+        )
+        for allocation in allocations:
+            quota = MembershipCycleQuota.objects.select_for_update().get(
+                pk=allocation.cycle_quota_id
+            )
+            quota.remaining_units += allocation.units
+            quota.save(update_fields=["remaining_units"])
         MembershipUsageReversal.objects.create(order=usage, actor=actor, reason=reason)
         usage.status = "reversed"
         usage.reversed_at = timezone.now()
@@ -803,9 +806,11 @@ def _consume(selection, actor):
         note=f"CSA {selection.round_id}; order {selection.order_id}",
         created_by=actor,
     )
+    snapshots = dict(selection.membership.product_snapshots.values_list("product_id", "id"))
     by_snapshot = defaultdict(list)
     for hold in holds:
-        by_snapshot[hold.cycle_quota.product_snapshot_id].append(hold)
+        snapshot = hold.cycle_quota.product_snapshot
+        by_snapshot[snapshots.get(snapshot.product_id, snapshot.pk)].append(hold)
     for snapshot_id, group in by_snapshot.items():
         line = MembershipUsageLine.objects.create(
             order=usage, product_snapshot_id=snapshot_id, units=sum(h.units for h in group)

@@ -1322,7 +1322,7 @@ def approve_csa_purchase_request(
                     Membership.objects.select_for_update()
                     .filter(user=locked_user)
                     .exclude(status=MembershipStatus.REVOKED)
-                    .order_by("start_date", "id")
+                    .order_by("-start_date", "id")
                 )
                 proposed_end = add_months(start_date, item.duration_months_snapshot)
                 if any(

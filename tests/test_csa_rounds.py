@@ -212,6 +212,47 @@ def test_save_holds_points_and_stock_then_close_creates_order_once(context):
     assert selected.state == "locked"
 
 
+def test_round_uses_carried_points_from_the_previous_membership(context, monkeypatch):
+    from memberships.models import MembershipPackageItem
+    from memberships.services import assign_membership
+
+    user, product, prior, round_, now = context
+    boundary = now + (prior.end_date - timezone.localdate(now))
+    clock = boundary - timedelta(days=1)
+    monkeypatch.setattr(timezone, "now", lambda: clock)
+    MembershipPackageItem.objects.create(
+        package=prior.package, product=product.csa_quota_group, quota_units=4
+    )
+    renewed = assign_membership(
+        user_id=user.pk,
+        package_id=prior.package_id,
+        price_option_id=prior.price_option_id,
+        start_date=prior.end_date,
+        farmbrite_order_reference="ROUND-RENEWAL",
+        actor=user,
+    )
+    clock = boundary
+    round_.opens_at = boundary - timedelta(hours=1)
+    round_.closes_at = boundary + timedelta(hours=1)
+    round_.delivery_date = prior.end_date + timedelta(days=1)
+    round_.save()
+    FarmProductStockBatch.objects.filter(farm_product__product=product).update(
+        end_date=round_.delivery_date
+    )
+    selection = save(context, quantity=6)
+    assert selection.membership_id == renewed.pk
+    holds = selection.quota_holds.values_list("cycle_quota__cycle__membership_id", "units")
+    assert dict(holds) == {
+        prior.pk: 4,
+        renewed.pk: 2,
+    }
+    service.process_round(round_.pk, now=round_.closes_at)
+    selection.refresh_from_db()
+    usage = selection.current_usage
+    assert usage.membership_id == renewed.pk
+    assert usage.lines.get().units == 6
+
+
 def test_reopen_confirm_twice_and_expiry_refunds_once(context):
     user, _, membership, round_, _ = context
     selection = save(context)
@@ -465,7 +506,8 @@ def test_month_rollover_edit_cannot_double_count_preserved_hold(context, monkeyp
     save(context, 2)
     monkeypatch.setattr(timezone, "now", lambda: later)
     with pytest.raises(service.CSARoundError, match="csa_quota_insufficient"):
-        save(context, 8)
+        save(context, 9)
+    assert sum(save(context, 8).quota_holds.values_list("units", flat=True)) == 8
 
 
 def test_admin_api_round_crud_publish_cancel_and_private_contract(context, access_token):
@@ -636,7 +678,9 @@ def test_store_release_at_cycle_boundary_preserves_csa_points(
     ensure_due_cycles(member)
     cancel_store_order(order_id=order_id, actor=user, idempotency_key=uuid.uuid4(), reason="cancel")
     quota.refresh_from_db()
-    assert quota.remaining_units == 1
+    assert quota.remaining_units == 4
+    assert quota.expired_units == 0
+    assert service.reserved_quota([quota.pk]) == {quota.pk: 1}
 
 
 @pytest.mark.parametrize("hour", [15, 16, 17])

@@ -306,7 +306,7 @@ def assign_membership(
         Membership.objects.select_for_update()
         .filter(user=user)
         .exclude(status=MembershipStatus.REVOKED)
-        .order_by("start_date", "id")
+        .order_by("-start_date", "id")
     )
     if start_date is None:
         future_boundaries = [
@@ -446,7 +446,7 @@ def assign_membership(
                     else "monthly"
                 ),
                 duration_months_snapshot=duration_months,
-                quota_policy_snapshot=package.quota_policy,
+                quota_policy_snapshot=QuotaPolicy.ROLLOVER,
                 farmbrite_order_reference=reference,
                 farmbrite_order_reference_key=reference_key,
                 start_date=start_date,
@@ -572,12 +572,23 @@ def assign_membership_with_contract(
         raise
 
 
-def _create_cycle(membership: Membership, sequence: int) -> MembershipCycle:
+def _quota_cycle(membership: Membership, sequence: int) -> MembershipCycle:
     start = add_months(membership.start_date, sequence - 1)
     end = min(add_months(membership.start_date, sequence), membership.end_date)
-    cycle = MembershipCycle.objects.create(
+    return MembershipCycle(
         membership=membership, sequence=sequence, start_date=start, end_date=end
     )
+
+
+def _create_cycle(membership: Membership, sequence: int) -> MembershipCycle | None:
+    dates = _quota_cycle(membership, sequence)
+    cycle, created = MembershipCycle.objects.get_or_create(
+        membership=membership,
+        sequence=sequence,
+        defaults={"start_date": dates.start_date, "end_date": dates.end_date},
+    )
+    if not created:
+        return None
     MembershipCycleQuota.objects.bulk_create(
         [
             MembershipCycleQuota(
@@ -628,6 +639,14 @@ def refresh_membership_statuses(*, as_of: date | None = None, user=None) -> None
         # alone, overwriting a concurrent terminal revoke.
         rows = rows.filter(user_id=user.pk)
     updated_at = timezone.now()
+    # A renewal can need the preceding grants. Transition its row before the
+    # older terms, in the same order as quota writers.
+    rows.filter(
+        current_slot=True,
+        status=MembershipStatus.SCHEDULED,
+        start_date__lte=as_of,
+        end_date__gt=as_of,
+    ).update(status=MembershipStatus.ACTIVE, updated_at=updated_at)
     rows.filter(end_date__lte=as_of, extension_end_date__gte=as_of).exclude(
         status=MembershipStatus.FROZEN,
         current_slot__isnull=True,
@@ -637,12 +656,6 @@ def refresh_membership_statuses(*, as_of: date | None = None, user=None) -> None
     ).exclude(status=MembershipStatus.ENDED, current_slot__isnull=True).update(
         status=MembershipStatus.ENDED, current_slot=None, updated_at=updated_at
     )
-    rows.filter(
-        current_slot=True,
-        status=MembershipStatus.SCHEDULED,
-        start_date__lte=as_of,
-        end_date__gt=as_of,
-    ).update(status=MembershipStatus.ACTIVE, updated_at=updated_at)
 
 
 def due_cycle_count(membership, *, as_of):
@@ -667,6 +680,58 @@ def due_cycle_count(membership, *, as_of):
     return due
 
 
+def _missing_quota_sequences(membership, *, as_of):
+    due = due_cycle_count(membership, as_of=as_of)
+    existing = set(membership.cycles.values_list("sequence", flat=True))
+    return [sequence for sequence in range(1, due + 1) if sequence not in existing]
+
+
+def _approved_before_start(membership):
+    if timezone.localdate(membership.activated_at) >= membership.start_date:
+        return False
+    request = getattr(membership, "purchase_request", None)
+    return request is None or (
+        request.approved_at is not None
+        and timezone.localdate(request.approved_at) < membership.start_date
+    )
+
+
+def _quota_sources(membership, *, product_ids=None):
+    """Use the original grants through uninterrupted renewals within each quota group."""
+    yield membership, product_ids
+    if not _approved_before_start(membership):
+        return
+    predecessors = {
+        item.end_date: item
+        for item in Membership.objects.select_related("purchase_request").filter(
+            user_id=membership.user_id, end_date__lte=membership.start_date
+        ).exclude(status=MembershipStatus.REVOKED)
+    }
+    groups = set(membership.product_snapshots.values_list("product_id", flat=True))
+    if product_ids is not None:
+        groups.intersection_update(product_ids)
+    while groups and (previous := predecessors.get(membership.start_date)) is not None:
+        previous_groups = previous.product_snapshots.values_list("product_id", flat=True)
+        groups = groups.intersection(previous_groups)
+        if groups:
+            yield previous, groups
+        membership = previous
+        if not _approved_before_start(membership):
+            break
+
+
+def quota_term_ended(membership, *, as_of):
+    if membership.end_date > as_of:
+        return False
+    renewals = (
+        Membership.objects.filter(user_id=membership.user_id, start_date=membership.end_date)
+        .exclude(status=MembershipStatus.REVOKED)
+        .select_related("purchase_request")
+        .only("start_date", "activated_at", "purchase_request__approved_at")
+    )
+    return not any(_approved_before_start(renewal) for renewal in renewals)
+
+
 @transaction.atomic
 def ensure_due_cycles(
     membership: Membership, *, as_of: date | None = None
@@ -675,20 +740,24 @@ def ensure_due_cycles(
     membership = sync_membership_status(membership, as_of=as_of)
     if membership.status == MembershipStatus.REVOKED:
         return []
-    due = due_cycle_count(membership, as_of=as_of)
-    existing = {item.sequence: item for item in membership.cycles.all()}
     created = []
-    for sequence in range(1, due + 1):
-        if sequence not in existing:
-            created.append(_create_cycle(membership, sequence))
-    if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE:
+    if membership.start_date <= as_of:
+        for source, _groups in _quota_sources(membership):
+            for sequence in _missing_quota_sequences(source, as_of=as_of):
+                cycle = _create_cycle(source, sequence)
+                if cycle is not None and source.pk == membership.pk:
+                    created.append(cycle)
+    if quota_term_ended(membership, as_of=as_of):
         from commerce.models import StoreQuotaReservation
+        from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
+
+        if preserve_expiring_quota(membership):
+            return created
 
         expiring = list(
-            MembershipCycleQuota.objects.select_for_update()
+            MembershipCycleQuota.objects.select_for_update(of=("self",))
             .filter(
                 cycle__membership=membership,
-                cycle__end_date__lte=as_of,
                 remaining_units__gt=0,
             )
             .order_by("pk")
@@ -705,13 +774,8 @@ def ensure_due_cycles(
             .values("cycle_quota_id")
             .annotate(total=Round(Sum("units"), precision=2))
         }
-        from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
-
         csa_held = reserved_quota([quota.pk for quota in expiring])
-        preserve = membership.end_date <= as_of and preserve_expiring_quota(membership)
         for quota in expiring:
-            if preserve:
-                continue
             held = min(
                 quota.remaining_units, held_by_quota.get(quota.pk, 0) + csa_held.get(quota.pk, 0)
             )
@@ -731,22 +795,32 @@ def quota_availability_rows(
     exclude_csa_selection=None,
     lock=False,
     as_of: date | None = None,
+    project_missing=False,
 ):
     """Return quota rows with effective Store holds and spendable balances."""
     as_of = as_of or timezone.localdate()
+    if membership.status == MembershipStatus.REVOKED or as_of < membership.start_date:
+        return []
+    from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
+
+    if membership.end_date <= as_of and not preserve_expiring_quota(membership):
+        return []
+    sources = list(_quota_sources(membership, product_ids=product_ids))
+    matching = Q()
+    for source, groups in sources:
+        criteria = Q(cycle__membership=source)
+        if groups is not None:
+            criteria &= Q(product_snapshot__product_id__in=groups)
+        matching |= criteria
+
     rows = MembershipCycleQuota.objects
     if lock:
-        rows = rows.select_for_update()
-    rows = rows.filter(cycle__membership=membership).select_related("cycle", "product_snapshot")
-    if product_ids is not None:
-        rows = rows.filter(product_snapshot__product_id__in=product_ids)
-    from memberships.csa_rounds import preserve_expiring_quota
-
-    if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and not (
-        membership.end_date <= as_of and preserve_expiring_quota(membership)
-    ):
-        rows = rows.filter(cycle__start_date__lte=as_of, cycle__end_date__gt=as_of)
-    rows = list(rows.order_by("cycle__sequence", "id"))
+        rows = rows.select_for_update(of=("self",))
+    rows = list(
+        rows.filter(matching, cycle__start_date__lte=as_of)
+        .select_related("cycle", "product_snapshot")
+        .order_by("pk")
+    )
 
     from commerce.models import StoreQuotaReservation
 
@@ -763,8 +837,6 @@ def quota_availability_rows(
             total=Round(Sum("units"), precision=2)
         )
     }
-    from memberships.csa_rounds import reserved_quota
-
     csa_reserved = reserved_quota([row.pk for row in rows], exclude_selection=exclude_csa_selection)
     for pk, amount in csa_reserved.items():
         reserved[pk] = reserved.get(pk, 0) + amount
@@ -776,7 +848,7 @@ def quota_availability_rows(
             .values("cycle_quota_id")
             .annotate(total=Round(Sum("units"), precision=2))
         }
-    return [
+    result = [
         (
             row,
             reserved.get(row.pk, 0),
@@ -789,6 +861,26 @@ def quota_availability_rows(
         )
         for row in rows
     ]
+    if project_missing:
+        for source, groups in sources:
+            missing = _missing_quota_sequences(source, as_of=as_of)
+            if not missing:
+                continue
+            snapshots = source.product_snapshots.all()
+            if groups is not None:
+                snapshots = snapshots.filter(product_id__in=groups)
+            for sequence in missing:
+                cycle = _quota_cycle(source, sequence)
+                for snapshot in snapshots:
+                    units = snapshot.quota_units_per_cycle
+                    quota = MembershipCycleQuota(
+                        cycle=cycle,
+                        product_snapshot=snapshot,
+                        granted_units=units,
+                        remaining_units=units,
+                    )
+                    result.append((quota, 0, units, 0, units))
+    return sorted(result, key=lambda entry: (entry[0].cycle.start_date, entry[0].pk or 0))
 
 
 def _normalized_usage_lines(lines: list[dict]) -> list[tuple[str, Decimal]]:
