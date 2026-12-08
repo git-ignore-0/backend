@@ -10,12 +10,6 @@ from commerce.models import Product, ShippingAddress, StoreOrder
 from commerce.serializers import ProductWriteSerializer
 from commerce.store_orders import cancel_store_order
 from memberships.models import MembershipCycleQuota, MembershipUsageLine
-from memberships.serializers import UsageLineSerializer
-from memberships.services import (
-    QuotaError,
-    create_usage_order,
-    undo_usage_order,
-)
 from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_store_orders import (
     approve_review_order,
@@ -178,47 +172,6 @@ def test_small_balance_covers_only_whole_selling_units(
 
 
 @pytest.mark.django_db
-def test_fractional_manual_usage_undo_and_replay_preserve_balance(
-    active_user, store_product, csa_context
-):
-    membership, _ = csa_context
-    key = uuid.uuid4()
-    lines = [{"product_id": store_product.csa_quota_group_id, "units": "0.25"}]
-    serializer = UsageLineSerializer(data=lines[0])
-    assert serializer.is_valid(), serializer.errors
-    usage, created = create_usage_order(
-        membership_id=membership.pk, actor=active_user, idempotency_key=key, lines=lines
-    )
-    assert created
-    replay, created = create_usage_order(
-        membership_id=membership.pk, actor=active_user, idempotency_key=key, lines=lines
-    )
-    assert not created and replay.pk == usage.pk
-    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
-    assert quota.remaining_units == Decimal("3.75")
-    undo_usage_order(order_id=usage.pk, actor=active_user, reason="Test reversal")
-    quota.refresh_from_db()
-    assert quota.remaining_units == Decimal("4")
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize(
-    "units", ["0.1", "0.2", "0.9", "1.25", "2.5", "0.001", "0", "-0.25", "NaN", "Infinity"]
-)
-def test_manual_service_rejects_invalid_fractional_debits(
-    active_user, store_product, csa_context, units
-):
-    membership, _ = csa_context
-    with pytest.raises(QuotaError):
-        create_usage_order(
-            membership_id=membership.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            lines=[{"product_id": store_product.csa_quota_group_id, "units": units}],
-        )
-
-
-@pytest.mark.django_db
 def test_membership_expiry_preserves_a_fractional_hold(
     zero_shipping_fee, active_user, store_product, csa_context
 ):
@@ -263,26 +216,6 @@ def test_catalog_cost_change_does_not_reprice_reserved_quota(
 
 
 @pytest.mark.django_db
-def test_manual_usage_cannot_spend_fraction_held_by_store(
-    zero_shipping_fee, active_user, store_product, csa_context
-):
-    from memberships.services import InsufficientQuota
-
-    membership, client = csa_context
-    Product.objects.filter(pk=store_product.pk).update(csa_quota_cost=Decimal("0.25"))
-    checkout(client, store_product, active_user)
-    with pytest.raises(InsufficientQuota):
-        create_usage_order(
-            membership_id=membership.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            lines=[{"product_id": store_product.csa_quota_group_id, "units": "4"}],
-        )
-    assert quota_projection(client)["remaining_units"] == 4
-    assert quota_projection(client)["available_units"] == 3.75
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("remaining,orders", [("1", 10), ("0.7", 7)])
 def test_repeated_tenth_point_approvals_exhaust_balance_exactly(
     zero_shipping_fee, active_user, store_product, csa_context, remaining, orders
@@ -301,18 +234,6 @@ def test_repeated_tenth_point_approvals_exhaust_balance_exactly(
     assert result["remaining_units"] == 0
     assert result["available_units"] == 0
     assert result["reserved_units"] == 0
-
-
-@pytest.mark.parametrize("units", ["0.1", "0.9", "1.25", "2.5"])
-def test_manual_serializer_rejects_unsupported_point_steps(units):
-    serializer = UsageLineSerializer(data={"product_id": uuid.uuid4(), "units": units})
-    assert not serializer.is_valid()
-
-
-@pytest.mark.parametrize("units", ["0.25", "0.5", "0.75", "1", "2"])
-def test_manual_serializer_accepts_supported_point_steps(units):
-    serializer = UsageLineSerializer(data={"product_id": uuid.uuid4(), "units": units})
-    assert serializer.is_valid(), serializer.errors
 
 
 @pytest.mark.django_db

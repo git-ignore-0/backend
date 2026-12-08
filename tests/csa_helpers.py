@@ -5,6 +5,11 @@ import uuid
 from commerce.models import ShippingAddress, ShippingArea
 from config.phones import normalize_vietnam_phone
 from identity.models import AccountStatus, User
+from memberships.models import (
+    MembershipUsageAllocation,
+    MembershipUsageLine,
+    MembershipUsageOrder,
+)
 
 
 def prepare_csa_user(user, *, province_code="66", ward_code="22015", address="Số 12, ngõ 5"):
@@ -69,3 +74,21 @@ def ensure_published_csa_terms():
             paragraphs_en=["Delivery."],
         )
         publish_csa_terms(draft, actor=None, expected_revision=1)
+
+
+def seed_legacy_csa_usage(membership, *, idempotency_key=None, note=""):
+    """Seed a previous manual debit for a test membership with one quota row."""
+    quota = membership.cycles.get().quotas.get()
+    quota.remaining_units -= 1
+    quota.save(update_fields=["remaining_units"])
+    usage = MembershipUsageOrder.objects.create(
+        membership=membership,
+        created_by=membership.user,
+        idempotency_key=idempotency_key or uuid.uuid4(),
+        note=note,
+    )
+    line = MembershipUsageLine.objects.create(
+        order=usage, product_snapshot=quota.product_snapshot, units=1
+    )
+    MembershipUsageAllocation.objects.create(line=line, cycle_quota=quota, units=1)
+    return usage

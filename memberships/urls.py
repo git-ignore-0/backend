@@ -18,9 +18,6 @@ router.register(
     basename="admin-csa-purchase-request",
 )
 router.register("admin/memberships", views.AdminMembershipViewSet, basename="admin-membership")
-router.register(
-    "admin/membership-usage", views.AdminUsageViewSet, basename="admin-membership-usage"
-)
 
 urlpatterns = [
     path("admin/csa-round-configurations", configurations.AdminRoundConfigurations.as_view()),

@@ -309,23 +309,21 @@ def test_api_requires_scopes_and_owns_selection(context, access_token):
     assert CSASelection.objects.count() == 1
 
 
-def test_shared_store_and_manual_usage_cannot_spend_csa_holds(context):
-    import uuid
-
+def test_csa_holds_reduce_shared_stock_and_quota_available_to_store(context, access_token):
     from commerce.public_catalog import public_product_queryset, with_public_product_capacity
-    from memberships.services import InsufficientQuota, create_usage_order
 
     selected = save(context)
     (product,) = with_public_product_capacity(public_product_queryset().filter(pk=context[1].pk))
     assert product.available_quantity == 8
-    with pytest.raises(InsufficientQuota):
-        create_usage_order(
-            membership_id=context[2].pk,
-            actor=context[0],
-            idempotency_key=uuid.uuid4(),
-            lines=[{"product_id": str(context[1].csa_quota_group_id), "units": 3}],
-        )
     assert selected.quota_holds.get().units == 2
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    quota = client.get("/api/v1/memberships/quota").json()["data"]["products"][0]
+    assert (
+        quota["remaining_units"],
+        quota["reserved_units"],
+        quota["available_units"],
+    ) == (4, 2, 2)
 
 
 def test_round_boundary_lock_stale_revision_and_clear(context):

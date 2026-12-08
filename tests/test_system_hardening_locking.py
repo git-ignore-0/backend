@@ -23,15 +23,13 @@ from farms.services import (
 )
 from identity.models import AccountStatus, User
 from memberships import csa_rounds
-from memberships.models import CSARoundConfiguration, Membership, MembershipUsageOrder
-from memberships.services import create_usage_order
+from memberships.models import CSARoundConfiguration
 from referrals.models import PointTransaction, ReferralAccount
 from referrals.services import adjust_points, point_balance
 from tests.test_commerce_catalog_api import product_payload
 from tests.test_farm_deletion_locking import another_farm
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
 from tests.test_product_lifecycle_locking import run_in_lock_order
-from tests.test_store_orders import attach_active_membership
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 
@@ -110,24 +108,6 @@ def test_mysql_concurrent_points_replay_keeps_one_ledger_entry(active_user):
     assert (replay_balance, replayed_new) == (15, False)
     assert PointTransaction.objects.filter(user=user).count() == 1
     assert point_balance(user) == 15
-
-
-def test_mysql_concurrent_quota_replay_deducts_once(active_user, store_product):
-    membership = attach_active_membership(active_user, store_product)
-    use = partial(
-        create_usage_order,
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        lines=[{"product_id": store_product.csa_quota_group_id, "units": 1}],
-    )
-    first, second = run_in_lock_order(use, use, left_first=True, lock_model=Membership)
-    usage, created = first.result()
-    replay, replayed_new = second.result()
-    assert created and not replayed_new
-    assert replay.pk == usage.pk
-    assert MembershipUsageOrder.objects.filter(membership=membership).count() == 1
-    assert membership.cycles.get().quotas.get().remaining_units == 3
 
 
 def test_mysql_product_concurrent_edit_checks_version_after_lock(active_user, store_product):

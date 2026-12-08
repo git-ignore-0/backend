@@ -13,7 +13,6 @@ from memberships.models import (
     QuotaPolicy,
 )
 from memberships.pricing import MAX_POSITIVE_BIG_INTEGER, calculate_total_price_vnd
-from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
 MAX_PAGE = 10_000
 
@@ -498,35 +497,6 @@ class MembershipAssignSerializer(StrictSerializer):
         if value is not None and value < timezone.localdate():
             raise serializers.ValidationError("Start date cannot be in the past.")
         return value
-
-
-class UsageLineSerializer(StrictSerializer):
-    product_id = serializers.UUIDField()
-    units = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
-
-    def validate_units(self, value):
-        if not is_allowed_point_input(value):
-            raise serializers.ValidationError(POINT_INPUT_ERROR)
-        return value
-
-
-class UsageCreateSerializer(StrictSerializer):
-    membership_id = serializers.UUIDField()
-    idempotency_key = serializers.UUIDField()
-    lines = UsageLineSerializer(many=True, allow_empty=False)
-    note = serializers.CharField(
-        max_length=500, allow_blank=True, required=False, default="", trim_whitespace=True
-    )
-
-    def validate_lines(self, value):
-        ids = [item["product_id"] for item in value]
-        if len(ids) != len(set(ids)):
-            raise serializers.ValidationError("Product IDs must be unique.")
-        return value
-
-
-class UsageUndoSerializer(ReasonSerializer):
-    pass
 
 
 class MembershipRevokeSerializer(StrictSerializer):

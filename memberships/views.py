@@ -160,8 +160,6 @@ from memberships.serializers import (
     ProductWriteSerializer,
     PublicPackageQuerySerializer,
     QuotaQuerySerializer,
-    UsageCreateSerializer,
-    UsageUndoSerializer,
 )
 from memberships.services import (
     MembershipError,
@@ -169,13 +167,11 @@ from memberships.services import (
     PriceOptionConflict,
     PriceOptionTotalInvalid,
     assign_membership_with_contract,
-    create_usage_order,
     ensure_due_cycles,
     quota_availability_rows,
     refresh_membership_statuses,
     revoke_membership,
     sync_package_price_options,
-    undo_usage_order,
 )
 from memberships.terms import (
     CSATermsConflict,
@@ -2562,74 +2558,6 @@ class AdminMembershipViewSet(viewsets.ViewSet):
                         for item in items
                     ],
                     "meta": meta,
-                }
-            )
-        )
-
-
-class AdminUsageViewSet(viewsets.ViewSet):
-    permission_classes = [IsWebsiteAdmin]
-
-    def create(self, request):
-        locale = requested_locale(request)
-        serializer = UsageCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            item, created = create_usage_order(actor=request.user, **serializer.validated_data)
-        except Membership.DoesNotExist:
-            return Response(status=status.HTTP_404_NOT_FOUND)
-        except MembershipError as error:
-            return membership_error(error)
-        return no_store(
-            Response(
-                {
-                    "data": usage_payload(
-                        usage_queryset().get(pk=item.pk),
-                        locale=locale,
-                        include_allocations=True,
-                        admin=True,
-                    ),
-                    "meta": {"idempotent_replay": not created},
-                },
-                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
-            )
-        )
-
-    def retrieve(self, request, pk=None):
-        locale = requested_locale(request)
-        return no_store(
-            Response(
-                {
-                    "data": usage_payload(
-                        get_object_or_404(usage_queryset(), pk=pk),
-                        locale=locale,
-                        include_allocations=True,
-                        admin=True,
-                    )
-                }
-            )
-        )
-
-    @action(detail=True, methods=["post"])
-    def undo(self, request, pk=None):
-        locale = requested_locale(request)
-        serializer = UsageUndoSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            item = undo_usage_order(order_id=pk, actor=request.user, **serializer.validated_data)
-        except MembershipUsageOrder.DoesNotExist:
-            return Response(status=status.HTTP_404_NOT_FOUND)
-        except MembershipError as error:
-            return membership_error(error)
-        return no_store(
-            Response(
-                {
-                    "data": usage_payload(
-                        usage_queryset().get(pk=item.pk),
-                        locale=locale,
-                        include_allocations=True,
-                        admin=True,
-                    )
                 }
             )
         )

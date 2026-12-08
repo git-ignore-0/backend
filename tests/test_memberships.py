@@ -33,35 +33,27 @@ from memberships.models import (
     MembershipUsageAllocation,
     MembershipUsageLine,
     MembershipUsageOrder,
-    MembershipUsageReversal,
     Product,
     ProductTranslation,
     QuotaPolicy,
-    UsageOrderStatus,
 )
 from memberships.pricing import MAX_POSITIVE_BIG_INTEGER
 from memberships.services import (
     DuplicateFarmbriteOrderReference,
-    InsufficientQuota,
     MembershipNotRevocable,
     MembershipOverlap,
     PackageUnavailable,
     PriceOptionTotalInvalid,
     PriceOptionUnavailable,
-    ProductNotInMembership,
     StartDateInPast,
-    UsageIntegrityConflict,
-    UsageUndoConflict,
     add_months,
     assign_membership,
-    create_usage_order,
     ensure_due_cycles,
     quota_availability_rows,
     revoke_membership,
     sync_membership_status,
-    undo_usage_order,
 )
-from tests.csa_helpers import prepare_csa_user
+from tests.csa_helpers import prepare_csa_user, seed_legacy_csa_usage
 
 
 def bearer_client(token):
@@ -207,17 +199,6 @@ def create_purchase_request(user, package, option, *, status=CSAPurchaseRequestS
         payment_config_version=1,
         status=status,
     )
-
-
-def assign_with_past_start(user, *, policy=QuotaPolicy.EXPIRE, quota=2, months_ago=1):
-    package, product, option = create_package(policy=policy, quota=quota)
-    membership, _product, _option = assign(user, package=package, option=option)
-    MembershipCycleQuota.objects.filter(cycle__membership=membership).delete()
-    membership.cycles.all().delete()
-    membership.start_date = add_months(timezone.localdate(), -months_ago)
-    membership.end_date = add_months(membership.start_date, option.duration_months)
-    membership.save(update_fields=["start_date", "end_date", "updated_at"])
-    return membership, product, option
 
 
 @pytest.fixture
@@ -909,13 +890,8 @@ def test_manual_assignment_pdf_failure_rolls_back_and_retry_is_clean(
 
 @pytest.mark.django_db
 def test_self_current_quota_and_usage_use_immutable_snapshot(active_user, access_token):
-    membership, product, _option = assign(active_user, reference="FB-SELF")
-    create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        lines=[{"product_id": product.pk, "units": 1}],
-    )
+    membership, _product, _option = assign(active_user, reference="FB-SELF")
+    legacy = seed_legacy_csa_usage(membership)
     client = bearer_client(access_token)
     current = client.get("/api/v1/memberships/current?locale=en")
     quota = client.get("/api/v1/memberships/quota?locale=en")
@@ -924,7 +900,10 @@ def test_self_current_quota_and_usage_use_immutable_snapshot(active_user, access
     assert current.json()["data"]["package_name"] == "CSA package"
     assert current.json()["data"]["price_option"]["total_price_vnd"] == "6000000"
     assert quota.json()["data"]["products"][0]["remaining_units"] == 1
-    assert usage.json()["data"][0]["lines"][0]["product_name"] == "Seasonal basket"
+    row = usage.json()["data"][0]
+    assert row["id"] == str(legacy.pk)
+    assert row["order_id"] is None
+    assert row["lines"][0]["product_name"] == "Seasonal basket"
     assert current["Cache-Control"] == "private, no-store"
 
 
@@ -1063,97 +1042,6 @@ def test_self_membership_overview_requires_auth_and_strict_locale(access_token):
     assert APIClient().get("/api/v1/memberships/overview").status_code == 401
     response = bearer_client(access_token).get("/api/v1/memberships/overview?locale=fr")
     assert response.status_code == 400
-
-
-@pytest.mark.django_db
-def test_usage_and_undo_deduct_and_restore_exact_units(active_user):
-    membership, product, _option = assign(active_user)
-    key = uuid.uuid4()
-    order, created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=key,
-        lines=[{"product_id": product.pk, "units": 2}],
-    )
-    replay, replay_created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=key,
-        lines=[{"product_id": product.pk, "units": 2}],
-    )
-    assert created is True and replay_created is False and replay.pk == order.pk
-    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
-    assert quota.remaining_units == 0
-    with pytest.raises(InsufficientQuota):
-        create_usage_order(
-            membership_id=membership.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            lines=[{"product_id": product.pk, "units": 1}],
-        )
-    undo_usage_order(order_id=order.pk, actor=active_user, reason="Wrong delivery")
-    quota.refresh_from_db()
-    order.refresh_from_db()
-    assert quota.remaining_units == 2
-    assert order.status == UsageOrderStatus.REVERSED
-    assert MembershipUsageReversal.objects.get(order=order).reason == "Wrong delivery"
-    with pytest.raises(UsageUndoConflict):
-        undo_usage_order(order_id=order.pk, actor=active_user, reason="Again")
-
-
-@pytest.mark.django_db
-def test_rollover_allocates_fifo_and_undo_restores_each_cycle(active_user):
-    membership, product, _option = assign_with_past_start(
-        active_user, policy=QuotaPolicy.ROLLOVER, quota=2
-    )
-    ensure_due_cycles(membership)
-    order, _created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        lines=[{"product_id": product.pk, "units": 3}],
-    )
-    allocations = list(
-        MembershipUsageAllocation.objects.filter(line__order=order).order_by(
-            "cycle_quota__cycle__sequence"
-        )
-    )
-    assert [(item.cycle_quota.cycle.sequence, item.units) for item in allocations] == [
-        (1, 2),
-        (2, 1),
-    ]
-    undo_usage_order(order_id=order.pk, actor=active_user, reason="Wrong order")
-    assert list(
-        MembershipCycleQuota.objects.filter(cycle__membership=membership)
-        .order_by("cycle__sequence")
-        .values_list("remaining_units", flat=True)
-    ) == [2, 2]
-
-
-@pytest.mark.django_db
-def test_usage_rejects_other_product_and_corrupted_snapshot_membership(active_user):
-    membership, _product, _option = assign(active_user)
-    _package, other_product, _option = create_package()
-    with pytest.raises(ProductNotInMembership):
-        create_usage_order(
-            membership_id=membership.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            lines=[{"product_id": other_product.pk, "units": 1}],
-        )
-    product = membership.product_snapshots.get().product
-    order, _created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        lines=[{"product_id": product.pk, "units": 1}],
-    )
-    other_snapshot = assign(create_active_user("other-quota@example.com"))[
-        0
-    ].product_snapshots.get()
-    MembershipUsageLine.objects.filter(order=order).update(product_snapshot=other_snapshot)
-    with pytest.raises(UsageIntegrityConflict):
-        undo_usage_order(order_id=order.pk, actor=active_user, reason="Must fail")
 
 
 @pytest.mark.django_db
@@ -1425,43 +1313,6 @@ def test_concurrent_manual_assignment_creates_only_one_current_membership():
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_usage_cannot_overdraw_quota():
-    user = create_active_user("concurrent-usage@example.com")
-    membership, product, _option = assign(user)
-    barrier = threading.Barrier(3)
-    outcomes = []
-
-    def use_quota():
-        close_old_connections()
-        try:
-            barrier.wait()
-            create_usage_order(
-                membership_id=membership.pk,
-                actor=User.objects.get(pk=user.pk),
-                idempotency_key=uuid.uuid4(),
-                lines=[{"product_id": product.pk, "units": 2}],
-            )
-            outcomes.append("created")
-        except InsufficientQuota:
-            outcomes.append("insufficient")
-        finally:
-            close_old_connections()
-
-    threads = [threading.Thread(target=use_quota) for _index in range(2)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join()
-    assert sorted(outcomes) == ["created", "insufficient"]
-    assert MembershipCycleQuota.objects.get(cycle__membership=membership).remaining_units == 0
-
-
-@pytest.mark.skipif(
-    not connection.features.has_select_for_update,
-    reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
-)
-@pytest.mark.django_db(transaction=True)
 def test_concurrent_current_and_quota_views_initialize_cycles_once(active_user, access_token):
     membership, _product, _option = assign(active_user)
     MembershipCycleQuota.objects.filter(cycle__membership=membership).delete()
@@ -1621,15 +1472,7 @@ def test_revoke_frees_slot_for_new_assignment(active_user, admin_api):
 @pytest.mark.django_db
 def test_revoke_does_not_alter_usage_history(active_user, admin_api):
     membership, product, _option = assign(active_user, reference="REVOKE-008")
-    idempotency_key = uuid.uuid4()
-    order, created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=idempotency_key,
-        lines=[{"product_id": product.pk, "units": 1}],
-        note="Historical delivery",
-    )
-    assert created is True
+    order = seed_legacy_csa_usage(membership, note="Historical delivery")
     line = MembershipUsageLine.objects.get(order=order)
     allocation = MembershipUsageAllocation.objects.get(line=line)
     quota = allocation.cycle_quota
@@ -1640,37 +1483,37 @@ def test_revoke_does_not_alter_usage_history(active_user, admin_api):
         "quota": (quota.granted_units, quota.remaining_units, quota.expired_units),
     }
 
-    url = f"/api/v1/admin/memberships/{membership.pk}/revoke"
-    response = admin_api.post(url, {"reason": "test"}, format="json")
-    assert response.status_code == 200
+    old_endpoint = "/api/v1/admin/membership-usage"
+    assert (
+        admin_api.post(
+            old_endpoint,
+            {
+                "membership_id": str(membership.pk),
+                "idempotency_key": str(uuid.uuid4()),
+                "lines": [{"product_id": str(product.pk), "units": 1}],
+            },
+            format="json",
+        ).status_code
+        == 404
+    )
+    assert admin_api.get(f"{old_endpoint}/{order.pk}").status_code == 404
+    assert (
+        admin_api.post(
+            f"{old_endpoint}/{order.pk}/undo", {"reason": "Stale client"}, format="json"
+        ).status_code
+        == 404
+    )
 
-    usage_payload = {
-        "membership_id": str(membership.pk),
-        "lines": [{"product_id": str(product.pk), "units": 1}],
-        "note": "Historical delivery",
-    }
-    replay = admin_api.post(
-        "/api/v1/admin/membership-usage",
-        {**usage_payload, "idempotency_key": str(idempotency_key)},
-        format="json",
-    )
-    fresh = admin_api.post(
-        "/api/v1/admin/membership-usage",
-        {**usage_payload, "idempotency_key": str(uuid.uuid4())},
-        format="json",
-    )
-    assert replay.status_code == 200
-    assert replay.json()["data"]["id"] == str(order.pk)
-    assert replay.json()["meta"]["idempotent_replay"] is True
-    assert fresh.status_code == 409
-    assert fresh.json()["errors"] == [{"code": "invalid_quota_usage"}]
-    mismatched = admin_api.post(
-        "/api/v1/admin/membership-usage",
-        {**usage_payload, "idempotency_key": str(idempotency_key), "note": "Different delivery"},
-        format="json",
-    )
-    assert mismatched.status_code == 409
-    assert mismatched.json()["errors"] == [{"code": "usage_idempotency_conflict"}]
+    membership_url = f"/api/v1/admin/memberships/{membership.pk}"
+    response = admin_api.post(f"{membership_url}/revoke", {"reason": "test"}, format="json")
+    assert response.status_code == 200
+    history = admin_api.get(f"{membership_url}/history")
+    assert history.status_code == 200
+    [entry] = history.json()["data"]
+    assert entry["id"] == str(order.pk)
+    assert entry["order_id"] is None
+    assert entry["note"] == "Historical delivery"
+    assert entry["lines"][0]["allocations"] == [{"cycle": 1, "units": 1}]
 
     membership.refresh_from_db()
     order.refresh_from_db()
@@ -1748,55 +1591,6 @@ def test_admin_membership_detail_does_not_revive_revoked_membership(active_user,
     assert membership.current_slot is None
     assert membership.revoked_at.isoformat() == revoked_at
     assert membership.revoke_reason == "Keep the audit trail"
-
-
-@pytest.mark.django_db
-def test_admin_usage_undo_rejects_revoked_membership_without_mutating_history(
-    active_user, admin_api
-):
-    membership, product, _option = assign(active_user, reference="REVOKE-UNDO")
-    order, _created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        lines=[{"product_id": product.pk, "units": 1}],
-        note="Closed audit record",
-    )
-    line = MembershipUsageLine.objects.get(order=order)
-    allocation = MembershipUsageAllocation.objects.get(line=line)
-    quota = allocation.cycle_quota
-    before = {
-        "order": (order.status, order.reversed_at),
-        "line": (line.product_snapshot_id, line.units),
-        "allocation": (allocation.cycle_quota_id, allocation.units),
-        "quota": (quota.granted_units, quota.remaining_units, quota.expired_units),
-    }
-    assert (
-        admin_api.post(
-            f"/api/v1/admin/memberships/{membership.pk}/revoke",
-            {"reason": "Close audit record"},
-            format="json",
-        ).status_code
-        == 200
-    )
-
-    response = admin_api.post(
-        f"/api/v1/admin/membership-usage/{order.pk}/undo",
-        {"reason": "Stale open dialog"},
-        format="json",
-    )
-
-    assert response.status_code == 409
-    assert response.json()["errors"] == [{"code": "usage_undo_conflict"}]
-    order.refresh_from_db()
-    line.refresh_from_db()
-    allocation.refresh_from_db()
-    quota.refresh_from_db()
-    assert not MembershipUsageReversal.objects.filter(order=order).exists()
-    assert (order.status, order.reversed_at) == before["order"]
-    assert (line.product_snapshot_id, line.units) == before["line"]
-    assert (allocation.cycle_quota_id, allocation.units) == before["allocation"]
-    assert (quota.granted_units, quota.remaining_units, quota.expired_units) == before["quota"]
 
 
 @pytest.mark.django_db

@@ -47,12 +47,8 @@ from memberships.models import (
 from memberships.models import (
     Product as QuotaGroup,
 )
-from memberships.services import (
-    InsufficientQuota,
-    assign_membership,
-    create_usage_order,
-    ensure_due_cycles,
-)
+from memberships.services import assign_membership, ensure_due_cycles
+from tests.csa_helpers import seed_legacy_csa_usage
 
 PROVINCE = "66"
 WARD = "22015"
@@ -1144,47 +1140,6 @@ def test_historical_cancelled_order_manual_restock_is_idempotent(
 
 
 @pytest.mark.django_db
-def test_existing_membership_usage_cannot_spend_store_reserved_quota(
-    zero_shipping_fee, active_user, access_token, store_product
-):
-    membership = attach_active_membership(active_user, store_product)
-    address = ShippingAddress.objects.get(user=active_user)
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    created = client.post(
-        "/api/v1/public/store-checkouts",
-        {
-            "delivery_date": timezone.localdate(),
-            "idempotency_key": str(uuid.uuid4()),
-            "locale": "vi",
-            "lines": [
-                {
-                    "product_id": str(store_product.pk),
-                    "quantity": 2,
-                    "use_quota": True,
-                    "expected_unit_price_vnd": 45_000,
-                    "expected_available_quantity": 10,
-                    "expected_quota_quantity": 2,
-                }
-            ],
-            "expected_shipping_fee_vnd": 0,
-            "expected_total_vnd": 0,
-            "shipping_address_updated_at": address.updated_at.isoformat(),
-        },
-        format="json",
-    )
-    assert created.status_code == 201
-
-    with pytest.raises(InsufficientQuota):
-        create_usage_order(
-            membership_id=membership.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            lines=[{"product_id": store_product.csa_quota_group_id, "units": 1}],
-        )
-
-
-@pytest.mark.django_db
 def test_membership_expiry_preserves_held_quota_then_cancel_expires_it(
     zero_shipping_fee, active_user, access_token, store_product
 ):
@@ -1414,52 +1369,6 @@ def test_legacy_expired_reservation_is_not_effective_before_worker(
     original = StoreOrder.objects.get(pk=created["id"])
     assert original.status == StoreOrderStatus.CANCELLED
     assert original.lines.get().stock_reservations.get().release_reason == "expired"
-
-
-@pytest.mark.django_db
-def test_expired_quota_reservation_does_not_block_usage_before_worker(
-    zero_shipping_fee, active_user, access_token, store_product
-):
-    membership = attach_active_membership(active_user, store_product)
-    address = ShippingAddress.objects.get(user=active_user)
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    created = client.post(
-        "/api/v1/public/store-checkouts",
-        {
-            "delivery_date": timezone.localdate(),
-            "idempotency_key": str(uuid.uuid4()),
-            "locale": "vi",
-            "lines": [
-                {
-                    "product_id": str(store_product.pk),
-                    "quantity": 2,
-                    "use_quota": True,
-                    "expected_unit_price_vnd": 45_000,
-                    "expected_available_quantity": 10,
-                    "expected_quota_quantity": 2,
-                }
-            ],
-            "expected_shipping_fee_vnd": 0,
-            "expected_total_vnd": 0,
-            "shipping_address_updated_at": address.updated_at.isoformat(),
-        },
-        format="json",
-    ).json()["data"]
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-
-    usage, was_created = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        lines=[{"product_id": store_product.csa_quota_group_id, "units": 4}],
-    )
-
-    assert was_created
-    assert usage.lines.get().units == 4
-    call_command("expire_store_orders")
-    reservation = StoreQuotaReservation.objects.get(line__order_id=created["id"])
-    assert reservation.released_at is not None
 
 
 @pytest.mark.django_db
@@ -2578,12 +2487,7 @@ def test_cash_store_cancel_never_reverses_unrelated_usage_key(
 
     membership = attach_active_membership(active_user, store_product)
     key = uuid.uuid4()
-    usage, _ = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=key,
-        lines=[{"product_id": store_product.csa_quota_group_id, "units": 1}],
-    )
+    usage = seed_legacy_csa_usage(membership, idempotency_key=key)
     client = APIClient()
     data = client.post(
         "/api/v1/public/store-checkouts",
@@ -2600,22 +2504,17 @@ def test_cash_store_cancel_never_reverses_unrelated_usage_key(
 
 
 @pytest.mark.django_db
-def test_store_quota_approval_is_independent_of_manual_usage_key(
+def test_store_quota_approval_is_independent_of_legacy_usage_key(
     zero_shipping_fee, active_user, access_token, store_product
 ):
     from memberships.models import MembershipUsageOrder
 
     membership = attach_active_membership(active_user, store_product)
     key = uuid.uuid4()
-    manual, _ = create_usage_order(
-        membership_id=membership.pk,
-        actor=active_user,
-        idempotency_key=key,
-        lines=[{"product_id": store_product.csa_quota_group_id, "units": 1}],
-    )
+    legacy_usage = seed_legacy_csa_usage(membership, idempotency_key=key)
     data = create_review_quota_checkout(active_user, access_token, store_product, key=key)
     order = approve_review_order(data, active_user)
-    usage = MembershipUsageOrder.objects.exclude(pk=manual.pk).get()
+    usage = MembershipUsageOrder.objects.exclude(pk=legacy_usage.pk).get()
     assert getattr(usage, "store_order_id", None) == order.pk
     assert usage.idempotency_key != key
     quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
@@ -2623,7 +2522,7 @@ def test_store_quota_approval_is_independent_of_manual_usage_key(
 
 
 @pytest.mark.django_db
-def test_store_usage_cannot_be_undone_through_csa_api(
+def test_admin_membership_history_links_to_store_order(
     zero_shipping_fee, active_user, access_token, store_product
 ):
     from memberships.models import MembershipUsageOrder
@@ -2638,16 +2537,12 @@ def test_store_usage_cannot_be_undone_through_csa_api(
     access_token.save(update_fields=["scope"])
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    response = client.post(
-        f"/api/v1/admin/membership-usage/{usage.pk}/undo", {"reason": "undo"}, format="json"
-    )
-    assert response.status_code == 409, response.json()
-    usage.refresh_from_db()
-    order = StoreOrder.objects.get(pk=data["id"])
-    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
-    assert usage.status == "applied"
-    assert order.status == "pending_delivery"
-    assert quota.remaining_units == 2
+    response = client.get(f"/api/v1/admin/memberships/{membership.pk}/history")
+    assert response.status_code == 200
+    [entry] = response.json()["data"]
+    assert entry["id"] == str(usage.pk)
+    assert entry["order_id"] == data["id"]
+    assert entry["status"] == "applied"
 
 
 @pytest.mark.django_db
@@ -2911,28 +2806,6 @@ def test_store_usage_migration_never_guesses_from_uuid_alone(legacy_store_usage_
         type(order).objects.filter(pk=order.pk).update(buyer_user_id=order.buyer_user_id)
         Allocation.objects.filter(line__order_id=usage.pk).update(units=2)
         Usage.objects.filter(pk=usage.pk).update(note=f"Store order {order.reference_code}")
-
-
-@pytest.mark.django_db
-def test_manual_usage_cannot_replay_store_usage_idempotency_key(
-    zero_shipping_fee, active_user, access_token, store_product
-):
-    from memberships.models import MembershipUsageOrder
-    from memberships.services import UsageIdempotencyConflict
-
-    membership = attach_active_membership(active_user, store_product)
-    data = create_review_quota_checkout(active_user, access_token, store_product)
-    order = approve_review_order(data, active_user)
-    usage = MembershipUsageOrder.objects.get(store_order=order)
-    with pytest.raises(UsageIdempotencyConflict):
-        create_usage_order(
-            membership_id=membership.pk,
-            actor=active_user,
-            idempotency_key=usage.idempotency_key,
-            lines=[{"product_id": store_product.csa_quota_group_id, "units": 2}],
-            note=usage.note,
-        )
-    assert MembershipUsageOrder.objects.filter(membership=membership).count() == 1
 
 
 @pytest.mark.django_db

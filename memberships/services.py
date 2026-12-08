@@ -1,6 +1,5 @@
 import calendar
 from datetime import date
-from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -38,18 +37,12 @@ from memberships.models import (
     MembershipPaymentSettings,
     MembershipProductSnapshot,
     MembershipStatus,
-    MembershipUsageAllocation,
-    MembershipUsageLine,
-    MembershipUsageOrder,
-    MembershipUsageReversal,
     Product,
     ProductTranslation,
     QuotaPolicy,
-    UsageOrderStatus,
 )
 from memberships.payments import confirm_locked_csa_payment, paid_cycle_count, payment_due_at
 from memberships.pricing import calculate_total_price_vnd
-from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
 
 class MembershipError(ValueError):
@@ -88,32 +81,12 @@ class QuotaError(MembershipError):
     code = "invalid_quota_usage"
 
 
-class ProductNotInMembership(QuotaError):
-    code = "product_not_in_membership"
-
-
-class InsufficientQuota(QuotaError):
-    code = "insufficient_quota"
-
-
-class UsageIdempotencyConflict(QuotaError):
-    code = "usage_idempotency_conflict"
-
-
-class UsageUndoConflict(QuotaError):
-    code = "usage_undo_conflict"
-
-
 class MembershipNotRevocable(MembershipError):
     code = "membership_not_revocable"
 
 
 class MembershipPaymentSettingsUnavailable(MembershipError):
     code = "membership_payment_settings_unavailable"
-
-
-class UsageIntegrityConflict(QuotaError):
-    code = "usage_integrity_conflict"
 
 
 class MembershipUserRequired(MembershipError):
@@ -881,211 +854,6 @@ def quota_availability_rows(
                     )
                     result.append((quota, 0, units, 0, units))
     return sorted(result, key=lambda entry: (entry[0].cycle.start_date, entry[0].pk or 0))
-
-
-def _normalized_usage_lines(lines: list[dict]) -> list[tuple[str, Decimal]]:
-    normalized = []
-    for item in lines:
-        try:
-            units = Decimal(str(item["units"]))
-        except (InvalidOperation, TypeError, ValueError) as error:
-            raise QuotaError(POINT_INPUT_ERROR) from error
-        if (
-            not units.is_finite()
-            or units <= 0
-            or units > Decimal("999999999999.99")
-            or not is_allowed_point_input(units)
-        ):
-            raise QuotaError(POINT_INPUT_ERROR)
-        normalized.append((str(item["product_id"]), units))
-    normalized.sort()
-    if not normalized:
-        raise QuotaError("Usage lines and positive units are required")
-    if len({product_id for product_id, _units in normalized}) != len(normalized):
-        raise QuotaError("Each product may appear only once")
-    return normalized
-
-
-def validate_usage_integrity(order: MembershipUsageOrder) -> None:
-    lines = list(
-        order.lines.select_related("product_snapshot").prefetch_related(
-            "allocations__cycle_quota__cycle"
-        )
-    )
-    if not lines:
-        raise UsageIntegrityConflict("Usage order has no lines")
-    for line in lines:
-        if line.product_snapshot.membership_id != order.membership_id:
-            raise UsageIntegrityConflict("Usage line product does not belong to membership")
-        allocations = list(line.allocations.all())
-        if not allocations or sum(item.units for item in allocations) != line.units:
-            raise UsageIntegrityConflict("Usage line allocations do not match deducted units")
-        for allocation in allocations:
-            quota = allocation.cycle_quota
-            if (
-                quota.cycle.membership_id != order.membership_id
-                or quota.product_snapshot_id != line.product_snapshot_id
-            ):
-                raise UsageIntegrityConflict("Usage allocation does not match its line")
-
-
-@transaction.atomic
-def create_usage_order(*, membership_id, actor, idempotency_key, lines: list[dict], note=""):
-    _lock_membership_actor(membership_id=membership_id, actor=actor)
-    membership = Membership.objects.select_for_update().get(pk=membership_id)
-    requested = _normalized_usage_lines(lines)
-    existing = (
-        MembershipUsageOrder.objects.filter(membership=membership, idempotency_key=idempotency_key)
-        .prefetch_related("lines__product_snapshot")
-        .first()
-    )
-    if existing:
-        if existing.store_order_id is not None:
-            raise UsageIdempotencyConflict("Idempotency key belongs to a Store usage order")
-        if existing.csa_selection_id is not None:
-            raise UsageIdempotencyConflict("Idempotency key belongs to a CSA selection usage order")
-        validate_usage_integrity(existing)
-        existing_lines = sorted(
-            (str(line.product_snapshot.product_id), line.units) for line in existing.lines.all()
-        )
-        if existing_lines != requested or existing.note != note.strip():
-            raise UsageIdempotencyConflict(
-                "Idempotency key was used with a different usage payload"
-            )
-        return existing, False
-    today = timezone.localdate()
-    membership = sync_membership_status(membership, as_of=today)
-    if membership.status != MembershipStatus.ACTIVE or not (
-        membership.start_date <= today < membership.end_date
-    ):
-        raise QuotaError("Membership is not active today")
-    ensure_due_cycles(membership, as_of=today)
-    membership.refresh_from_db()
-    if membership.status != MembershipStatus.ACTIVE or not (
-        membership.start_date <= today < membership.end_date
-    ):
-        raise QuotaError("Membership is not active today")
-    snapshots = {
-        str(item.product_id): item
-        for item in MembershipProductSnapshot.objects.filter(membership=membership)
-    }
-    for product_id, _units in requested:
-        if product_id not in snapshots:
-            raise ProductNotInMembership("Product is not included in this membership")
-    quotas = list(
-        MembershipCycleQuota.objects.select_for_update()
-        .filter(
-            cycle__membership=membership,
-            product_snapshot__product_id__in=[product_id for product_id, _units in requested],
-            remaining_units__gt=0,
-        )
-        .select_related("cycle", "product_snapshot")
-        .order_by("cycle__sequence", "id")
-    )
-    if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE:
-        quotas = [
-            quota for quota in quotas if quota.cycle.start_date <= today < quota.cycle.end_date
-        ]
-    by_product = {}
-    from commerce.models import StoreQuotaReservation
-
-    reserved_by_quota = {
-        row["cycle_quota_id"]: row["total"]
-        for row in StoreQuotaReservation.objects.filter(
-            cycle_quota_id__in=[quota.pk for quota in quotas],
-            released_at__isnull=True,
-            consumed_at__isnull=True,
-            line__order__status__in=["payment_pending", "pending_review", "payment_review"],
-            line__order__expires_at__gt=timezone.now(),
-        )
-        .values("cycle_quota_id")
-        .annotate(total=Round(Sum("units"), precision=2))
-    }
-    from memberships.csa_rounds import reserved_quota
-
-    for pk, amount in reserved_quota([quota.pk for quota in quotas]).items():
-        reserved_by_quota[pk] = reserved_by_quota.get(pk, 0) + amount
-    available_by_quota = {
-        quota.pk: max(0, quota.remaining_units - reserved_by_quota.get(quota.pk, 0))
-        for quota in quotas
-    }
-    for quota in quotas:
-        by_product.setdefault(str(quota.product_snapshot.product_id), []).append(quota)
-    if any(
-        sum(available_by_quota[q.pk] for q in by_product.get(pid, [])) < units
-        for pid, units in requested
-    ):
-        raise InsufficientQuota("Requested units exceed available quota")
-    order = MembershipUsageOrder.objects.create(
-        membership=membership,
-        idempotency_key=idempotency_key,
-        note=note.strip(),
-        created_by=actor,
-    )
-    for product_id, units in requested:
-        line = MembershipUsageLine.objects.create(
-            order=order, product_snapshot=snapshots[product_id], units=units
-        )
-        needed = units
-        for quota in by_product[product_id]:
-            allocated = min(needed, available_by_quota[quota.pk])
-            if not allocated:
-                continue
-            quota.remaining_units -= allocated
-            available_by_quota[quota.pk] -= allocated
-            quota.save(update_fields=["remaining_units"])
-            MembershipUsageAllocation.objects.create(line=line, cycle_quota=quota, units=allocated)
-            needed -= allocated
-            if not needed:
-                break
-    return order, True
-
-
-@transaction.atomic
-def undo_usage_order(*, order_id, actor, reason: str):
-    if not reason.strip():
-        raise UsageUndoConflict("An undo reason is required")
-    membership_id = (
-        MembershipUsageOrder.objects.only("membership_id").get(pk=order_id).membership_id
-    )
-    _lock_membership_actor(membership_id=membership_id, actor=actor)
-    membership = Membership.objects.select_for_update().get(pk=membership_id)
-    if membership.status == MembershipStatus.REVOKED:
-        raise UsageUndoConflict("Usage cannot be undone for a revoked membership")
-    order = MembershipUsageOrder.objects.select_for_update().get(pk=order_id)
-    if order.store_order_id is not None or order.csa_selection_id is not None:
-        raise UsageUndoConflict("Store usage can only be reversed by cancelling its Store order")
-    if (
-        order.status != UsageOrderStatus.APPLIED
-        or MembershipUsageReversal.objects.filter(order=order).exists()
-    ):
-        raise UsageUndoConflict("Usage order was already undone")
-    validate_usage_integrity(order)
-    allocations = list(
-        MembershipUsageAllocation.objects.filter(line__order=order)
-        .select_related("cycle_quota__cycle__membership")
-        .order_by("id")
-    )
-    quota_ids = [item.cycle_quota_id for item in allocations]
-    locked_quotas = {
-        item.pk: item
-        for item in MembershipCycleQuota.objects.select_for_update().filter(pk__in=quota_ids)
-    }
-    today = timezone.localdate()
-    for allocation in allocations:
-        quota = locked_quotas[allocation.cycle_quota_id]
-        membership = quota.cycle.membership
-        if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and quota.cycle.end_date <= today:
-            quota.expired_units += allocation.units
-            quota.save(update_fields=["expired_units"])
-        else:
-            quota.remaining_units += allocation.units
-            quota.save(update_fields=["remaining_units"])
-    MembershipUsageReversal.objects.create(order=order, actor=actor, reason=reason.strip())
-    order.status = UsageOrderStatus.REVERSED
-    order.reversed_at = timezone.now()
-    order.save(update_fields=["status", "reversed_at"])
-    return order
 
 
 def revoke_membership(*, membership_id, reason: str, actor) -> Membership:

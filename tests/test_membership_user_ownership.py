@@ -139,7 +139,7 @@ def test_assignment_without_owner_fails_closed(active_user):
 
 @pytest.mark.django_db(transaction=True)
 def test_store_entitlement_does_not_upgrade_owner_lock_behind_membership(active_user):
-    """Mixed Store/manual usage order must not form Membership -> User X inversion."""
+    """Store entitlement must coexist with operations that lock the owner first."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -175,7 +175,7 @@ def test_store_entitlement_does_not_upgrade_owner_lock_behind_membership(active_
         finally:
             connection.close()
 
-    def manual_usage_reader():
+    def lock_owner_then_membership():
         close_old_connections()
         try:
             assert membership_held.wait(5)
@@ -183,13 +183,13 @@ def test_store_entitlement_does_not_upgrade_owner_lock_behind_membership(active_
                 lock_user_for_shared_read(user.pk)
                 owner_shared.set()
                 Membership.objects.select_for_update().get(pk=member.pk)
-            return "usage"
+            return "owner_first"
         finally:
             connection.close()
 
     with ThreadPoolExecutor(max_workers=2) as workers:
-        futures = [workers.submit(store_reader), workers.submit(manual_usage_reader)]
-        assert sorted(future.result(timeout=10) for future in futures) == ["store", "usage"]
+        futures = [workers.submit(store_reader), workers.submit(lock_owner_then_membership)]
+        assert sorted(future.result(timeout=10) for future in futures) == ["owner_first", "store"]
 
 
 @pytest.mark.django_db
