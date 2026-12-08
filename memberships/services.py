@@ -548,9 +548,7 @@ def assign_membership_with_contract(
 def _quota_cycle(membership: Membership, sequence: int) -> MembershipCycle:
     start = add_months(membership.start_date, sequence - 1)
     end = min(add_months(membership.start_date, sequence), membership.end_date)
-    return MembershipCycle(
-        membership=membership, sequence=sequence, start_date=start, end_date=end
-    )
+    return MembershipCycle(membership=membership, sequence=sequence, start_date=start, end_date=end)
 
 
 def _create_cycle(membership: Membership, sequence: int) -> MembershipCycle | None:
@@ -676,9 +674,9 @@ def _quota_sources(membership, *, product_ids=None):
         return
     predecessors = {
         item.end_date: item
-        for item in Membership.objects.select_related("purchase_request").filter(
-            user_id=membership.user_id, end_date__lte=membership.start_date
-        ).exclude(status=MembershipStatus.REVOKED)
+        for item in Membership.objects.select_related("purchase_request")
+        .filter(user_id=membership.user_id, end_date__lte=membership.start_date)
+        .exclude(status=MembershipStatus.REVOKED)
     }
     groups = set(membership.product_snapshots.values_list("product_id", flat=True))
     if product_ids is not None:
@@ -721,6 +719,7 @@ def ensure_due_cycles(
                 if cycle is not None and source.pk == membership.pk:
                     created.append(cycle)
     if quota_term_ended(membership, as_of=as_of):
+        from commerce.inventory import WAITING_STATES
         from commerce.models import StoreQuotaReservation
         from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
 
@@ -741,7 +740,7 @@ def ensure_due_cycles(
                 cycle_quota_id__in=[quota.pk for quota in expiring],
                 released_at__isnull=True,
                 consumed_at__isnull=True,
-                line__order__status__in=["payment_pending", "pending_review", "payment_review"],
+                line__order__status__in=WAITING_STATES,
                 line__order__expires_at__gt=timezone.now(),
             )
             .values("cycle_quota_id")
@@ -795,13 +794,14 @@ def quota_availability_rows(
         .order_by("pk")
     )
 
+    from commerce.inventory import WAITING_STATES
     from commerce.models import StoreQuotaReservation
 
     reservations = StoreQuotaReservation.objects.filter(
         cycle_quota_id__in=[row.pk for row in rows],
         released_at__isnull=True,
         consumed_at__isnull=True,
-        line__order__status__in=["payment_pending", "pending_review", "payment_review"],
+        line__order__status__in=WAITING_STATES,
         line__order__expires_at__gt=timezone.now(),
     )
     reserved = {

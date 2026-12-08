@@ -2,7 +2,6 @@ from datetime import datetime, time, timedelta
 from uuid import uuid4
 
 import pytest
-from django.db.models import QuerySet
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -20,7 +19,6 @@ from commerce.models import (
 from commerce.store_delivery import VIETNAM
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
-from memberships.models import MembershipPaymentSettings
 from tests.test_admin_store_order_creation import order_body
 from tests.test_store_orders import (
     attach_active_membership,
@@ -79,7 +77,7 @@ def test_weight_calculation_rounds_once_per_line():
     assert line_subtotal_vnd("weight", 1000, 9_007_199_254_740_991) == 9_007_199_254_740_991
 
 
-def test_mixed_checkout_requotes_when_quota_day_changes_waiting_for_payment(
+def test_mixed_checkout_requotes_when_quota_day_changes_waiting_for_a_lock(
     active_user, access_token, store_product, payment_settings, supported_area, monkeypatch
 ):
     CatalogTreeLock.objects.get_or_create(pk=1)
@@ -131,15 +129,18 @@ def test_mixed_checkout_requotes_when_quota_day_changes_waiting_for_payment(
             "expected_quota_quantity": 0,
         }
     )
-    fetch_all = QuerySet._fetch_all
+    from commerce import store_orders
 
-    def fetch_with_payment_wait(queryset):
+    real_quote = store_orders.calculate_store_quote
+
+    def quote_then_wait(*args, **kwargs):
+        # Midnight passes while the locked quote waits.
         nonlocal clock
-        fetch_all(queryset)
-        if queryset.model is MembershipPaymentSettings and queryset.query.select_for_update:
-            clock += timedelta(seconds=2)
+        result = real_quote(*args, **kwargs)
+        clock += timedelta(seconds=2)
+        return result
 
-    monkeypatch.setattr(QuerySet, "_fetch_all", fetch_with_payment_wait)
+    monkeypatch.setattr(store_orders, "calculate_store_quote", quote_then_wait)
     response = client.post(
         "/api/v1/public/store-checkouts", payload, format="json", **WEIGHT_CONTRACT
     )
@@ -278,7 +279,7 @@ def test_weight_quote_rejects_total_above_client_money_range(
 
 
 @pytest.mark.parametrize("overflow", [False, True])
-def test_v1_unit_checkout_respects_safe_total_for_payment_qr(
+def test_v1_unit_checkout_respects_safe_total(
     client, admin, store_product, supported_area, payment_settings, overflow
 ):
     total = MAX_STORE_ORDER_AMOUNT_VND + int(overflow)
@@ -320,10 +321,10 @@ def test_v1_unit_checkout_respects_safe_total_for_payment_qr(
         format="json",
     )
     assert approved.status_code == 200, approved.data
-    assert approved.json()["data"]["payment"]["qr_payload"]["amount"] == total
+    assert approved.json()["data"]["total_vnd"] == str(total)
 
 
-def test_zero_total_weight_order_allocates_and_delivers_without_payment(
+def test_zero_total_weight_order_allocates_and_completes_on_delivery(
     client, admin, weight_product, supported_area
 ):
     supported_area.shipping_fee_vnd = 0
@@ -340,7 +341,6 @@ def test_zero_total_weight_order_allocates_and_delivers_without_payment(
     assert created.status_code == 201, created.data
     order = created.json()["data"]
     assert order["lines"][0]["cash_subtotal_vnd"] == order["total_vnd"] == "0"
-    assert order["payment"] is None
     assert order["payment_status"] == StorePaymentStatus.NOT_REQUIRED
     url = f"/api/v1/admin/store-orders/{order['id']}"
     approved = admin.post(
@@ -364,7 +364,7 @@ def test_zero_total_weight_order_allocates_and_delivers_without_payment(
         f"{url}/deliver", {"idempotency_key": str(uuid4())}, format="json", **WEIGHT_CONTRACT
     )
     assert delivered.status_code == 200, delivered.data
-    assert delivered.json()["data"]["status"] == "delivered"
+    assert delivered.json()["data"]["status"] == "completed"
     assert delivered.json()["data"]["payment_status"] == StorePaymentStatus.NOT_REQUIRED
 
 
@@ -415,7 +415,6 @@ def test_mixed_order_has_fixed_total_and_weight_allocation(
     order = created.json()["data"]
     assert order["subtotal_vnd"] == "146568"
     assert [line["cash_subtotal_vnd"] for line in order["lines"]] == ["96568", "50000"]
-    assert order["payment"] is None
     url = f"/api/v1/admin/store-orders/{order['id']}/approve"
     approval = {
         "idempotency_key": str(uuid4()),
@@ -429,7 +428,7 @@ def test_mixed_order_has_fixed_total_and_weight_allocation(
     assert not StoreStockMovement.objects.exists()
     approved = admin.post(url, approval, format="json", **WEIGHT_CONTRACT)
     assert approved.status_code == 200, approved.data
-    assert approved.data["data"]["payment"]["qr_payload"]["amount"] == 176_568
+    assert approved.data["data"]["total_vnd"] == "176568"
     assert StoreStockMovement.objects.get(batch=weight_batch).quantity == 535
     cancellation = admin.post(
         f"/api/v1/admin/store-orders/{order['id']}/cancel",

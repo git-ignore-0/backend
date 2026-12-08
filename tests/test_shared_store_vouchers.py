@@ -13,7 +13,7 @@ from commerce.models import (
     StoreQuotaReservation,
     StoreStockReservation,
 )
-from memberships.models import CouponUsage, CSACoupon, MembershipCycle, MembershipPaymentSettings
+from memberships.models import CouponUsage, CSACoupon, MembershipCycle
 from tests.test_store_orders import (
     PROVINCE,
     WARD,
@@ -150,7 +150,7 @@ def test_checkout_rechecks_changed_voucher_before_writes(context, changes):
     indirect=["context"],
     ids=["unit-v1", "weight-v2"],
 )
-def test_checkout_rejects_voucher_that_expires_during_payment_wait(
+def test_checkout_rejects_voucher_that_expires_while_waiting_for_locks(
     context, monkeypatch, use_weight
 ):
     client, voucher, body = context
@@ -170,16 +170,18 @@ def test_checkout_rejects_voucher_that_expires_during_payment_wait(
         payload["lines"][0].pop("price_basis_quantity")
         payload["lines"][0].pop("cash_subtotal_vnd")
 
-    real_lock = MembershipPaymentSettings.objects.select_for_update
+    from commerce import store_orders
 
-    def lock_payment_settings(*args, **kwargs):
+    real_quote = store_orders.calculate_store_quote
+
+    def quote_then_wait(*args, **kwargs):
+        # The locked quote may wait long enough for the voucher to expire.
+        result = real_quote(*args, **kwargs)
         monkeypatch.setattr(timezone, "now", lambda: now + timedelta(seconds=20))
-        return real_lock(*args, **kwargs)
+        return result
 
     monkeypatch.setattr(timezone, "now", lambda: now)
-    monkeypatch.setattr(
-        MembershipPaymentSettings.objects, "select_for_update", lock_payment_settings
-    )
+    monkeypatch.setattr(store_orders, "calculate_store_quote", quote_then_wait)
     result = client.post("/api/v1/public/store-checkouts", payload, format="json", **headers)
 
     assert result.status_code == 400, result.data
@@ -235,7 +237,7 @@ def test_mixed_quota_discount_and_zero_total_use_existing_workflow(
     assert response.status_code == 201, response.data
     assert response.json()["data"]["status"] == "pending_review"
     assert response.json()["data"]["payment_status"] == "not_required"
-    assert response.json()["data"]["payment"] is None
+    assert "payment" not in response.json()["data"]
 
 
 def test_preview_projects_due_cycles_without_materializing(context, active_user, store_product):
@@ -446,13 +448,8 @@ def test_legacy_duplicate_uuid_still_blocks_and_returns_its_count(context):
     assert client.post("/api/v1/store-voucher-preview", payload, format="json").status_code == 200
 
 
-def test_voucher_approval_cancel_refund_and_buy_again_keep_snapshots(context, active_user):
-    from commerce.store_orders import (
-        cancel_store_order,
-        record_store_payment,
-        refund_store_order,
-        report_store_transfer,
-    )
+def test_voucher_approval_cancel_and_buy_again_keep_snapshots(context, active_user):
+    from commerce.store_orders import cancel_store_order
     from tests.test_store_orders import approve_review_order
 
     client, voucher, _ = context
@@ -463,8 +460,6 @@ def test_voucher_approval_cancel_refund_and_buy_again_keep_snapshots(context, ac
     assert created.status_code == 201
     order = StoreOrder.objects.get()
     approve_review_order({"id": order.pk}, active_user)
-    report_store_transfer(order_id=order.pk, user=active_user)
-    record_store_payment(order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4())
     order.refresh_from_db()
     assert order.status == "pending_delivery"
     voucher.refresh_from_db()
@@ -477,32 +472,21 @@ def test_voucher_approval_cancel_refund_and_buy_again_keep_snapshots(context, ac
     assert set(buy_again_data) == {"lines", "order_id"}
     assert buy_again_data["order_id"] == str(order.pk)
     snapshot = order.coupon_snapshot
-    record_store_payment(order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4())
     cancel_store_order(
         order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="after approval"
-    )
-    refund_store_order(
-        order_id=order.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        amount_vnd=order.total_vnd,
-        note="actual paid",
     )
     order.refresh_from_db()
     voucher.refresh_from_db()
     assert voucher.used_count == 0
     assert order.coupon_snapshot == snapshot
-    assert order.refund_amount_vnd == 90_000
 
 
-@pytest.mark.parametrize("transition", ["cancel", "expiry", "cancel_refund"])
+@pytest.mark.parametrize("transition", ["cancel", "expiry", "cancel_after_approval"])
 def test_store_usage_release_survives_deleted_csa_catalog(context, active_user, transition):
     from commerce.store_orders import (
         cancel_pending_store_order,
         cancel_store_order,
         expire_order_if_needed,
-        record_store_payment,
-        refund_store_order,
     )
     from memberships.models import MembershipPackage, QuotaPolicy
 
@@ -536,22 +520,12 @@ def test_store_usage_release_survives_deleted_csa_catalog(context, active_user, 
         from tests.test_store_orders import approve_review_order
 
         approve_review_order({"id": order.pk}, active_user)
-        record_store_payment(order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4())
         cancel_store_order(
             order_id=order.pk,
             actor=active_user,
             idempotency_key=uuid.uuid4(),
             reason="catalog removed",
         )
-        refund_key = uuid.uuid4()
-        for _ in range(2):
-            refund_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=refund_key,
-                amount_vnd=order.total_vnd,
-                note="paid total",
-            )
     order.refresh_from_db()
     voucher.refresh_from_db()
     assert order.status == "cancelled"

@@ -407,7 +407,7 @@ def test_approval_switches_farm_and_allocates_current_batches_in_expiry_order(
     payload = {"idempotency_key": str(key), "sources": [_source(line, early)]}
     result = admin.post(f"{_path(order)}/approve", payload, format="json")
     assert_admin_action_receipt(result, order.pk, "approve", key)
-    assert result.json()["data"]["status"] == StoreOrderStatus.PAYMENT_PENDING
+    assert result.json()["data"]["status"] == StoreOrderStatus.PENDING_DELIVERY
     assert set(StoreStockAllocation.objects.values_list("batch_id", "quantity")) == {
         (early.pk, 2),
         (late.pk, 3),
@@ -520,7 +520,7 @@ def test_uncommitted_legacy_split_is_rejected_but_historical_fingerprint_replays
     )
     StoreStockReservation.objects.filter(line=line).update(released_at=timezone.now())
     StoreOrder.objects.filter(pk=order.pk).update(
-        status=StoreOrderStatus.PAYMENT_PENDING, approved_at=timezone.now()
+        status=StoreOrderStatus.PENDING_DELIVERY, approved_at=timezone.now()
     )
     response = admin.post(f"{_path(order)}/approve", payload, format="json")
     assert_admin_action_receipt(response, order.pk, "approve", key)

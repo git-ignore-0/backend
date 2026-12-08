@@ -167,7 +167,6 @@ def legacy_store_history(apps, *, user, product, quota=None, native_selection=No
         reference_code=f"OLD-{uuid4().hex[:16]}",
         create_idempotency_key=uuid4(),
         request_fingerprint=str(native_selection.pk) if native_selection else "a" * 64,
-        workflow_version=1 if native_selection else 2,
         shipping_discount_reason="csa_round" if native_selection else "",
         locale="vi",
         recipient_name_snapshot=user.name if native_selection else "History",

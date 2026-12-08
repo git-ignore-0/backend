@@ -128,8 +128,7 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
     assert saved.buyer_user_id == (buyer.pk if registered else None)
     assert saved.recipient_name_snapshot == ("Người nhận" if registered else "Nguyễn Văn An")
     assert saved.phone_e164_snapshot == "+84901234567"
-    assert saved.refund_status is None
-    assert data["payment"] is None
+    assert "payment" not in data
     assert "guest_access_token" not in data
     assert "buyer_user_id" not in data
     detail = admin.get(f"{ORDERS}/{saved.pk}")
@@ -148,8 +147,10 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
         },
     }
     if kind == "historical":
+        # Delivered already; the payment is confirmed later, as for any delivered order.
         assert saved.status == "delivered"
-        assert saved.payment_status == "received"
+        assert saved.payment_status == "unconfirmed"
+        assert saved.payment_method == ""
         assert (line.unit_price_vnd_snapshot, saved.shipping_fee_vnd, saved.total_vnd) == (
             34_000,
             7_000,
@@ -162,7 +163,6 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
                 saved.approved_at,
                 saved.delivered_at,
                 saved.payment_received_at,
-                saved.transfer_reported_at,
                 saved.transfer_content,
                 saved.expires_at,
             )
@@ -186,7 +186,6 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
         assert not StoreStockReservation.objects.exists()
     else:
         assert saved.status == "pending_review"
-        assert saved.workflow_version == 2
         assert saved.payment_status == "unconfirmed"
         assert saved.expires_at.astimezone(VIETNAM).date() == saved.delivery_date + timedelta(
             days=1
@@ -247,7 +246,7 @@ def test_creation_matrix(admin, buyer, store_product, payment_settings, kind, re
     if kind == "historical":
         assert projected["is_historical"] is True
         assert projected["status"] == "delivered"
-        assert projected["payment_status"] == "received"
+        assert projected["payment_status"] == "unconfirmed"
         assert projected["delivery_date"] == body["delivery_date"]
         assert projected["created_at"] == saved.created_at.isoformat()
         assert projected["delivered_at"] is projected["payment_received_at"] is None
@@ -266,7 +265,7 @@ def test_replay_recovery_and_identity_scope(admin, buyer, store_product, payment
     recovered = admin.get(ORDERS, {"creation_key": key})
     assert recovered.status_code == 200
     assert recovered.data["meta"]["action_receipt"] == first.data["meta"]["action_receipt"]
-    assert recovered.data["data"]["status"] == "payment_pending"
+    assert recovered.data["data"]["status"] == "pending_delivery"
     replay = admin.post(ORDERS, first_payload, format="json")
     assert replay.status_code == 200
     assert replay.data["meta"]["idempotent_replay"] is True
@@ -322,8 +321,8 @@ def test_historical_uses_catalog_history_without_shipping_or_payment_settings(
     assert response.status_code == 201, response.data
     data = response.data["data"]
     assert data["total_vnd"] == "0"
-    assert data["payment_status"] == "not_required"
-    assert data["payment"] is None
+    assert (data["status"], data["payment_status"]) == ("completed", "not_required")
+    assert "payment" not in data
     assert quote_body(admin, order_body(store_product), code=400)["errors"][0]["code"] == (
         "store_product_changed"
     )
@@ -348,18 +347,21 @@ def test_list_filters_by_who_created_the_order(admin, buyer, store_product, paym
     [
         ("cancel", {"reason": "Kiểm tra"}),
         ("deliver", {}),
-        ("record-payment", {}),
-        ("refund", {"amount_vnd": 75000, "note": "Kiểm tra"}),
-        ("close-refund-request", {"reason": "Kiểm tra"}),
         ("restock", {"allocations": [{"allocation_id": str(uuid4()), "quantity": 1}]}),
         ("approve", {"sources": [{"line_id": str(uuid4()), "farm_id": str(uuid4())}]}),
     ],
 )
-def test_historical_is_terminal(admin, store_product, action, extra):
+def test_historical_order_only_waits_for_payment(admin, store_product, action, extra):
     body = order_body(store_product, kind="historical")
     order = admin.post(ORDERS, confirm(admin, body), format="json").data["data"]
     assert act(admin, order, action, **extra).status_code == 409
     assert not StoreOrderAction.objects.exists()
+    paid = act(admin, order, "record-payment", payment_method="cash")
+    assert paid.status_code == 200, paid.data
+    assert (paid.data["data"]["status"], paid.data["data"]["payment_method"]) == (
+        "completed",
+        "cash",
+    )
 
 
 @pytest.mark.parametrize(
@@ -690,9 +692,10 @@ def test_admin_new_order_uses_standard_lifecycle(admin, store_product, payment_s
         )
         assert approval.status_code == 200, approval.data
         assert StoreStockMovement.objects.get().quantity == 2
-        assert act(admin, order, "record-payment").status_code == 200
         assert act(admin, order, "deliver").status_code == 200
         assert StoreOrder.objects.get().status == "delivered"
+        assert act(admin, order, "record-payment", payment_method="cash").status_code == 200
+        assert StoreOrder.objects.get().status == "completed"
     assert StoreStockReservation.objects.get().released_at is not None
 
 
@@ -735,12 +738,12 @@ def test_registered_buyer_cannot_mutate_historical_order(admin, buyer, store_pro
     order = admin.post(ORDERS, payload, format="json").data["data"]
     client = APIClient()
     client.force_authenticate(buyer, token=SimpleNamespace(scope="profile email"))
-    for action in ("report-transfer", "cancel", "request-refund"):
-        body = {} if action == "report-transfer" else {"idempotency_key": str(uuid4())}
-        response = client.post(
-            f"/api/v1/public/store-orders/{order['id']}/{action}", body, format="json"
-        )
-        assert response.status_code == 409
+    response = client.post(
+        f"/api/v1/public/store-orders/{order['id']}/cancel",
+        {"idempotency_key": str(uuid4())},
+        format="json",
+    )
+    assert response.status_code == 409
     assert not StoreOrderAction.objects.exists()
 
 
@@ -823,7 +826,7 @@ def test_close_creation_returns_the_durable_result_and_fences_a_late_write(
 NOW = datetime(2026, 12, 5, 3, 0, tzinfo=UTC)  # 10:00 in Vietnam
 
 
-def recorded_body(product, *, status="payment_pending", buyer=None, quantity=2, **changes):
+def recorded_body(product, *, status="pending_delivery", buyer=None, quantity=2, **changes):
     now = timezone.now().astimezone(VIETNAM)
     body = {
         "kind": "recorded",
@@ -846,7 +849,7 @@ def recorded_body(product, *, status="payment_pending", buyer=None, quantity=2, 
     return {**body, **changes}
 
 
-@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+@pytest.mark.parametrize("status", ["pending_delivery", "delivered"])
 def test_every_status_requires_a_supported_shipping_area(
     admin, store_product, payment_settings, status
 ):
@@ -895,18 +898,10 @@ def test_recorded_fields_default_for_customer_orders(admin, store_product, payme
     response = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json")
     data = response.data["data"]
     saved = StoreOrder.objects.get(pk=data["id"])
-    assert (
-        saved.admin_initial_status,
-        saved.payment_method,
-        saved.admin_note,
-    ) == (
-        "",
-        "bank_transfer",
-        "",
-    )
+    assert (saved.admin_initial_status, saved.payment_method, saved.admin_note) == ("", "", "")
     assert data["placed_at"] == saved.placed_at.isoformat()
     assert data["created_by_admin"] is True
-    assert data["payment_method"] == "bank_transfer"
+    assert data["payment_method"] is None
     assert data["admin_note"] == ""
     assert "initial_status" not in data["creation"]
     with pytest.raises(IntegrityError), transaction.atomic():
@@ -914,7 +909,7 @@ def test_recorded_fields_default_for_customer_orders(admin, store_product, payme
 
 
 @pytest.mark.parametrize("registered", [True, False])
-@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+@pytest.mark.parametrize("status", ["pending_delivery", "delivered"])
 def test_recorded_creation_by_status(
     admin, buyer, store_product, payment_settings, status, registered
 ):
@@ -926,7 +921,6 @@ def test_recorded_creation_by_status(
     placed_at = datetime.fromisoformat(body["placed_at"])
     line = saved.lines.get()
     assert saved.buyer_user_id == (buyer.pk if registered else None)
-    assert saved.workflow_version == 2
     assert not saved.is_historical
     assert saved.referral_rewards_eligible is False
     assert (saved.placed_at, saved.approved_at) == (placed_at, placed_at)
@@ -948,16 +942,17 @@ def test_recorded_creation_by_status(
     assert data["created_by_admin"] is True
     assert not StoreStockReservation.objects.exists()
     assert not StoreOrderAction.objects.filter(action="deliver").exists()
+    assert not StoreOrderAction.objects.filter(action="record_payment").exists()
+    # The payment is confirmed after delivery, as for any order.
+    assert (saved.payment_status, saved.payment_method) == ("unconfirmed", "")
+    assert saved.payment_received_at is None
+    assert "payment" not in data
     if status == "delivered":
         delivered_at = datetime.fromisoformat(body["delivered_at"])
         assert saved.status == "delivered"
-        assert saved.payment_status == "received"
-        assert saved.payment_method == "bank_transfer"
         assert saved.delivered_at == delivered_at
         assert saved.delivery_date == delivered_at.astimezone(VIETNAM).date()
-        assert saved.payment_received_at == placed_at
         assert (saved.transfer_content, saved.bank_bin_snapshot) == (None, "")
-        assert data["payment"] is None
         assert data["allocations"] == []
         assert not StoreStockAllocation.objects.exists()
         assert not StoreStockMovement.objects.exists()
@@ -969,50 +964,23 @@ def test_recorded_creation_by_status(
         assert saved.delivered_at is None
         assert data["allocations"][0]["quantity"] == 2
         assert StoreOrderAction.objects.filter(order=saved, action="approve").count() == 1
-    if status == "payment_pending":
-        assert (saved.status, saved.payment_status) == ("payment_pending", "unconfirmed")
-        assert saved.payment_method == "bank_transfer"
-        assert saved.payment_received_at is None
-        assert data["payment"]["qr_payload"]["amount"] == 105_000
-        assert data["payment"]["status"] == "unconfirmed"
-    if status == "pending_delivery":
-        assert (saved.status, saved.payment_status) == ("pending_delivery", "received")
-        assert saved.payment_method == "bank_transfer"
-        assert saved.payment_received_at == placed_at
-        assert saved.payment_received_by == AdminCreationReceipt.objects.get().actor
-        assert data["payment"]["status"] == "received"
-        assert StoreOrderAction.objects.filter(order=saved, action="record_payment").count() == 1
-
-
-def test_pending_delivery_records_bank_transfer(admin, store_product, payment_settings):
-    body = recorded_body(store_product, status="pending_delivery")
-    saved = StoreOrder.objects.get(pk=create_recorded(admin, body)["id"])
-    assert saved.payment_method == "bank_transfer"
-    # Only a delivered order lets the admin choose how it was paid.
-    changed = {**recorded_body(store_product, status="pending_delivery"), "payment_method": "cash"}
-    assert "payment_method" in quote_body(admin, changed, code=400)
-
-
-def test_delivered_order_records_chosen_payment_method(admin, store_product):
-    cash = recorded_body(store_product, status="delivered", payment_method="cash")
-    saved = StoreOrder.objects.get(pk=create_recorded(admin, cash)["id"])
-    assert (saved.payment_method, saved.payment_status) == ("cash", "received")
+        assert saved.status == "pending_delivery"
 
 
 @pytest.mark.parametrize(
     ("status", "change", "field"),
     [
-        ("payment_pending", {"delivered_at": "2026-01-01T09:00:00+07:00"}, "delivered_at"),
-        ("payment_pending", {"payment_method": "cash"}, "payment_method"),
+        ("pending_delivery", {"delivered_at": "2026-01-01T09:00:00+07:00"}, "delivered_at"),
         ("pending_delivery", {"payment_method": "bank_transfer"}, "payment_method"),
-        ("payment_pending", {"delivery_date": None}, "delivery_date"),
+        ("pending_delivery", {"delivery_date": None}, "delivery_date"),
         ("delivered", {"delivery_date": "2020-01-01"}, "delivery_date"),
         ("delivered", {"delivered_at": None}, "delivered_at"),
-        ("delivered", {"payment_method": "card"}, "payment_method"),
-        ("payment_pending", {"initial_status": None}, "initial_status"),
-        ("payment_pending", {"initial_status": "cancelled"}, "initial_status"),
-        ("payment_pending", {"placed_at": None}, "placed_at"),
-        ("payment_pending", {"admin_note": "x" * 2001}, "admin_note"),
+        ("delivered", {"payment_method": "cash"}, "payment_method"),
+        ("pending_delivery", {"initial_status": None}, "initial_status"),
+        ("pending_delivery", {"initial_status": "payment_pending"}, "initial_status"),
+        ("pending_delivery", {"initial_status": "cancelled"}, "initial_status"),
+        ("pending_delivery", {"placed_at": None}, "placed_at"),
+        ("pending_delivery", {"admin_note": "x" * 2001}, "admin_note"),
     ],
 )
 def test_recorded_field_matrix_by_status(admin, store_product, status, change, field):
@@ -1034,7 +1002,7 @@ def test_delivered_line_rejects_farm_and_waiting_quote_does_not_require_one(admi
     quote_body(admin, waiting)
 
 
-@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+@pytest.mark.parametrize("status", ["pending_delivery", "delivered"])
 def test_recorded_creation_requires_explicit_prices_and_farm(admin, store_product, status):
     complete = recorded_body(store_product, status=status)
     base = {"confirmation": "0" * 64, "idempotency_key": str(uuid4())}
@@ -1076,10 +1044,9 @@ def test_legacy_kinds_unchanged(admin, store_product, kind, extra):
     ("status", "placed_offset", "delivered_offset", "delivery_days", "code"),
     [
         # offsets are minutes from now; delivery_days are days from today (Vietnam).
-        ("payment_pending", -1, None, 0, None),
-        ("payment_pending", -60 * 24 * 400, None, 40, None),
-        ("payment_pending", 1, None, 0, "store_placed_at_invalid"),
-        ("payment_pending", -1, None, -1, "store_delivery_date_invalid"),
+        ("pending_delivery", -1, None, 0, None),
+        ("pending_delivery", -60 * 24 * 400, None, 40, None),
+        ("pending_delivery", 1, None, 0, "store_placed_at_invalid"),
         ("pending_delivery", -60 * 24 * 5, None, -1, "store_delivery_date_invalid"),
         ("pending_delivery", -60 * 24 * 5, None, 0, None),
         ("delivered", -60, 0, None, None),
@@ -1134,13 +1101,9 @@ def test_quote_allows_delivery_beyond_7_days(admin, store_product, payment_setti
     quote_body(admin, legacy, code=400)
 
 
-def test_zero_total_rejects_payment_pending(admin, store_product, payment_settings):
+def test_zero_total_recorded_order_needs_no_payment(admin, store_product, payment_settings):
     free = recorded_body(store_product, shipping_fee_vnd="0")
     free["lines"][0]["unit_price_vnd"] = "0"
-    assert error_code(admin.post(QUOTE, free, format="json")) == (
-        "store_payment_pending_requires_total"
-    )
-    free["initial_status"] = "pending_delivery"
     saved = StoreOrder.objects.get(pk=create_recorded(admin, free)["id"])
     assert (saved.status, saved.payment_status, saved.total_vnd) == (
         "pending_delivery",
@@ -1148,7 +1111,7 @@ def test_zero_total_rejects_payment_pending(admin, store_product, payment_settin
         0,
     )
     assert (saved.payment_method, saved.payment_received_at, saved.transfer_content) == (
-        "bank_transfer",
+        "",
         None,
         None,
     )
@@ -1157,9 +1120,9 @@ def test_zero_total_rejects_payment_pending(admin, store_product, payment_settin
     del free["delivery_date"], free["lines"][0]["farm_id"]
     saved = StoreOrder.objects.get(pk=create_recorded(admin, free)["id"])
     assert (saved.status, saved.payment_status, saved.payment_method) == (
-        "delivered",
+        "completed",
         "not_required",
-        "bank_transfer",
+        "",
     )
 
 
@@ -1262,13 +1225,15 @@ def test_changed_price_requires_fresh_confirmation(admin, store_product, payment
     assert not StoreOrder.objects.exists()
 
 
-@pytest.mark.parametrize("status", ["payment_pending", "pending_delivery", "delivered"])
+@pytest.mark.parametrize("status", ["pending_delivery", "delivered"])
 def test_recorded_order_not_referral_eligible(
     admin, buyer, store_product, payment_settings, status
 ):
     data = create_recorded(admin, recorded_body(store_product, status=status, buyer=buyer))
     if status == "pending_delivery":
         assert act(admin, data, "deliver").status_code == 200
+    assert act(admin, data, "record-payment", payment_method="cash").status_code == 200
+    assert StoreOrder.objects.get(pk=data["id"]).status == "completed"
     assert StoreOrder.objects.get(pk=data["id"]).referral_rewards_eligible is False
     assert not StoreReferralReward.objects.exists()
     assert not PointTransaction.objects.exists()
@@ -1283,32 +1248,12 @@ def test_recorded_order_sends_no_notification(admin, buyer, store_product, payme
 
 def test_recorded_order_never_expires(admin, buyer, store_product, payment_settings, monkeypatch):
     waiting = create_recorded(admin, recorded_body(store_product, buyer=buyer))
-    paid = create_recorded(admin, recorded_body(store_product, status="pending_delivery"))
     later = timezone.now() + timedelta(days=90)
     monkeypatch.setattr(timezone, "now", lambda: later)
     assert expire_store_orders(now=later) == 0
-    for order, status in ((waiting, "payment_pending"), (paid, "pending_delivery")):
-        detail = admin.get(f"{ORDERS}/{order['id']}").data["data"]
-        assert (detail["status"], detail["expires_at"]) == (status, None)
+    detail = admin.get(f"{ORDERS}/{waiting['id']}").data["data"]
+    assert (detail["status"], detail["expires_at"]) == ("pending_delivery", None)
     assert StoreOrder.objects.filter(status="cancelled").count() == 0
-
-
-def test_transfer_report_keeps_no_deadline(admin, buyer, store_product, payment_settings):
-    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
-    client = buyer_client(buyer)
-    response = client.post(
-        f"/api/v1/public/store-orders/{data['id']}/report-transfer", {}, format="json"
-    )
-    assert response.status_code == 200, response.data
-    assert response.data["data"]["status"] == "payment_review"
-    assert response.data["data"]["expires_at"] is None
-    saved = StoreOrder.objects.get(pk=data["id"])
-    assert (saved.status, saved.expires_at) == ("payment_review", None)
-    # The remaining steps are the usual ones.
-    assert act(admin, data, "record-payment").status_code == 200
-    assert act(admin, data, "deliver").status_code == 200
-    saved.refresh_from_db()
-    assert (saved.status, saved.payment_status) == ("delivered", "received")
 
 
 def test_cancel_restores_stock(admin, buyer, store_product, payment_settings):
@@ -1324,58 +1269,15 @@ def test_cancel_restores_stock(admin, buyer, store_product, payment_settings):
 
 def test_customer_cannot_cancel_recorded_order(admin, buyer, store_product, payment_settings):
     waiting = create_recorded(admin, recorded_body(store_product, quantity=4, buyer=buyer))
-    paid = create_recorded(
-        admin, recorded_body(store_product, status="pending_delivery", quantity=3, buyer=buyer)
-    )
-    client = buyer_client(buyer)
-    for order, status in ((waiting, "payment_pending"), (paid, "pending_delivery")):
-        response = client.post(
-            f"/api/v1/public/store-orders/{order['id']}/cancel",
-            {"idempotency_key": str(uuid4())},
-            format="json",
-        )
-        assert (response.status_code, error_code(response)) == (409, "store_order_state_conflict")
-        assert StoreOrder.objects.get(pk=order["id"]).status == status
-    # After the customer reports a transfer the order is still the admin's to cancel.
-    client.post(f"/api/v1/public/store-orders/{waiting['id']}/report-transfer", {}, format="json")
-    response = client.post(
+    response = buyer_client(buyer).post(
         f"/api/v1/public/store-orders/{waiting['id']}/cancel",
         {"idempotency_key": str(uuid4())},
         format="json",
     )
-    assert response.status_code == 409
+    assert (response.status_code, error_code(response)) == (409, "store_order_state_conflict")
+    assert StoreOrder.objects.get(pk=waiting["id"]).status == "pending_delivery"
     assert not StoreStockMovement.objects.filter(kind="restock").exists()
     assert act(admin, waiting, "cancel", reason="Khách đổi ý").status_code == 200
-
-
-@pytest.mark.parametrize(
-    ("status", "now", "delivery_days", "valid"),
-    [
-        ("payment_pending", datetime(2026, 12, 5, 16, 29, tzinfo=UTC), 0, True),  # 23:29
-        ("payment_pending", datetime(2026, 12, 5, 16, 30, tzinfo=UTC), 0, False),  # 23:30
-        ("payment_pending", datetime(2026, 12, 5, 16, 30, tzinfo=UTC), 1, True),
-        ("payment_pending", datetime(2026, 12, 5, 16, 59, tzinfo=UTC), 0, False),
-        ("payment_pending", datetime(2026, 12, 5, 17, 0, tzinfo=UTC), 0, True),  # next day
-        ("pending_delivery", datetime(2026, 12, 5, 16, 45, tzinfo=UTC), 0, True),
-    ],
-)
-def test_payment_pending_late_evening_delivers_next_day(
-    admin, store_product, monkeypatch, status, now, delivery_days, valid
-):
-    FarmProductStockBatch.objects.update(
-        start_date=now.date() - timedelta(days=3), end_date=now.date() + timedelta(days=100)
-    )
-    monkeypatch.setattr(timezone, "now", lambda: now)
-    body = recorded_body(store_product, status=status)
-    body["placed_at"] = (now - timedelta(hours=2)).isoformat()
-    body["delivery_date"] = (
-        now.astimezone(VIETNAM).date() + timedelta(days=delivery_days)
-    ).isoformat()
-    response = admin.post(QUOTE, body, format="json")
-    if valid:
-        assert response.status_code == 200, response.data
-    else:
-        assert error_code(response) == "store_delivery_date_invalid"
 
 
 def test_delivery_date_is_rechecked_when_creating(
@@ -1390,82 +1292,53 @@ def test_delivery_date_is_rechecked_when_creating(
     body["placed_at"] = (now - timedelta(hours=2)).isoformat()
     body["delivery_date"] = now.astimezone(VIETNAM).date().isoformat()
     payload = confirm(admin, body)
-    later = now + timedelta(minutes=40)  # 23:40
+    later = now + timedelta(minutes=70)  # 00:10 the next day
     monkeypatch.setattr(timezone, "now", lambda: later)
     response = admin.post(ORDERS, payload, format="json")
     assert (response.status_code, error_code(response)) == (400, "store_delivery_date_invalid")
     assert not StoreOrder.objects.exists()
 
 
-def test_confirming_payment_records_bank_transfer(admin, buyer, store_product, payment_settings):
+def test_confirming_payment_records_the_chosen_method(
+    admin, buyer, store_product, payment_settings
+):
     data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
-    assert StoreOrder.objects.get(pk=data["id"]).payment_method == "bank_transfer"
-    assert act(admin, data, "record-payment").status_code == 200
+    # The payment is confirmed only after delivery, and only with a method.
+    assert act(admin, data, "record-payment", payment_method="cash").status_code == 409
+    assert act(admin, data, "deliver").status_code == 200
+    assert act(admin, data, "record-payment").status_code == 400
+    assert act(admin, data, "record-payment", payment_method="bank_transfer").status_code == 200
     saved = StoreOrder.objects.get(pk=data["id"])
-    assert (saved.status, saved.payment_method) == ("pending_delivery", "bank_transfer")
+    assert (saved.status, saved.payment_method) == ("completed", "bank_transfer")
     assert admin.get(f"{ORDERS}/{saved.pk}").data["data"]["payment_method"] == "bank_transfer"
     # Orders that were not recorded by an admin are paid the same way.
     plain = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data[
         "data"
     ]
     assert approve(admin, plain).status_code == 200
-    assert StoreOrder.objects.get(pk=plain["id"]).payment_method == "bank_transfer"
-    assert act(admin, plain, "record-payment").status_code == 200
-    assert StoreOrder.objects.get(pk=plain["id"]).payment_method == "bank_transfer"
+    assert act(admin, plain, "deliver").status_code == 200
+    assert act(admin, plain, "record-payment", payment_method="cash").status_code == 200
+    assert StoreOrder.objects.get(pk=plain["id"]).payment_method == "cash"
 
 
-def test_late_payment_on_cancelled_order_records_bank_transfer(
-    admin, buyer, store_product, payment_settings
-):
-    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
-    assert act(admin, data, "cancel", reason="Khách chưa chuyển").status_code == 200
-    assert StoreOrder.objects.get(pk=data["id"]).refund_status == "pending"
-    assert act(admin, data, "record-payment").status_code == 200
-    saved = StoreOrder.objects.get(pk=data["id"])
-    assert (saved.status, saved.payment_status) == ("cancelled", "refund_required")
-    assert saved.payment_method == "bank_transfer"
-
-
-def test_every_order_has_a_payment_method(admin, buyer, store_product, payment_settings):
+def test_payment_method_is_set_only_with_the_payment(admin, buyer, store_product, payment_settings):
     saved = StoreOrder.objects.get(
         pk=create_recorded(admin, recorded_body(store_product, status="pending_delivery"))["id"]
     )
     with pytest.raises(IntegrityError), transaction.atomic():
-        StoreOrder.objects.filter(pk=saved.pk).update(payment_method="")
+        StoreOrder.objects.filter(pk=saved.pk).update(payment_method="cash")
     plain = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data[
         "data"
     ]
-    assert plain["payment_method"] == "bank_transfer"
+    assert plain["payment_method"] is None
     quote = admin.post(QUOTE, recorded_body(store_product), format="json").data["data"]
-    assert quote["payment_method"] == "bank_transfer"
-    free = recorded_body(store_product, status="pending_delivery", shipping_fee_vnd="0")
-    free["lines"][0]["unit_price_vnd"] = "0"
-    assert admin.post(QUOTE, free, format="json").data["data"]["payment_method"] == "bank_transfer"
-
-
-def test_delivered_recorded_order_cannot_request_refund(admin, buyer, store_product):
-    data = create_recorded(admin, recorded_body(store_product, status="delivered", buyer=buyer))
-    client = buyer_client(buyer)
-    response = client.post(
-        f"/api/v1/public/store-orders/{data['id']}/request-refund",
-        {"idempotency_key": str(uuid4())},
-        format="json",
-    )
-    assert response.status_code == 409
-    saved = StoreOrder.objects.get(pk=data["id"])
-    assert (saved.refund_requested_at, saved.refund_status, saved.status) == (
-        None,
-        None,
-        "delivered",
-    )
-    assert act(admin, data, "cancel", reason="Nhầm").status_code == 409
+    assert "payment_method" not in quote
 
 
 def test_customer_order_still_expires(admin, store_product, payment_settings):
     data = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data["data"]
-    assert approve(admin, data).status_code == 200
     saved = StoreOrder.objects.get(pk=data["id"])
-    assert saved.status == "payment_pending"
+    assert saved.status == "pending_review"
     assert saved.expires_at is not None
     assert expire_store_orders(now=saved.expires_at + timedelta(minutes=1)) == 1
 
@@ -1529,25 +1402,17 @@ def test_list_sorts_by_placed_at(admin, buyer, store_product, payment_settings):
     [
         ("cancel", {"reason": "Kiểm tra"}),
         ("deliver", {}),
-        ("record-payment", {}),
-        ("refund", {"amount_vnd": 105000, "note": "Kiểm tra"}),
-        ("close-refund-request", {"reason": "Kiểm tra"}),
         ("restock", {"allocations": [{"allocation_id": str(uuid4()), "quantity": 1}]}),
         ("approve", {"sources": [{"line_id": str(uuid4()), "farm_id": str(uuid4())}]}),
     ],
 )
-def test_delivered_recorded_order_is_terminal(admin, store_product, action, extra):
+def test_delivered_recorded_order_only_waits_for_payment(admin, store_product, action, extra):
     order = create_recorded(admin, recorded_body(store_product, status="delivered"))
     assert act(admin, order, action, **extra).status_code == 409
     assert not StoreOrderAction.objects.exists()
-
-
-def test_transfer_details_require_bank_transfer(admin, buyer, store_product, payment_settings):
-    data = create_recorded(admin, recorded_body(store_product, buyer=buyer))
-    saved = StoreOrder.objects.get(pk=data["id"])
-    assert saved.transfer_content and saved.payment_method == "bank_transfer"
-    with pytest.raises(IntegrityError), transaction.atomic():
-        StoreOrder.objects.filter(pk=saved.pk).update(payment_method="cash")
+    paid = act(admin, order, "record-payment", payment_method="bank_transfer")
+    assert paid.status_code == 200, paid.data
+    assert paid.data["data"]["status"] == "completed"
 
 
 def test_recorded_order_keeps_the_real_creation_key(admin, buyer, store_product, payment_settings):

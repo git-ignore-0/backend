@@ -1,7 +1,6 @@
 import hashlib
 import secrets
 from datetime import UTC, timedelta
-from uuid import UUID
 
 from django.conf import settings
 from django.db.models import Prefetch, Q, prefetch_related_objects
@@ -25,11 +24,11 @@ from commerce.admin_store_orders import (
     quote_admin_store_order,
 )
 from commerce.contract import commerce_contract, store_purchase_serializer_context
+from commerce.inventory import WAITING_STATES
 from commerce.models import (
     StoreGuestLookupSession,
     StoreOrder,
     StoreOrderAction,
-    StoreOrderInitialStatus,
     StoreOrderLine,
     StoreStockAllocation,
 )
@@ -51,15 +50,11 @@ from commerce.serializers import (
     StoreCancelSerializer,
     StoreCheckoutSerializer,
     StoreGuestLookupSerializer,
-    StoreOrderAccessSerializer,
     StoreOrderCancelAccessSerializer,
     StoreOrderQuerySerializer,
     StoreOrderShareSerializer,
     StoreQuoteSerializer,
     StoreRecordPaymentSerializer,
-    StoreRefundRequestAccessSerializer,
-    StoreRefundRequestCloseSerializer,
-    StoreRefundSerializer,
     StoreRestockSerializer,
     StoreVoucherPreviewSerializer,
     StrictSerializer,
@@ -69,7 +64,6 @@ from commerce.store_orders import (
     approve_store_order,
     cancel_pending_store_order,
     cancel_store_order,
-    close_store_refund_request,
     create_store_checkout,
     delete_store_order,
     deliver_store_order,
@@ -78,9 +72,6 @@ from commerce.store_orders import (
     get_shared_store_order,
     preview_store_voucher,
     record_store_payment,
-    refund_store_order,
-    report_store_transfer,
-    request_store_refund,
     require_order_contract,
     restock_store_order,
     restock_unavailable_reason,
@@ -111,9 +102,7 @@ class StoreAPIView(APIView):
 
 
 def store_error(error):
-    if error.code == "store_payment_unavailable":
-        http_status = status.HTTP_503_SERVICE_UNAVAILABLE
-    elif error.code in {
+    if error.code in {
         "store_order_not_found",
         "store_buyer_not_found",
         "create_receipt_not_found",
@@ -133,7 +122,6 @@ def store_error(error):
         "store_allocation_duplicate",
         "store_allocation_mixed_farm",
         "store_payment_state_conflict",
-        "store_refund_state_conflict",
         "store_restock_state_conflict",
         "store_restock_invalid",
         "store_restock_duplicate",
@@ -213,44 +201,12 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         )
     version = commerce_contract(request)
     require_order_contract(order, version, lines=lines)
-    payment = None
-    if (
-        order.total_vnd
-        and (order.workflow_version == 1 or order.approved_at is not None)
-        # An order recorded as delivered never had a payment step to show.
-        and order.admin_initial_status != StoreOrderInitialStatus.DELIVERED
-    ):
-        payment = {
-            "status": order.payment_status,
-            "bank_bin": order.bank_bin_snapshot,
-            "bank_name": order.bank_name_snapshot,
-            "account_number": order.account_number_snapshot,
-            "account_name": order.account_name_snapshot,
-            "transfer_content": order.transfer_content,
-            "qr_payload": {
-                "acqId": order.bank_bin_snapshot,
-                "accountNo": order.account_number_snapshot,
-                "accountName": order.account_name_snapshot,
-                "amount": order.total_vnd,
-                "addInfo": order.transfer_content,
-            },
-            "received_at": order.payment_received_at.isoformat()
-            if order.payment_received_at
-            else None,
-            "refunded_at": order.refunded_at.isoformat() if order.refunded_at else None,
-            "refund_amount_vnd": str(order.refund_amount_vnd)
-            if order.refund_amount_vnd is not None
-            else None,
-            "refund_note": order.refund_note,
-        }
     result = {
         "id": str(order.pk),
         "can_buy_again": _can_buy_again(order, viewer),
         "reference_code": order.reference_code,
         "status": order.status,
-        "workflow_version": order.workflow_version,
         "payment_status": order.payment_status,
-        "refund_status": order.refund_status,
         "locale": order.locale,
         "lines": [_line_payload(line, request, version=version) for line in lines],
         "shipping_address": {
@@ -268,15 +224,8 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "shipping_benefit": order.shipping_benefit_snapshot,
         "shipping_discount_reason": order.shipping_discount_reason or None,
         "total_vnd": str(order.total_vnd),
-        "payment": payment,
         "expires_at": order.expires_at.astimezone(UTC).isoformat() if order.expires_at else None,
         "server_time": timezone.now().isoformat(),
-        "transfer_reported_at": order.transfer_reported_at.isoformat()
-        if order.transfer_reported_at
-        else None,
-        "transfer_reported_by": str(order.transfer_reported_by_id)
-        if order.transfer_reported_by_id
-        else None,
         "approved_at": order.approved_at.isoformat() if order.approved_at else None,
         "approved_by": str(order.approved_by_id) if order.approved_by_id else None,
         "payment_received_at": order.payment_received_at.isoformat()
@@ -285,25 +234,6 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "payment_received_by": str(order.payment_received_by_id)
         if order.payment_received_by_id
         else None,
-        "refund_requested_at": order.refund_requested_at.isoformat()
-        if order.refund_requested_at
-        else None,
-        "refund_requested_by": str(order.refund_requested_by_id)
-        if order.refund_requested_by_id
-        else None,
-        "refund_request_closed_at": order.refund_request_closed_at.isoformat()
-        if order.refund_request_closed_at
-        else None,
-        "refund_request_closed_by": str(order.refund_request_closed_by_id)
-        if order.refund_request_closed_by_id
-        else None,
-        "refund_request_closed_reason": order.refund_request_closed_reason or None,
-        "refunded_at": order.refunded_at.isoformat() if order.refunded_at else None,
-        "refunded_by": str(order.refunded_by_id) if order.refunded_by_id else None,
-        "refund_amount_vnd": str(order.refund_amount_vnd)
-        if order.refund_amount_vnd is not None
-        else None,
-        "refund_note": order.refund_note,
         "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
         "delivered_by": str(order.delivered_by_id) if order.delivered_by_id else None,
         "cancelled_at": order.cancelled_at.isoformat() if order.cancelled_at else None,
@@ -311,7 +241,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
         "placed_at": order.placed_at.isoformat(),
-        "payment_method": order.payment_method,
+        "payment_method": order.payment_method or None,
         "created_by_admin": order.admin_creation_receipt_id is not None,
         "created_at": order.created_at.isoformat(),
         "updated_at": order.updated_at.isoformat(),
@@ -433,7 +363,7 @@ def overdue_csa_order_filter(*, now):
 
 def overdue_order_filter(*, now):
     return overdue_csa_order_filter(now=now) | Q(
-        status__in=["pending_review", "payment_pending", "payment_review"],
+        status__in=WAITING_STATES,
         expires_at__lte=now,
         csa_selection__isnull=True,
     )
@@ -447,20 +377,9 @@ def filter_order_list_status(rows, requested_status, *, now):
     overdue = overdue_order_filter(now=now)
     if requested_status == "cancelled":
         return rows.filter(Q(status="cancelled") | overdue)
-    if requested_status in {"pending_review", "payment_pending", "payment_review"}:
+    if requested_status in WAITING_STATES:
         return rows.filter(status=requested_status).exclude(overdue)
     return rows.filter(status=requested_status)
-
-
-def filter_order_list_payment_status(rows, requested_status, *, now):
-    # Expiry can turn an existing receipt into a refund before the worker runs.
-    # Apply the same effective state to filtering/counts and returned rows.
-    overdue_received = overdue_order_filter(now=now) & Q(payment_status="received")
-    if requested_status == "refund_required":
-        return rows.filter(Q(payment_status="refund_required") | overdue_received)
-    if requested_status == "received":
-        return rows.filter(payment_status="received").exclude(overdue_received)
-    return rows.filter(payment_status=requested_status)
 
 
 def order_list_page(rows, *, page, page_size, now, contract_version, admin=False):
@@ -547,21 +466,6 @@ class PublicStoreCheckoutView(StoreAPIView):
         serializer = StoreCheckoutSerializer(
             data=request.data, context=store_purchase_serializer_context(request)
         )
-        if hasattr(request.data, "get") and "delivery_date" not in request.data:
-            # Requests created before delivery dates were introduced must replay
-            # their exact original payload. The service still verifies owner and
-            # fingerprint before returning that order; new checkout stays strict.
-            try:
-                replay_key = UUID(str(request.data.get("idempotency_key", "")))
-            except (ValueError, TypeError, AttributeError):
-                replay_key = None
-            if (
-                replay_key
-                and StoreOrder.objects.filter(
-                    create_idempotency_key=replay_key, workflow_version=1
-                ).exists()
-            ):
-                serializer.fields["delivery_date"].required = False
         serializer.is_valid(raise_exception=True)
         try:
             order, guest_token, created = create_store_checkout(
@@ -577,28 +481,6 @@ class PublicStoreCheckoutView(StoreAPIView):
         )
 
 
-class PublicStoreTransferReportView(StoreAPIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request, order_id):
-        if error_response := public_store_scope_error(request):
-            return error_response
-        serializer = StoreOrderAccessSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = report_store_transfer(
-                order_id=order_id,
-                contract_version=commerce_contract(request),
-                user=request.user,
-                guest_token=serializer.validated_data.get("access_token", ""),
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            if isinstance(error, StoreOrder.DoesNotExist):
-                error = StoreOrderError("store_order_not_found")
-            return store_error(error)
-        return public_order_response(order, request)
-
-
 class PublicStoreOrderCancelView(StoreAPIView):
     permission_classes = [AllowAny]
 
@@ -609,32 +491,6 @@ class PublicStoreOrderCancelView(StoreAPIView):
         serializer.is_valid(raise_exception=True)
         try:
             order = cancel_pending_store_order(
-                order_id=order_id,
-                contract_version=commerce_contract(request),
-                user=request.user,
-                guest_token=serializer.validated_data.get("access_token", ""),
-                idempotency_key=serializer.validated_data["idempotency_key"],
-                request_refund=serializer.validated_data["request_refund"],
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return no_store(Response({"data": order_payload(order, request=request)}))
-
-
-class PublicStoreRefundRequestView(StoreAPIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request, order_id):
-        if error_response := public_store_scope_error(request):
-            return error_response
-        serializer = StoreRefundRequestAccessSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = request_store_refund(
                 order_id=order_id,
                 contract_version=commerce_contract(request),
                 user=request.user,
@@ -767,7 +623,7 @@ class AdminStoreOrderListView(StoreAPIView):
         if user_id := query.validated_data.get("user_id"):
             rows = rows.filter(buyer_user_id=user_id)
         if payment_status := query.validated_data.get("payment_status"):
-            rows = filter_order_list_payment_status(rows, payment_status, now=now)
+            rows = rows.filter(payment_status=payment_status)
         if created_by := query.validated_data.get("created_by"):
             rows = rows.filter(admin_creation_receipt__isnull=created_by == "customer")
         if search := query.validated_data["search"]:
@@ -1059,7 +915,6 @@ class PublicStoreOrderShareView(StoreAPIView):
     permission_classes = [AllowAny]
     parser_classes = [JSONParser]
     throttle_classes = [GuestLookupThrottle]
-    report_transfer = False
 
     @sensitive_variables("serializer", "share_token", "order")
     def post(self, request):
@@ -1067,13 +922,8 @@ class PublicStoreOrderShareView(StoreAPIView):
         serializer.is_valid(raise_exception=True)
         share_token = serializer.validated_data["share_token"]
         try:
-            if self.report_transfer:
-                order = report_store_transfer(
-                    share_token=share_token, contract_version=commerce_contract(request)
-                )
-            else:
-                order = get_shared_store_order(share_token)
-                reconcile_public_order_lookup(order, request)
+            order = get_shared_store_order(share_token)
+            reconcile_public_order_lookup(order, request)
         except StoreOrder.DoesNotExist:
             return store_error(StoreOrderError("store_order_not_found"))
         except StoreOrderError as error:
@@ -1117,7 +967,6 @@ class AdminStoreOrderCancelView(StoreAPIView):
                 actor=request.user,
                 idempotency_key=serializer.validated_data["idempotency_key"],
                 reason=serializer.validated_data["reason"],
-                reconciliation_note=serializer.validated_data.get("reconciliation_note"),
             )
         except (StoreOrder.DoesNotExist, StoreOrderError) as error:
             return store_error(
@@ -1176,6 +1025,7 @@ class AdminStoreOrderRecordPaymentView(StoreAPIView):
                 contract_version=commerce_contract(request),
                 actor=request.user,
                 idempotency_key=serializer.validated_data["idempotency_key"],
+                payment_method=serializer.validated_data["payment_method"],
                 note=serializer.validated_data["note"],
             )
         except (StoreOrder.DoesNotExist, StoreOrderError) as error:
@@ -1188,61 +1038,6 @@ class AdminStoreOrderRecordPaymentView(StoreAPIView):
             request,
             order,
             action="record_payment",
-            idempotency_key=serializer.validated_data["idempotency_key"],
-        )
-
-
-class AdminStoreOrderRefundView(StoreAPIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def post(self, request, order_id):
-        serializer = StoreRefundSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = refund_store_order(
-                order_id=order_id,
-                contract_version=commerce_contract(request),
-                actor=request.user,
-                **serializer.validated_data,
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return _admin_action_response(
-            request,
-            order,
-            action="refund",
-            idempotency_key=serializer.validated_data["idempotency_key"],
-        )
-
-
-class AdminStoreRefundRequestCloseView(StoreAPIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def post(self, request, order_id):
-        serializer = StoreRefundRequestCloseSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = close_store_refund_request(
-                order_id=order_id,
-                contract_version=commerce_contract(request),
-                actor=request.user,
-                idempotency_key=serializer.validated_data["idempotency_key"],
-                reason=serializer.validated_data["reason"],
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return _admin_action_response(
-            request,
-            order,
-            action="close_refund_request",
             idempotency_key=serializer.validated_data["idempotency_key"],
         )
 

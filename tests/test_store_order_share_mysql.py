@@ -4,15 +4,11 @@ from functools import partial
 
 import pytest
 from django.db import connection
-from django.utils import timezone
-from rest_framework.test import APIClient
 
 from commerce.models import StoreOrder
-from commerce.store_orders import expire_order_if_needed
 from tests.test_product_lifecycle_locking import run_in_lock_order
-from tests.test_store_order_share import LOOKUP, NOT_FOUND, REPORT, share, use_share
+from tests.test_store_order_share import LOOKUP, NOT_FOUND, share, use_share
 from tests.test_store_order_share import clear_throttle as clear_throttle
-from tests.test_store_workflow_api import act, approve
 from tests.test_store_workflow_api import admin as admin
 from tests.test_store_workflow_api import checkout as checkout
 from tests.test_store_workflow_api import payment_settings as payment_settings
@@ -59,85 +55,3 @@ def test_share_lookup_checks_exact_match_under_case_insensitive_collation(checko
     response = use_share(LOOKUP, alternate)
     assert response.status_code == 404
     assert response.json() == NOT_FOUND
-    response = use_share(REPORT, alternate)
-    assert response.status_code == 404
-    assert response.json() == NOT_FOUND
-    assert rows.get().transfer_reported_at is None
-
-
-@pytest.mark.parametrize("other_auth", ["share", "guest"])
-def test_concurrent_transfer_reports_share_one_timestamp(admin, checkout, other_auth):
-    assert approve(admin, checkout).status_code == 200
-    token = share(admin, checkout["id"])
-
-    def other_report():
-        if other_auth == "share":
-            return use_share(REPORT, token)
-        return APIClient().post(
-            f"/api/v1/public/store-orders/{checkout['id']}/report-transfer",
-            {"access_token": checkout["guest_access_token"]},
-            format="json",
-        )
-
-    first, second = run_in_lock_order(
-        partial(use_share, REPORT, token), other_report, left_first=True, lock_model=StoreOrder
-    )
-    first, second = first.result(), second.result()
-    assert first.status_code == second.status_code == 200
-    left, right = first.json()["data"], second.json()["data"]
-    assert left["status"] == right["status"] == "payment_review"
-    assert left["transfer_reported_at"] == right["transfer_reported_at"]
-    assert left["expires_at"] == right["expires_at"]
-    order = StoreOrder.objects.get(pk=checkout["id"])
-    assert order.transfer_reported_at.isoformat() == left["transfer_reported_at"]
-    assert order.expires_at.isoformat() == left["expires_at"]
-
-
-@pytest.mark.parametrize("admin_first", [False, True])
-def test_share_report_races_with_admin_cancel(admin, checkout, admin_first):
-    assert approve(admin, checkout).status_code == 200
-    token = share(admin, checkout["id"])
-    cancel, report = run_in_lock_order(
-        partial(act, admin, checkout, "cancel", reason="Customer request"),
-        partial(use_share, REPORT, token),
-        left_first=admin_first,
-        lock_model=StoreOrder,
-    )
-    cancelled, reported = cancel.result(), report.result()
-    assert cancelled.status_code == 200, cancelled.json()
-    if admin_first:
-        assert reported.status_code == 409
-    else:
-        assert reported.status_code in {200, 409}
-    detail = use_share(LOOKUP, token).json()["data"]
-    assert detail["status"] == "cancelled"
-    assert detail["refund_status"] == "pending"
-    if reported.status_code == 409:
-        assert reported.json() == {"errors": [{"code": "store_order_state_conflict"}]}
-        assert detail["transfer_reported_at"] is None
-    else:
-        stamp = reported.json()["data"]["transfer_reported_at"]
-        assert stamp and detail["transfer_reported_at"] == stamp
-
-
-@pytest.mark.parametrize("worker_first", [False, True])
-def test_due_share_report_races_with_expiration(admin, checkout, worker_first, monkeypatch):
-    assert approve(admin, checkout).status_code == 200
-    token = share(admin, checkout["id"])
-    deadline = StoreOrder.objects.get(pk=checkout["id"]).expires_at
-    monkeypatch.setattr(timezone, "now", lambda: deadline)
-    expire, report = run_in_lock_order(
-        partial(expire_order_if_needed, checkout["id"]),
-        partial(use_share, REPORT, token),
-        left_first=worker_first,
-        lock_model=StoreOrder,
-    )
-    _, worker_expired = expire.result()
-    response = report.result()
-    assert worker_expired is worker_first
-    assert response.status_code == 409
-    code = "store_order_state_conflict" if worker_first else "store_order_expired"
-    assert response.json() == {"errors": [{"code": code}]}
-    data = use_share(LOOKUP, token).json()["data"]
-    assert data["status"] == "cancelled"
-    assert data["transfer_reported_at"] is None

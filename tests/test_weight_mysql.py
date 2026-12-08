@@ -401,17 +401,15 @@ def test_mysql_weight_fulfillment_survives_sales_switch_off(
         "approve",
         sources=[{"line_id": order["lines"][0]["id"], "farm_id": str(batch.farm_product.farm_id)}],
     )
-    assert approved["payment"]["qr_payload"]["amount"] == 120_000
-    assert act("record-payment")["payment_status"] == "received"
+    assert approved["status"] == "pending_delivery"
     sale = StoreStockMovement.objects.get(kind="sale")
     assert sale.quantity == 2_000
     if terminal_action == "deliver":
         assert act("deliver")["status"] == "delivered"
+        paid = act("record-payment", payment_method="cash")
+        assert (paid["status"], paid["payment_status"]) == ("completed", "received")
     else:
         assert act("cancel", reason="Buyer cancellation")["status"] == "cancelled"
-        refunded = act("refund", amount_vnd=120_000, note="Bank transfer returned")
-        assert refunded["refund_amount_vnd"] == "120000"
-        assert refunded["payment_status"] == "refunded"
         assert StoreStockMovement.objects.get(kind="restock").quantity == 2_000
 
 

@@ -72,7 +72,7 @@ def historical_allocated_order(
         assert not order.lines.get().quota_reservations.exists()
         assert not order.lines.get().stock_reservations.exists()
         assert selection.state == "locked" and selection.current_usage.status == "applied"
-        assert order.workflow_version == 1 and order.shipping_discount_reason == "csa_round"
+        assert order.shipping_discount_reason == "csa_round"
         assert order.payment_status == "not_required" and order.total_vnd == 0
         assert quota.__class__.objects.get(pk=quota.pk).remaining_units == 2
         yield active_user, store_product, order, now, apps, selection

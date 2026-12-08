@@ -70,24 +70,31 @@ def order_factory(store_product, referral_pair):
     return create
 
 
-def complete(order, actor, *, payment_first=True):
-    actions = [record_store_payment, deliver_store_order]
-    if not payment_first:
-        actions.reverse()
-    for action in actions:
-        action(order_id=order.pk, actor=actor, idempotency_key=uuid.uuid4())
+def deliver_order(order, actor, *, key=None):
+    return deliver_store_order(order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4())
+
+
+def pay_order(order, actor, *, key=None):
+    """Confirming the payment after delivery completes the order."""
+    return record_store_payment(
+        order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4(), payment_method="cash"
+    )
+
+
+def complete(order, actor):
+    deliver_order(order, actor)
+    pay_order(order, actor)
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("payment_first", [True, False])
-def test_completion_awards_two_distinct_milestones_once(
-    order_factory, referral_pair, payment_first
-):
+def test_completion_awards_two_distinct_milestones_once(order_factory, referral_pair):
+    from referrals.store_rewards import evaluate_store_referral_reward
+
     referrer, buyer, referral = referral_pair
     for expected in [100, 150, 150]:
         order = order_factory()
-        complete(order, referrer, payment_first=payment_first)
-        record_store_payment(order_id=order.pk, actor=referrer, idempotency_key=uuid.uuid4())
+        complete(order, referrer)
+        evaluate_store_referral_reward(order_id=order.pk)
         assert point_balance(referrer) == expected
     ledger = list(PointTransaction.objects.filter(user=referrer).order_by("created_at"))
     assert [item.amount for item in ledger] == [100, 50]
@@ -132,33 +139,27 @@ def test_deadlines_are_inclusive(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("payment_first", [True, False])
-def test_deadline_uses_later_of_delivery_and_receipt(
-    order_factory, referral_pair, monkeypatch, payment_first
-):
+def test_deadline_uses_payment_confirmation_time(order_factory, referral_pair, monkeypatch):
     referrer, _, referral = referral_pair
     order = order_factory()
-    first, second = (
-        (record_store_payment, deliver_store_order)
-        if payment_first
-        else (deliver_store_order, record_store_payment)
-    )
     monkeypatch.setattr(timezone, "now", lambda: referral.created_at + timedelta(days=29))
-    first(order_id=order.pk, actor=referrer, idempotency_key=uuid.uuid4())
+    deliver_order(order, referrer)
     monkeypatch.setattr(timezone, "now", lambda: referral.created_at + timedelta(days=31))
-    second(order_id=order.pk, actor=referrer, idempotency_key=uuid.uuid4())
+    pay_order(order, referrer)
     assert point_balance(referrer) == 0
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("action", [record_store_payment, deliver_store_order])
-def test_one_completion_condition_is_insufficient(order_factory, referral_pair, action):
-    action(order_id=order_factory().pk, actor=referral_pair[0], idempotency_key=uuid.uuid4())
+def test_delivery_alone_is_insufficient(order_factory, referral_pair):
+    order = order_factory()
+    deliver_order(order, referral_pair[0])
+    order.refresh_from_db()
+    assert order.status == StoreOrderStatus.DELIVERED
     assert point_balance(referral_pair[0]) == 0
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("payment", ["unconfirmed", "received", "refund_required", "refunded"])
+@pytest.mark.parametrize("payment", ["unconfirmed", "received"])
 def test_cancelled_orders_never_earn_points(order_factory, referral_pair, payment):
     from referrals.store_rewards import evaluate_store_referral_reward
 
@@ -166,6 +167,7 @@ def test_cancelled_orders_never_earn_points(order_factory, referral_pair, paymen
     StoreOrder.objects.filter(pk=order.pk).update(
         status="cancelled",
         payment_status=payment,
+        payment_method="cash" if payment == "received" else "",
         delivered_at=timezone.now(),
         payment_received_at=timezone.now(),
     )
@@ -236,7 +238,7 @@ def test_ledger_failure_rolls_back_completion_and_reward(
     from referrals.models import StoreReferralReward
 
     order = order_factory()
-    record_store_payment(order_id=order.pk, actor=referral_pair[0], idempotency_key=uuid.uuid4())
+    deliver_order(order, referral_pair[0])
     original = services._create_locked_point_transaction
 
     def fail(**kwargs):
@@ -247,15 +249,15 @@ def test_ledger_failure_rolls_back_completion_and_reward(
     monkeypatch.setattr(services, "_create_locked_point_transaction", fail)
     key = uuid.uuid4()
     with pytest.raises(RuntimeError, match="injected storage failure"):
-        deliver_store_order(order_id=order.pk, actor=referral_pair[0], idempotency_key=key)
+        pay_order(order, referral_pair[0], key=key)
     order.refresh_from_db()
-    assert order.status == StoreOrderStatus.PENDING_DELIVERY
-    assert order.delivered_at is None
-    assert not StoreOrderAction.objects.filter(order=order, action="deliver").exists()
+    assert order.status == StoreOrderStatus.DELIVERED
+    assert order.payment_received_at is None
+    assert not StoreOrderAction.objects.filter(order=order, action="record_payment").exists()
     assert not StoreReferralReward.objects.exists()
     assert point_balance(referral_pair[0]) == 0
     monkeypatch.setattr(services, "_create_locked_point_transaction", original)
-    deliver_store_order(order_id=order.pk, actor=referral_pair[0], idempotency_key=key)
+    pay_order(order, referral_pair[0], key=key)
     assert point_balance(referral_pair[0]) == 100
 
 
@@ -268,10 +270,10 @@ def test_replay_same_keys_and_equal_completion_timestamps(
     monkeypatch.setattr(timezone, "now", lambda: finish)
     for _ in range(2):
         order = order_factory()
-        for action in [record_store_payment, deliver_store_order]:
+        for action in [deliver_order, pay_order]:
             key = uuid.uuid4()
             for _ in range(2):
-                action(order_id=order.pk, actor=referrer, idempotency_key=key)
+                action(order, referrer, key=key)
     assert point_balance(referrer) == 150
 
 
@@ -310,7 +312,6 @@ def test_monthly_limit_bonus_and_timezone(order_factory, referral_pair, monkeypa
     assert point_balance(referrer) == 1050
     now += timedelta(minutes=2)  # November locally, October in UTC.
     evaluate_store_referral_reward(order_id=orders[-1].pk)
-    record_store_payment(order_id=orders[-1].pk, actor=referrer, idempotency_key=uuid.uuid4())
     assert point_balance(referrer) == 1050  # No carry-over of rejected order.
     complete(order_factory(buyer=buyers[-1]), referrer)
     assert point_balance(referrer) == 1150
@@ -438,22 +439,22 @@ def test_mysql_concurrent_completion(order_factory, referral_pair, scenario):
     else:
         orders = [order_factory() for _ in range(1 if scenario == "same_order" else 2)]
     for order in orders:
-        record_store_payment(order_id=order.pk, actor=referrer, idempotency_key=uuid.uuid4())
+        deliver_order(order, referrer)
     if scenario == "same_order":
         orders *= 2
     barrier = Barrier(2)
     key = uuid.uuid4()
 
-    def deliver(order_id):
+    def pay(order):
         close_old_connections()
         try:
             barrier.wait(timeout=10)
-            deliver_store_order(order_id=order_id, actor=referrer, idempotency_key=key)
+            pay_order(order, referrer, key=key)
         finally:
             connections.close_all()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(deliver, order.pk) for order in orders]
+        futures = [pool.submit(pay, order) for order in orders]
         for future in futures:
             future.result(timeout=30)
     assert (
@@ -499,7 +500,7 @@ def test_mysql_completion_clock_runs_under_referrer_lock(order_factory, referral
 
     referrer = referral_pair[0]
     order = order_factory()
-    record_store_payment(order_id=order.pk, actor=referrer, idempotency_key=uuid.uuid4())
+    deliver_order(order, referrer)
     started, clock_read = Event(), Event()
 
     def now():
@@ -508,18 +509,18 @@ def test_mysql_completion_clock_runs_under_referrer_lock(order_factory, referral
 
     monkeypatch.setattr(store_orders, "timezone", SimpleNamespace(now=now))
 
-    def deliver():
+    def pay():
         close_old_connections()
         try:
             started.set()
-            deliver_store_order(order_id=order.pk, actor=referrer, idempotency_key=uuid.uuid4())
+            pay_order(order, referrer)
         finally:
             connections.close_all()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with transaction.atomic():
             ReferralAccount.objects.select_for_update().get(user=referrer)
-            future = pool.submit(deliver)
+            future = pool.submit(pay)
             assert started.wait(timeout=5)
             premature_clock = clock_read.wait(timeout=1)
         future.result(timeout=15)
@@ -553,7 +554,7 @@ def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_
 
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
 @pytest.mark.django_db(transaction=True)
-def test_mysql_delivery_and_redemption_rejection_do_not_deadlock(
+def test_mysql_payment_and_redemption_rejection_do_not_deadlock(
     order_factory, referral_pair, monkeypatch
 ):
     from concurrent.futures import ThreadPoolExecutor
@@ -569,7 +570,7 @@ def test_mysql_delivery_and_redemption_rejection_do_not_deadlock(
     referrer, actor, _ = referral_pair
     redemption, _ = create_open_redemption(referrer, create_reward())
     order = order_factory()
-    record_store_payment(order_id=order.pk, actor=actor, idempotency_key=uuid.uuid4())
+    deliver_order(order, actor)
     redemption_locked, account_locked = Event(), Event()
     original_redemption_lock = services._locked_redemption
     original_referrer_lock = store_orders.lock_store_referral_referrer
@@ -598,22 +599,22 @@ def test_mysql_delivery_and_redemption_rejection_do_not_deadlock(
         finally:
             connections.close_all()
 
-    def deliver():
+    def pay():
         close_old_connections()
         try:
             assert redemption_locked.wait(timeout=10)
-            deliver_store_order(order_id=order.pk, actor=actor, idempotency_key=uuid.uuid4())
+            pay_order(order, actor)
         finally:
             connections.close_all()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(reject), pool.submit(deliver)]
+        futures = [pool.submit(reject), pool.submit(pay)]
         for future in futures:
             future.result(timeout=30)
     redemption.refresh_from_db()
     order.refresh_from_db()
     assert redemption.status == RedemptionStatus.REJECTED
-    assert order.status == StoreOrderStatus.DELIVERED
+    assert order.status == StoreOrderStatus.COMPLETED
     assert point_balance(referrer) == 200
     assert StoreReferralReward.objects.get(order=order).milestone == 100
     assert PointTransaction.objects.filter(user=referrer, template="reward_refund").count() == 1

@@ -12,11 +12,8 @@ from commerce.models import StoreOrderStatus, StoreStockReservation
 from farms.models import FarmProductStockBatch
 from farms.stock import batch_net_sold, batch_remaining_units, current_stock_batch_q
 
-WAITING_STATES = {
-    StoreOrderStatus.PENDING_REVIEW,
-    StoreOrderStatus.PAYMENT_PENDING,
-    StoreOrderStatus.PAYMENT_REVIEW,
-}
+# Orders still holding stock and quota reservations until they are approved or expire.
+WAITING_STATES = {StoreOrderStatus.PENDING_REVIEW}
 
 FarmStock = dict[tuple[UUID, UUID], int]
 MAX_INVENTORY_WIRE_QUANTITY = 9_007_199_254_740_991

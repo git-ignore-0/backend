@@ -1,6 +1,5 @@
 """Admin quote, creation and receipt handling for Store orders."""
 
-from datetime import time, timedelta
 from functools import partial
 from uuid import uuid4, uuid5
 
@@ -19,7 +18,6 @@ from commerce.models import (
     StoreOrderInitialStatus,
     StoreOrderLine,
     StoreOrderStatus,
-    StorePaymentMethod,
     StorePaymentStatus,
 )
 from commerce.public_catalog import _public_product_filter
@@ -38,8 +36,7 @@ from commerce.store_orders import (
     _store_line_snapshots,
     _store_products,
     calculate_store_quote,
-    mark_payment_received,
-    record_store_payment,
+    delivered_status,
     request_fingerprint,
     validate_store_sale_line,
 )
@@ -51,11 +48,8 @@ from content.creation_receipts import (
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct
 from identity.models import User
-from memberships.models import MembershipPaymentSettings
 
 CREATION_ACTION = AdminCreationReceipt.Action.STORE_ORDER
-# From this Vietnam time, an order waiting for payment is delivered the next day at the earliest.
-RECORDED_SAME_DAY_CUTOFF = time(23, 30)
 
 
 def _buyer(payload):
@@ -211,14 +205,7 @@ def _check_recorded_dates(payload, *, now):
             raise StoreOrderError("store_delivered_at_invalid")
         return
     # The order may be placed in the past, but it is still waiting to be delivered.
-    local_now = now.astimezone(VIETNAM)
-    first_day = max(local_now.date(), placed_at.astimezone(VIETNAM).date())
-    if (
-        payload["initial_status"] == StoreOrderInitialStatus.PAYMENT_PENDING
-        and local_now.time() >= RECORDED_SAME_DAY_CUTOFF
-    ):
-        # Payment cannot be settled and goods delivered in the last half hour of the day.
-        first_day += timedelta(days=1)
+    first_day = max(now.astimezone(VIETNAM).date(), placed_at.astimezone(VIETNAM).date())
     if payload["delivery_date"] < first_day:
         raise StoreOrderError("store_delivery_date_invalid")
 
@@ -335,8 +322,6 @@ def _recorded_quote(*, user, payload, products, lock=False):
     total = None if subtotal is None or shipping_fee is None else subtotal + shipping_fee
     if any(value is not None and value > MAX_STORE_ORDER_AMOUNT_VND for value in (subtotal, total)):
         raise StoreOrderError("store_order_amount_out_of_range")
-    if total == 0 and payload["initial_status"] == StoreOrderInitialStatus.PAYMENT_PENDING:
-        raise StoreOrderError("store_payment_pending_requires_total")
     # All locks have been taken; decide the dates against the clock now.
     _check_recorded_dates(payload, now=timezone.now())
     return {
@@ -396,7 +381,6 @@ def _recorded_preview(quote, payload, *, core=False):
         "delivered_at": payload["delivered_at"].astimezone(VIETNAM).isoformat()
         if delivered
         else None,
-        "payment_method": payload.get("payment_method", StorePaymentMethod.BANK_TRANSFER),
         "delivery_date": quote["delivery_date"].isoformat(),
         "shipping_address": {
             "recipient_name": address["recipient_name_snapshot"],
@@ -489,7 +473,10 @@ def _confirm_quote(preview, *, actor, intent, confirmation):
 
 
 def _record_historical_order(*, user, payload, receipt, quote):
-    order = StoreOrder.objects.create(
+    payment_status = (
+        StorePaymentStatus.UNCONFIRMED if quote["total"] else StorePaymentStatus.NOT_REQUIRED
+    )
+    order = StoreOrder(
         reference_code=_reference_code(),
         buyer_user=user,
         admin_creation_receipt=receipt,
@@ -498,16 +485,15 @@ def _record_historical_order(*, user, payload, receipt, quote):
         request_fingerprint=receipt.request_fingerprint,
         locale=payload["locale"],
         **quote["address"],
-        workflow_version=2,
-        status=StoreOrderStatus.DELIVERED,
-        payment_status=StorePaymentStatus.RECEIVED
-        if quote["total"]
-        else StorePaymentStatus.NOT_REQUIRED,
+        payment_status=payment_status,
         subtotal_vnd=quote["subtotal"],
         shipping_fee_vnd=quote["shipping_fee"],
         total_vnd=quote["total"],
         delivery_date=quote["delivery_date"],
     )
+    # Delivered already; the Admin confirms the payment later, as for any delivered order.
+    order.status = delivered_status(order)
+    order.save(force_insert=True)
     StoreOrderLine.objects.bulk_create(
         [
             StoreOrderLine(
@@ -524,15 +510,6 @@ def _record_historical_order(*, user, payload, receipt, quote):
         ]
     )
     return order
-
-
-def _recorded_payment_settings(quote, payload):
-    if _recorded_delivered(payload) or not quote["total"]:
-        return None
-    settings = MembershipPaymentSettings.objects.select_for_update().filter(key="default").first()
-    if settings is None or not settings.direct_transfer_enabled:
-        raise StoreOrderError("store_payment_unavailable")
-    return settings
 
 
 def _create_recorded_lines(order, payload, quote):
@@ -553,7 +530,7 @@ def _create_recorded_lines(order, payload, quote):
     )
 
 
-def _record_recorded_order(*, actor, user, payload, receipt, quote, payment):
+def _record_recorded_order(*, actor, user, payload, receipt, quote):
     """Create the order at its chosen starting status, then follow the usual lifecycle."""
     if quote["total"] is None:
         raise StoreOrderError("store_order_invalid")
@@ -568,7 +545,6 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, payment):
         "request_fingerprint": receipt.request_fingerprint,
         "locale": payload["locale"],
         **quote["address"],
-        "workflow_version": 2,
         "subtotal_vnd": quote["subtotal"],
         "shipping_fee_vnd": quote["shipping_fee"],
         "total_vnd": total,
@@ -582,40 +558,27 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, payment):
         else StorePaymentStatus.NOT_REQUIRED,
     }
     if status == StoreOrderInitialStatus.DELIVERED:
+        # Delivered already; the Admin confirms the payment later, as for any delivered order.
         order = StoreOrder(
             **common
             | {
-                "status": StoreOrderStatus.DELIVERED,
                 "approved_by": actor,
                 "delivered_at": payload["delivered_at"],
                 "delivered_by": actor,
-                "payment_method": payload["payment_method"],
             }
         )
-        if total:
-            mark_payment_received(order, actor=actor, at=placed_at)
+        order.status = delivered_status(order)
         order.save(force_insert=True)
         _create_recorded_lines(order, payload, quote)
         return order
-    order = StoreOrder.objects.create(
-        **common
-        | {
-            "status": StoreOrderStatus.PENDING_REVIEW,
-            "bank_bin_snapshot": payment.bank_bin if payment else "",
-            "bank_name_snapshot": payment.bank_name if payment else "",
-            "account_number_snapshot": payment.account_number if payment else "",
-            "account_name_snapshot": payment.account_name if payment else "",
-            "payment_config_version": payment.version if payment else None,
-            "transfer_content": _reference_code() if payment else None,
-        }
-    )
+    order = StoreOrder.objects.create(**common | {"status": StoreOrderStatus.PENDING_REVIEW})
     lines = _create_recorded_lines(order, payload, quote)
     sources = [
         {"line_id": line.pk, "farm_id": row["item"]["farm_id"]}
         for line, row in zip(lines, quote["line_values"], strict=True)
     ]
-    # Approval takes the stock and leaves the order waiting for payment (or delivery
-    # when nothing is due); it never gives a recorded order a deadline.
+    # Approval takes the stock and leaves the order waiting for delivery; it never
+    # gives a recorded order a deadline.
     _approve_store_order_atomic(
         order_id=order.pk,
         actor=actor,
@@ -623,15 +586,6 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, payment):
         allocations=None,
         sources=sources,
     )
-    if status == StoreOrderInitialStatus.PENDING_DELIVERY and total:
-        record_store_payment(
-            order_id=order.pk,
-            actor=actor,
-            idempotency_key=uuid5(order.pk, "recorded:payment"),
-        )
-        order.refresh_from_db()
-        order.payment_received_at = placed_at
-        order.save(update_fields=["payment_received_at", "updated_at"])
     order.refresh_from_db()
     return order
 
@@ -697,11 +651,10 @@ def create_admin_store_order(*, actor, payload):
             _lock_checkout_identity(user, actor=actor)
             quote = _recorded_quote(user=user, payload=intent, products=products, lock=True)
             confirm(_recorded_preview(quote, intent, core=True))
-            payment = _recorded_payment_settings(quote, intent)
             receipt, created = claim_receipt()
             if not created:
                 return receipt, False
-            # Claiming the receipt may have waited past midnight or the cutoff.
+            # Claiming the receipt may have waited past midnight.
             _check_recorded_dates(intent, now=timezone.now())
             order = _record_recorded_order(
                 actor=actor,
@@ -709,7 +662,6 @@ def create_admin_store_order(*, actor, payload):
                 payload=intent,
                 receipt=receipt,
                 quote=quote,
-                payment=payment,
             )
         elif intent["kind"] == "historical":
             products = _historical_products(intent, lock=True)

@@ -164,18 +164,16 @@ def test_status_constraint_migration_reports_mismatches_without_rewriting_rows(
 
 
 @pytest.mark.django_db(transaction=True)
-def test_status_schema_roundtrip_preserves_order_and_csa_history(
+def test_status_schema_roundtrip_preserves_csa_history(
     active_user,
     store_product,
     supported_area,
     empty_user_csa_schema_reverse,
 ):
-    from tests.historical_csa_helpers import (
-        legacy_membership,
-        legacy_selection,
-        legacy_store_history,
-    )
+    from tests.historical_csa_helpers import legacy_membership, legacy_selection
 
+    # Store orders cannot cross commerce 0024 (deliver, then pay) in either
+    # direction, and rolling back to 0012 crosses it; see tests/store_order_migrations.py.
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
@@ -186,19 +184,12 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
         )
         product = store_product
         membership, quota = legacy_membership(apps, user=active_user, product=product)
-        legacy_store_history(apps, user=active_user, product=product, quota=quota)
         legacy_selection(apps, membership=membership, quota=quota, product=product)
         LegacyFarmWeeklySupply.objects.create(
             farm_product=product.farm_offers.get(), week_start=date(2026, 1, 5), quantity_units=9
         )
 
         models = (
-            ("commerce", "StoreOrder"),
-            ("commerce", "StoreOrderLine"),
-            ("commerce", "StoreStockReservation"),
-            ("commerce", "StoreQuotaReservation"),
-            ("commerce", "StoreStockAllocation"),
-            ("commerce", "StoreStockMovement"),
             ("farms", "FarmProductStockBatch"),
             ("farms", "LegacyFarmWeeklySupply"),
             ("memberships", "CSASelection"),
@@ -221,8 +212,6 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
 
         original = history()
         assert all(original.values())
-        store_holds = "commerce.StoreStockReservation"
-        assert all(row["farm_id"] is not None for row in original[store_holds])
         MigrationExecutor(connection).migrate([("commerce", "0012_product_status_expand")])
         MigrationExecutor(connection).migrate(latest)
         product.refresh_from_db()
@@ -232,16 +221,7 @@ def test_status_schema_roundtrip_preserves_order_and_csa_history(
             True,
             True,
         )
-        # Rolling Commerce back past its assignment migration drops only this
-        # column. Reapplying must preserve the historical hold and ledger rows.
-        # Earlier orders were placed when they were created, which the migration backfills.
-        orders = "commerce.StoreOrder"
-        expected = {
-            **original,
-            store_holds: [{**row, "farm_id": None} for row in original[store_holds]],
-            orders: [{**row, "placed_at": row["created_at"]} for row in original[orders]],
-        }
-        assert history() == expected
+        assert history() == original
         from memberships.models import Membership
 
         assert Membership.objects.get(pk=membership.pk).user_id == active_user.pk

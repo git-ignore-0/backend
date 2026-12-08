@@ -441,7 +441,8 @@ def test_order_can_be_allocated_and_delivered_without_double_debit(context, acce
     assert_admin_action_receipt(delivered, order.pk, "deliver", delivery_key)
     replay = admin.post(f"{path}/approve", approval, format="json")
     assert_admin_action_receipt(replay, order.pk, "approve", approval["idempotency_key"])
-    assert replay.json()["data"]["status"] == "delivered"
+    # Nothing is left to collect, so delivery completes the order.
+    assert replay.json()["data"]["status"] == "completed"
     assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 2
     selected.refresh_from_db()
     assert selected.state == "delivered"

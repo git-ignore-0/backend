@@ -381,14 +381,13 @@ def test_voucher_date_binding_even_when_fee_is_unchanged(companion, payment_sett
     assert response.data["errors"][0]["context"]["reason"] == "voucher_changed"
 
 
-@pytest.mark.parametrize("blocked", ["round", "product", "payment"])
+@pytest.mark.parametrize("blocked", ["round", "product"])
 def test_checkout_rechecks_cutoff_after_lock_wait(
     companion, payment_settings, monkeypatch, blocked
 ):
     from django.db.models.query import QuerySet
 
     from commerce.models import Product
-    from memberships.models import MembershipPaymentSettings
 
     context, _ = companion
     client = member_client(context[0])
@@ -399,7 +398,7 @@ def test_checkout_rechecks_cutoff_after_lock_wait(
     clock = [context[4]]
     monkeypatch.setattr(timezone, "now", lambda: clock[0])
     original = QuerySet._fetch_all
-    model = {"round": CSARound, "product": Product, "payment": MembershipPaymentSettings}[blocked]
+    model = {"round": CSARound, "product": Product}[blocked]
 
     def fetch(rows):
         result = original(rows)
@@ -420,7 +419,7 @@ def test_admin_confirmation_rechecks_companion_reason_even_when_fee_stays_zero(
 ):
     from django.db.models.query import QuerySet
 
-    from memberships.models import MembershipPaymentSettings
+    from commerce.models import Product
 
     (user, product, _, round_, now), _ = companion
     supported_area.shipping_fee_vnd = 0
@@ -445,7 +444,8 @@ def test_admin_confirmation_rechecks_companion_reason_even_when_fee_stays_zero(
 
     def fetch(rows):
         result = original(rows)
-        if rows.model is MembershipPaymentSettings and rows.query.select_for_update:
+        # The cutoff passes while the creation waits for the Product lock.
+        if rows.model is Product and rows.query.select_for_update:
             clock[0] = round_.companion_delivery_cutoff
         return result
 
@@ -692,7 +692,6 @@ def test_placed_retail_order_survives_real_csa_cancellation(companion, payment_s
     assert selection.state == "cancelled"
     order = StoreOrder.objects.get(pk=created.data["data"]["id"])
     assert order.status == "pending_review"
-    assert order.workflow_version == 2
     assert order.shipping_fee_vnd == 0
     assert order.shipping_benefit_snapshot == snapshot
 
@@ -780,8 +779,12 @@ def test_migrations_keep_legacy_orders_and_rounds_without_companion_settings(
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 
+    from tests.store_order_migrations import (
+        migrate_before_payment_after_delivery,
+        migrate_to_latest,
+    )
+
     executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
     old = [
         ("commerce", "0008_product_translation_description_document"),
         ("memberships", "0036_csa_round_cancellation_audit"),
@@ -819,8 +822,8 @@ def test_migrations_keep_legacy_orders_and_rounds_without_companion_settings(
             .objects.filter(pk=legacy_round.pk)
             .exists()
         )
-        executor.migrate(latest)
-        restored = StoreOrder.objects.get(pk=legacy_order.pk)
+        apps = migrate_before_payment_after_delivery(connection)
+        restored = apps.get_model("commerce", "StoreOrder").objects.get(pk=legacy_order.pk)
         assert restored.delivery_date is None
         assert restored.shipping_benefit_snapshot is None
         round_ = CSARound.objects.get(pk=legacy_round.pk)
@@ -828,4 +831,4 @@ def test_migrations_keep_legacy_orders_and_rounds_without_companion_settings(
         assert not round_.companion_delivery_enabled
         assert round_.companion_delivery_cutoff is None
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)

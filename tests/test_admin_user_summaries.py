@@ -344,7 +344,11 @@ def test_store_exact_owner_count_and_combined_filter(cms, active_user):
     order_row(None)  # Same phone snapshot, no authoritative User ownership.
     cancelled = order_row(active_user, status=StoreOrderStatus.CANCELLED)
     order_row(
-        active_user, status=StoreOrderStatus.DELIVERED, payment_status=StorePaymentStatus.RECEIVED
+        active_user,
+        status=StoreOrderStatus.COMPLETED,
+        payment_status=StorePaymentStatus.RECEIVED,
+        payment_method="cash",
+        payment_received_at=timezone.now(),
     )
     order_row(active_user)
     response = cms.get(ORDERS, {"user_id": str(active_user.pk), "page_size": 1}).json()

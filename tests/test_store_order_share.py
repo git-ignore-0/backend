@@ -9,16 +9,11 @@ from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import ShippingAddress, StoreGuestLookupSession, StoreOrder
+from commerce.models import StoreGuestLookupSession, StoreOrder
 from memberships import csa_rounds
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as select_csa_products
-from tests.test_store_orders import (
-    attach_active_membership,
-    guest_payload,
-    legacy_checkout_snapshot,
-)
-from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
+from tests.test_store_orders import guest_payload
 from tests.test_store_workflow_api import act, approve
 from tests.test_store_workflow_api import admin as admin
 from tests.test_store_workflow_api import checkout as checkout
@@ -31,7 +26,6 @@ from tests.test_weight_store import weight_product as weight_product
 pytestmark = pytest.mark.django_db
 
 LOOKUP = "/api/v1/public/store-order-shares/lookup"
-REPORT = "/api/v1/public/store-order-shares/report-transfer"
 NOT_FOUND = {"errors": [{"code": "store_order_not_found"}]}
 
 
@@ -122,7 +116,6 @@ def test_token_is_unique_across_orders_and_bound_to_its_order(admin, checkout):
         StoreOrder.objects.filter(pk=source.pk).update(share_token=first_token)
 
 
-@pytest.mark.parametrize("path", [LOOKUP, REPORT])
 @pytest.mark.parametrize(
     "body",
     [
@@ -136,33 +129,29 @@ def test_token_is_unique_across_orders_and_bound_to_its_order(admin, checkout):
         {"access_token": "a" * 64},
     ],
 )
-def test_invalid_share_body_is_rejected(path, body):
-    response = APIClient().post(path, body, format="json")
+def test_invalid_share_body_is_rejected(body):
+    response = APIClient().post(LOOKUP, body, format="json")
     assert response.status_code == 400
     assert response["Cache-Control"] == "private, no-store"
     assert "data" not in response.json()
 
 
-@pytest.mark.parametrize("path", [LOOKUP, REPORT])
-def test_wrong_token_cannot_fall_back_to_owner_guest_or_query_auth(
-    path, checkout, admin, active_user
-):
+def test_wrong_token_cannot_fall_back_to_owner_guest_or_query_auth(checkout, admin, active_user):
     token = share(admin, checkout["id"])
     StoreOrder.objects.filter(pk=checkout["id"]).update(buyer_user=active_user)
     response = use_share(
-        path, "0" * 64, client=admin, HTTP_X_STORE_ACCESS_TOKEN=checkout["guest_access_token"]
+        LOOKUP, "0" * 64, client=admin, HTTP_X_STORE_ACCESS_TOKEN=checkout["guest_access_token"]
     )
     assert response.status_code == 404
     assert response.json() == NOT_FOUND
     assert response["Cache-Control"] == "private, no-store"
-    assert admin.post(f"{path}?share_token={token}", {}, format="json").status_code == 400
-    assert StoreOrder.objects.get(pk=checkout["id"]).transfer_reported_at is None
+    assert admin.post(f"{LOOKUP}?share_token={token}", {}, format="json").status_code == 400
 
 
-def test_share_lookup_matches_phone_lookup_and_live_qr(admin, checkout):
+def test_share_lookup_matches_phone_lookup(admin, checkout):
     token = share(admin, checkout["id"])
     first = use_share(LOOKUP, token)
-    assert first.json()["data"]["payment"] is None
+    assert "payment" not in first.json()["data"]
     assert first["Cache-Control"] == "private, no-store"
     assert not first.cookies
     assert not StoreGuestLookupSession.objects.exists()
@@ -180,9 +169,8 @@ def test_share_lookup_matches_phone_lookup_and_live_qr(admin, checkout):
     assert legacy.status_code == 200
     assert legacy.cookies["nfv_store_lookup"]["httponly"]
     assert {**current, "server_time": legacy.json()["data"]["server_time"]} == legacy.json()["data"]
-    assert current["status"] == "payment_pending"
+    assert current["status"] == "pending_delivery"
     assert current["lines"] == checkout["lines"]
-    assert current["payment"]["qr_payload"]["amount"] == int(checkout["total_vnd"])
     assert (
         not {"share_token", "guest_access_token", "source_inventory", "creation"} & current.keys()
     )
@@ -199,10 +187,9 @@ def test_share_preserves_weight_contract_and_price_snapshot(
     )
     assert created.status_code == 201, created.json()
     token = share(admin, created.json()["data"]["id"])
-    for path in (LOOKUP, REPORT):
-        unsupported = use_share(path, token)
-        assert unsupported.status_code == 409
-        assert unsupported.json() == {"errors": [{"code": "commerce_contract_upgrade_required"}]}
+    unsupported = use_share(LOOKUP, token)
+    assert unsupported.status_code == 409
+    assert unsupported.json() == {"errors": [{"code": "commerce_contract_upgrade_required"}]}
     result = use_share(LOOKUP, token, **WEIGHT_CONTRACT)
     assert result.status_code == 200
     data = result.json()["data"]
@@ -211,13 +198,13 @@ def test_share_preserves_weight_contract_and_price_snapshot(
     assert data["lines"][0]["quantity"] == 535
 
 
-@pytest.mark.parametrize("terminal", ["cancelled", "delivered"])
+@pytest.mark.parametrize("terminal", ["cancelled", "completed"])
 def test_share_access_persists_after_real_admin_transitions(admin, checkout, monkeypatch, terminal):
     token = share(admin, checkout["id"])
-    if terminal == "delivered":
+    if terminal == "completed":
         assert approve(admin, checkout).status_code == 200
-        assert act(admin, checkout, "record-payment").status_code == 200
         assert act(admin, checkout, "deliver").status_code == 200
+        assert act(admin, checkout, "record-payment", payment_method="cash").status_code == 200
     else:
         assert act(admin, checkout, "cancel", reason="Requested by customer").status_code == 200
     future = timezone.now() + timedelta(days=3650)
@@ -225,46 +212,6 @@ def test_share_access_persists_after_real_admin_transitions(admin, checkout, mon
     response = use_share(LOOKUP, token)
     assert response.status_code == 200
     assert response.json()["data"]["status"] == terminal
-    assert share(admin, checkout["id"]) == token
-    assert use_share(REPORT, token).json() == {"errors": [{"code": "store_order_state_conflict"}]}
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-def test_report_transfer_share_and_guest_retries_preserve_first_report(admin, checkout, legacy):
-    other = StoreOrder.objects.get(pk=checkout["id"])
-    other.pk = uuid4()
-    other.reference_code = "SO-SHARE-OTHER"
-    other.create_idempotency_key = uuid4()
-    other.transfer_content = None
-    other.save(force_insert=True)
-    token = share(admin, checkout["id"])
-    if legacy:
-        legacy_checkout_snapshot(checkout)
-    else:
-        assert approve(admin, checkout).status_code == 200
-    first = use_share(REPORT, token)
-    assert first.status_code == 200, first.json()
-    body = first.json()["data"]
-    assert body["id"] == checkout["id"]
-    assert body["status"] == ("pending_review" if legacy else "payment_review")
-    assert body["payment_status"] == "unconfirmed"
-    assert body["transfer_reported_at"]
-    assert body["transfer_reported_by"] is None
-    assert first["Cache-Control"] == "private, no-store"
-    assert not first.cookies
-
-    legacy_retry = APIClient().post(
-        f"/api/v1/public/store-orders/{checkout['id']}/report-transfer",
-        {"access_token": checkout["guest_access_token"]},
-        format="json",
-    )
-    shared_retry = use_share(REPORT, token)
-    for response in (legacy_retry, shared_retry):
-        assert response.status_code == 200
-        assert {**response.json()["data"], "server_time": body["server_time"]} == body
-
-    other.refresh_from_db()
-    assert other.transfer_reported_at is None
     assert share(admin, checkout["id"]) == token
 
 
@@ -281,9 +228,6 @@ def test_share_for_owned_order_never_assigns_bearer_privileges(
         result = use_share(LOOKUP, token, client=client)
         assert result.status_code == 200
         assert result.json()["data"]["can_buy_again"] is False
-    reported = use_share(REPORT, token, client=owner)
-    assert reported.status_code == 200
-    assert reported.json()["data"]["transfer_reported_by"] is None
 
     guest = APIClient()
     assert guest.get(f"/api/v1/store-orders/{checkout['id']}/buy-again").status_code == 401
@@ -295,67 +239,19 @@ def test_share_cannot_authorize_legacy_detail_or_mutations(admin, checkout):
     public = f"/api/v1/public/store-orders/{checkout['id']}"
     client = APIClient()
     assert client.get(public, HTTP_X_STORE_ACCESS_TOKEN=token).json() == NOT_FOUND
-    for action in ("report-transfer", "cancel", "request-refund"):
-        body = {"access_token": token}
-        if action != "report-transfer":
-            body["idempotency_key"] = str(uuid4())
-        assert client.post(f"{public}/{action}", body, format="json").json() == NOT_FOUND
+    body = {"access_token": token, "idempotency_key": str(uuid4())}
+    assert client.post(f"{public}/cancel", body, format="json").json() == NOT_FOUND
 
 
-@pytest.mark.parametrize("first_action", [LOOKUP, REPORT])
-def test_share_reconciles_deadline_before_read_or_report(
-    admin, checkout, monkeypatch, first_action
-):
-    assert approve(admin, checkout).status_code == 200
+def test_share_reconciles_deadline_before_read(admin, checkout, monkeypatch):
     token = share(admin, checkout["id"])
-    order = StoreOrder.objects.get(pk=checkout["id"])
-    deadline = order.expires_at
+    deadline = StoreOrder.objects.get(pk=checkout["id"]).expires_at
     monkeypatch.setattr(timezone, "now", lambda: deadline)
-    response = use_share(first_action, token)
-    if first_action == REPORT:
-        assert response.status_code == 409
-        assert response.json() == {"errors": [{"code": "store_order_expired"}]}
-    else:
-        assert response.status_code == 200
-    data = use_share(LOOKUP, token).json()["data"]
+    response = use_share(LOOKUP, token)
+    assert response.status_code == 200
+    data = response.json()["data"]
     assert data["status"] == "cancelled"
-    assert data["cancellation_reason"] == (
-        "payment_expired"
-        if timezone.localdate(deadline) == order.delivery_date
-        else "delivery_date_expired"
-    )
-    assert data["transfer_reported_at"] is None
-
-
-def test_report_conflicts_before_goods_approval_and_on_zero_total(
-    admin, active_user, access_token, store_product, zero_shipping_fee, payment_settings
-):
-    attach_active_membership(active_user, store_product)
-    body = guest_payload(store_product)
-    body.pop("guest")
-    body["lines"][0].update(use_quota=True, expected_quota_quantity=2)
-    body.update(
-        expected_shipping_fee_vnd=0,
-        expected_total_vnd=0,
-        shipping_address_updated_at=ShippingAddress.objects.get(
-            user=active_user
-        ).updated_at.isoformat(),
-    )
-    owner = APIClient()
-    owner.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    created = owner.post("/api/v1/public/store-checkouts", body, format="json")
-    assert created.status_code == 201, created.json()
-    order = created.json()["data"]
-    token = share(admin, order["id"])
-    assert order["total_vnd"] == "0"
-    assert order["payment"] is None
-    for state in ("pending_review", "pending_delivery"):
-        assert use_share(LOOKUP, token).json()["data"]["status"] == state
-        response = use_share(REPORT, token)
-        assert response.status_code == 409
-        assert response.json() == {"errors": [{"code": "store_order_state_conflict"}]}
-        if state == "pending_review":
-            assert approve(admin, order).status_code == 200
+    assert data["cancellation_reason"] == "delivery_date_expired"
 
 
 def test_csa_share_reuses_public_projection_and_reselection_expiry(admin, context, monkeypatch):
@@ -373,52 +269,52 @@ def test_csa_share_reuses_public_projection_and_reselection_expiry(admin, contex
     assert response.status_code == 200, response.json()
     data = response.json()["data"]
     assert data["status"] == data["csa"]["selection"]["state"] == "cancelled"
-    assert data["payment"] is None
-    assert use_share(REPORT, token).status_code == 409
+    assert "payment" not in data
 
 
-def test_share_lookup_and_report_use_existing_trusted_ip_throttle():
-    for _ in range(5):
+def test_share_lookup_uses_existing_trusted_ip_throttle():
+    for _ in range(10):
         assert use_share(LOOKUP, "0" * 64).status_code == 404
-        assert use_share(REPORT, "0" * 64).status_code == 404
-    throttled = use_share(REPORT, "0" * 64, HTTP_X_FORWARDED_FOR="192.0.2.100")
+    throttled = use_share(LOOKUP, "0" * 64, HTTP_X_FORWARDED_FOR="192.0.2.100")
     assert throttled.status_code == 429
     assert throttled["Retry-After"]
     assert throttled["Cache-Control"] == "private, no-store"
 
 
 @pytest.mark.django_db(transaction=True)
-def test_share_migration_preserves_existing_orders(admin, checkout):
-    order_id = checkout["id"]
-    before = StoreOrder.objects.values().get(pk=order_id)
-    before.pop("share_token")
-    # Admin-recorded order fields arrived after this migration; the method is backfilled.
-    before.pop("placed_at")
-    recorded = {
-        "admin_initial_status": "",
-        "payment_method": "bank_transfer",
-        "admin_note": "",
-        # Soft deletion arrived after this migration too.
-        "deleted_at": None,
-        "deleted_by_id": None,
-    }
-    assert {name: before.pop(name) for name in recorded} == recorded
-    executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
+def test_share_migration_preserves_existing_orders(empty_user_csa_schema_reverse):
+    from tests.store_order_migrations import (
+        migrate_before_payment_after_delivery,
+        migrate_to_latest,
+    )
+
     previous = [("commerce", "0019_product_sale_mode")]
     try:
+        executor = MigrationExecutor(connection)
         executor.migrate(previous)
         old_order = executor.loader.project_state(previous).apps.get_model("commerce", "StoreOrder")
-        assert old_order.objects.values().get(pk=order_id) == before
-        MigrationExecutor(connection).migrate(latest)
-        assert StoreOrder.objects.values().get(pk=order_id) == {
+        order = old_order.objects.create(
+            reference_code="LEGACY-SHARE",
+            create_idempotency_key=uuid4(),
+            request_fingerprint="legacy",
+            locale="vi",
+            subtotal_vnd=0,
+            shipping_fee_vnd=0,
+            total_vnd=0,
+        )
+        before = old_order.objects.values().get(pk=order.pk)
+        apps = migrate_before_payment_after_delivery(connection)
+        after = apps.get_model("commerce", "StoreOrder").objects.values().get(pk=order.pk)
+        # Fields added after 0019 start empty; placed_at is backfilled from created_at.
+        assert after == {
             **before,
             "share_token": None,
             "placed_at": before["created_at"],
-            **recorded,
+            "admin_initial_status": "",
+            "payment_method": "bank_transfer",
+            "admin_note": "",
+            "deleted_at": None,
+            "deleted_by_id": None,
         }
-        result = use_share(LOOKUP, share(admin, order_id))
-        assert result.status_code == 200
-        assert result.json()["data"]["reference_code"] == checkout["reference_code"]
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)

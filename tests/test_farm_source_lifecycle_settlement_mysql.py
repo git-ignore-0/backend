@@ -14,7 +14,6 @@ from commerce.store_orders import (
     active_product_stock_totals,
     cancel_store_order,
     deliver_store_order,
-    record_store_payment,
     restock_store_order,
 )
 from farms import services as lifecycle
@@ -118,24 +117,23 @@ def test_remove_and_csa_reselection_decisions_keep_holds_covered(context, operat
 
 
 @pytest.fixture
-def paid_order(checkout_operation, active_user):
+def approved_order(checkout_operation, active_user):
     order, _, created = checkout_operation()
     assert created
-    approve_review_order({"id": order.pk}, active_user)
-    return record_store_payment(order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4())
+    return approve_review_order({"id": order.pk}, active_user)
 
 
 @pytest.mark.parametrize("remove_first", [True, False], ids=["remove-first", "cancel-first"])
 def test_remove_and_store_cancellation_serialize_open_allocation(
-    paid_order, active_user, remove_first
+    approved_order, active_user, remove_first
 ):
-    allocation = paid_order.lines.get().stock_allocations.get()
+    allocation = approved_order.lines.get().stock_allocations.get()
     source = allocation.batch.farm_product
 
     removing, cancelling = run_in_lock_order(
         lambda: remove_source(**source_command(source, active_user)),
         lambda: cancel_store_order(
-            order_id=paid_order.pk,
+            order_id=approved_order.pk,
             actor=active_user,
             idempotency_key=uuid.uuid4(),
             reason="Cancelled",
@@ -145,7 +143,7 @@ def test_remove_and_store_cancellation_serialize_open_allocation(
 
     cancelled = cancelling.result()
     assert cancelled.status == StoreOrderStatus.CANCELLED
-    assert cancelled.payment_status == StorePaymentStatus.REFUND_REQUIRED
+    assert cancelled.payment_status == StorePaymentStatus.UNCONFIRMED
     assert cancelled.actions.filter(action="cancel").count() == 1
     assert sorted(allocation.movements.values_list("kind", "quantity")) == [
         ("restock", 2),
@@ -219,9 +217,9 @@ def test_source_transition_and_manual_restock_keep_original_batch_scope(
     "remove_first", [True, False], ids=["product-lock-first", "delivery-write-first"]
 )
 def test_remove_and_delivery_use_only_committed_terminal_state(
-    paid_order, active_user, remove_first
+    approved_order, active_user, remove_first
 ):
-    allocation = paid_order.lines.get().stock_allocations.get()
+    allocation = approved_order.lines.get().stock_allocations.get()
     source = allocation.batch.farm_product
     paused, completed = Event(), Event()
 
@@ -230,7 +228,7 @@ def test_remove_and_delivery_use_only_committed_terminal_state(
 
     def deliver():
         return deliver_store_order(
-            order_id=paid_order.pk, actor=active_user, idempotency_key=uuid.uuid4()
+            order_id=approved_order.pk, actor=active_user, idempotency_key=uuid.uuid4()
         )
 
     def run(operation, *, first):
@@ -273,7 +271,7 @@ def test_remove_and_delivery_use_only_committed_terminal_state(
             with pytest.raises(lifecycle.FarmConflict, match="^farm_product_has_open_allocations$"):
                 removing.result(timeout=25)
     assert_source_state(source, removed=remove_first, version=2 if remove_first else 1)
-    assert paid_order.actions.filter(action="deliver").count() == 1
+    assert approved_order.actions.filter(action="deliver").count() == 1
     assert list(allocation.movements.values_list("kind", "quantity")) == [("sale", 2)]
 
 

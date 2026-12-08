@@ -321,7 +321,7 @@ def test_bulk_remove_preserves_assigned_then_allocated_stock(
         assert blocker["shortfall_units"] == 2
     else:
         assert blocker["orders"] == [{"id": str(order.pk), "reference_code": order.reference_code}]
-    assert approval.result().status == StoreOrderStatus.PAYMENT_PENDING
+    assert approval.result().status == StoreOrderStatus.PENDING_DELIVERY
     assert line.stock_reservations.get().released_at is not None
     allocation = line.stock_allocations.get()
     assert (allocation.batch_id, allocation.quantity) == (batch.pk, 2)

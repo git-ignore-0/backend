@@ -13,7 +13,9 @@ from commerce.models import (
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     ProductStatus,
     StoreOrderInitialStatus,
+    StoreOrderStatus,
     StorePaymentMethod,
+    StorePaymentStatus,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
@@ -29,7 +31,6 @@ RECORDED_ORDER_ONLY_FIELDS = (
     "initial_status",
     "placed_at",
     "delivered_at",
-    "payment_method",
     "admin_note",
 )
 
@@ -448,7 +449,6 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
     )
     placed_at = serializers.DateTimeField(required=False, default_timezone=VIETNAM)
     delivered_at = serializers.DateTimeField(required=False, default_timezone=VIETNAM)
-    payment_method = serializers.ChoiceField(choices=StorePaymentMethod.choices, required=False)
     admin_note = serializers.CharField(
         max_length=2000, allow_blank=True, required=False, trim_whitespace=True
     )
@@ -493,13 +493,11 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
                 raise serializers.ValidationError(missing)
             extra = {
                 field: "Allowed for delivered orders only."
-                for field in ("delivered_at", "payment_method")
+                for field in ("delivered_at",)
                 if field in attrs
             }
             if extra:
                 raise serializers.ValidationError(extra)
-        if delivered:
-            attrs.setdefault("payment_method", StorePaymentMethod.BANK_TRANSFER)
         attrs.setdefault("admin_note", "")
         return attrs
 
@@ -569,19 +567,6 @@ class StoreOrderShareSerializer(StrictSerializer):
 
 class StoreOrderCancelAccessSerializer(StoreOrderAccessSerializer):
     idempotency_key = serializers.UUIDField()
-    request_refund = serializers.BooleanField(default=False)
-
-    def validate(self, attrs):
-        if (
-            "request_refund" in self.initial_data
-            and type(self.initial_data["request_refund"]) is not bool
-        ):
-            raise serializers.ValidationError({"request_refund": "Must be a JSON boolean."})
-        return attrs
-
-
-class StoreRefundRequestAccessSerializer(StoreOrderAccessSerializer):
-    idempotency_key = serializers.UUIDField()
 
 
 class StoreAllocationSerializer(StrictSerializer):
@@ -623,18 +608,11 @@ class StoreOrderQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=50, default=20)
     status = serializers.ChoiceField(
-        choices=[
-            "payment_pending",
-            "pending_review",
-            "payment_review",
-            "pending_delivery",
-            "delivered",
-            "cancelled",
-        ],
+        choices=StoreOrderStatus.values,
         required=False,
     )
     payment_status = serializers.ChoiceField(
-        choices=["not_required", "unconfirmed", "received", "refund_required", "refunded"],
+        choices=StorePaymentStatus.values,
         required=False,
     )
     search = serializers.CharField(max_length=200, allow_blank=True, default="")
@@ -671,24 +649,13 @@ class StoreActionSerializer(StrictSerializer):
 
 class StoreCancelSerializer(StoreActionSerializer):
     reason = serializers.CharField(max_length=1000, trim_whitespace=True)
-    reconciliation_note = serializers.CharField(
-        max_length=2000, allow_blank=True, required=False, trim_whitespace=True
-    )
-
-
-class StoreRefundRequestCloseSerializer(StoreActionSerializer):
-    reason = serializers.CharField(max_length=1000, trim_whitespace=True)
 
 
 class StoreRecordPaymentSerializer(StoreActionSerializer):
+    payment_method = serializers.ChoiceField(choices=StorePaymentMethod.choices)
     note = serializers.CharField(
         max_length=2000, allow_blank=True, default="", trim_whitespace=True
     )
-
-
-class StoreRefundSerializer(StoreActionSerializer):
-    amount_vnd = serializers.IntegerField(min_value=1, max_value=MAX_POSITIVE_BIG_INTEGER)
-    note = serializers.CharField(max_length=2000, trim_whitespace=True)
 
 
 class StoreRestockAllocationSerializer(StrictSerializer):

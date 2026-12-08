@@ -53,7 +53,7 @@ def evaluate_store_referral_reward(*, order_id):
     # Re-lock for safe direct calls; commerce already owns this lock.
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
     if (
-        order.status != StoreOrderStatus.DELIVERED
+        order.status != StoreOrderStatus.COMPLETED
         or order.payment_status != StorePaymentStatus.RECEIVED
         or order.delivered_at is None
         or order.payment_received_at is None

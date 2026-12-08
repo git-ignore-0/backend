@@ -200,19 +200,12 @@ def test_stock_history_marks_deleted_orders_and_deletion_returns(
 def test_shared_link_of_a_deleted_order_is_not_found(admin, store_product, payment_settings):
     from tests.test_store_order_share import LOOKUP, share, use_share
 
-    order = recorded(admin, store_product, status="payment_pending")
+    order = recorded(admin, store_product)
     token = share(admin, str(order.pk))
     assert use_share(LOOKUP, token).status_code == 200
     assert delete(admin, order).status_code == 200
     response = use_share(LOOKUP, token)
     assert (response.status_code, error_code(response)) == (404, "store_order_not_found")
-
-
-def test_delete_payment_pending_returns_stock(admin, store_product, payment_settings):
-    order = recorded(admin, store_product, status="payment_pending")
-    assert delete(admin, order).status_code == 200
-    (restock,) = moves(order, "restock")
-    assert (restock.quantity, restock.cause) == (3, "order_deleted")
 
 
 def test_blockers_name_a_shown_order_first_and_flag_a_deleted_one(
@@ -383,7 +376,7 @@ def test_shared_link_racing_a_deletion_is_not_found(admin, store_product, paymen
     from commerce import store_views
     from tests.test_store_order_share import LOOKUP, share, use_share
 
-    order = recorded(admin, store_product, status="payment_pending")
+    order = recorded(admin, store_product)
     token = share(admin, str(order.pk))
     real = store_views.expire_order_if_needed
 
@@ -409,7 +402,7 @@ def test_guest_lookup_cookie_of_a_deleted_order_is_not_found(
 
     from commerce.models import StoreGuestLookupSession
 
-    order = recorded(admin, store_product, status="payment_pending")
+    order = recorded(admin, store_product)
     StoreGuestLookupSession.objects.create(
         order=order,
         token_hash=hashlib.sha256(b"cookie").hexdigest(),
@@ -428,10 +421,18 @@ def test_guest_lookup_cookie_of_a_deleted_order_is_not_found(
 def test_order_list_drops_an_overdue_order_deleted_while_reading(
     admin, store_product, payment_settings, monkeypatch, raises
 ):
+    from rest_framework.test import APIClient
+
     from commerce import store_views
 
-    order = recorded(admin, store_product, status="payment_pending")
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
+    # Only an order still waiting for review has a deadline.
+    created = APIClient().post(
+        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
+    )
+    assert created.status_code == 201, created.data
+    StoreOrder.objects.filter(pk=created.data["data"]["id"]).update(
+        expires_at=timezone.now() - timedelta(minutes=1)
+    )
     real = store_views.expire_order_if_needed
 
     def delete_meanwhile(order_id, **kwargs):

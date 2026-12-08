@@ -164,8 +164,12 @@ def test_migration_converts_vietnam_day_and_keeps_order_snapshot(
     from django.db import connection
     from django.db.migrations.executor import MigrationExecutor
 
+    from tests.store_order_migrations import (
+        migrate_before_payment_after_delivery,
+        migrate_to_latest,
+    )
+
     executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
     old_target = [
         ("memberships", "0037_csaround_companion_delivery_cutoff_and_more"),
         ("commerce", "0009_storeorder_delivery_date_and_more"),
@@ -198,15 +202,14 @@ def test_migration_converts_vietnam_day_and_keeps_order_snapshot(
             total_vnd=0,
             shipping_benefit_snapshot=snapshot,
         )
-        MigrationExecutor(connection).migrate(latest)
+        apps = migrate_before_payment_after_delivery(connection)
         row = CSARound.objects.get(pk=old.pk)
         assert row.delivery_date == expected
-        from commerce.models import StoreOrder
-
+        StoreOrder = apps.get_model("commerce", "StoreOrder")
         assert StoreOrder.objects.get(pk=order.pk).shipping_benefit_snapshot == snapshot
         assert StoreOrder.objects.get(pk=order.pk).delivery_date is None
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)
 
 
 @pytest.mark.django_db(transaction=True)

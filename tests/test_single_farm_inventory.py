@@ -275,8 +275,11 @@ def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
         legacy_selection,
         legacy_store_history,
     )
+    from tests.store_order_migrations import (
+        migrate_before_payment_after_delivery,
+        migrate_to_latest,
+    )
 
-    latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     legacy = [
         ("commerce", "0016_product_version"),
         ("memberships", "0044_csa_schedule_versions"),
@@ -300,8 +303,8 @@ def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
         old_holds = apps.get_model("commerce", "StoreStockReservation")
         assert old_holds.objects.get(pk=hold.pk).quantity == 3
 
-        MigrationExecutor(connection).migrate(latest)
-        restored = StoreStockReservation.objects.get(pk=hold.pk)
+        current = migrate_before_payment_after_delivery(connection)
+        restored = current.get_model("commerce", "StoreStockReservation").objects.get(pk=hold.pk)
         assert restored.farm_id is None
         assert restored.quantity == hold.quantity
         assert restored.released_at == hold.released_at
@@ -314,7 +317,7 @@ def test_nullable_farm_migrations_preserve_legacy_store_and_csa_rows(
 
         assert Membership.objects.get(pk=membership.pk).user_id == active_user.pk
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)
 
 
 def test_checkout_keeps_the_quantity_ceiling_separate_from_farm_capacity(

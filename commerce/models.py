@@ -247,11 +247,11 @@ class ProductTranslation(models.Model):
 
 
 class StoreOrderStatus(models.TextChoices):
-    PAYMENT_PENDING = "payment_pending", "Payment pending"
     PENDING_REVIEW = "pending_review", "Pending review"
-    PAYMENT_REVIEW = "payment_review", "Payment review"
     PENDING_DELIVERY = "pending_delivery", "Pending delivery"
+    # Delivered and waiting for the Admin to confirm the payment collected on delivery.
     DELIVERED = "delivered", "Delivered"
+    COMPLETED = "completed", "Completed"
     CANCELLED = "cancelled", "Cancelled"
 
 
@@ -259,14 +259,11 @@ class StorePaymentStatus(models.TextChoices):
     NOT_REQUIRED = "not_required", "Not required"
     UNCONFIRMED = "unconfirmed", "Unconfirmed"
     RECEIVED = "received", "Received"
-    REFUND_REQUIRED = "refund_required", "Refund required"
-    REFUNDED = "refunded", "Refunded"
 
 
 class StoreOrderInitialStatus(models.TextChoices):
     """Where an Admin-recorded order starts; later transitions follow the usual lifecycle."""
 
-    PAYMENT_PENDING = "payment_pending", "Payment pending"
     PENDING_DELIVERY = "pending_delivery", "Pending delivery"
     DELIVERED = "delivered", "Delivered"
 
@@ -320,8 +317,6 @@ def store_order_reference(rows, prefix):
 
 
 class StoreOrder(models.Model):
-    # Historical and CSA-native orders retain their original transitions/deadlines.
-    workflow_version = models.PositiveSmallIntegerField(default=1, editable=False)
     referral_rewards_eligible = models.BooleanField(default=False, editable=False)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     reference_code = models.CharField(max_length=24, unique=True, editable=False)
@@ -345,11 +340,9 @@ class StoreOrder(models.Model):
     admin_initial_status = models.CharField(
         max_length=20, blank=True, choices=StoreOrderInitialStatus.choices, editable=False
     )
+    # Chosen when the Admin confirms the payment collected on delivery.
     payment_method = models.CharField(
-        max_length=20,
-        choices=StorePaymentMethod.choices,
-        default=StorePaymentMethod.BANK_TRANSFER,
-        editable=False,
+        max_length=20, blank=True, choices=StorePaymentMethod.choices, editable=False
     )
     admin_note = models.CharField(max_length=2000, blank=True, editable=False)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
@@ -361,7 +354,7 @@ class StoreOrder(models.Model):
     status = models.CharField(
         max_length=20,
         choices=StoreOrderStatus.choices,
-        default=StoreOrderStatus.PAYMENT_PENDING,
+        default=StoreOrderStatus.PENDING_REVIEW,
     )
     payment_status = models.CharField(
         max_length=20,
@@ -388,15 +381,7 @@ class StoreOrder(models.Model):
     guest_access_token_hash = models.CharField(max_length=64, blank=True, editable=False)
     share_token = models.CharField(max_length=64, unique=True, null=True, editable=False)
     expires_at = models.DateTimeField(null=True, blank=True)
-    transfer_reported_at = models.DateTimeField(null=True, blank=True)
     payment_received_at = models.DateTimeField(null=True, blank=True)
-    transfer_reported_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        null=True,
-        blank=True,
-        related_name="store_transfers_reported",
-        on_delete=models.SET_NULL,
-    )
     payment_received_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -404,23 +389,6 @@ class StoreOrder(models.Model):
         related_name="store_payments_received",
         on_delete=models.SET_NULL,
     )
-    refund_requested_at = models.DateTimeField(null=True, blank=True)
-    refund_requested_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        null=True,
-        blank=True,
-        related_name="store_refunds_requested",
-        on_delete=models.SET_NULL,
-    )
-    refund_request_closed_at = models.DateTimeField(null=True, blank=True)
-    refund_request_closed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        null=True,
-        blank=True,
-        related_name="store_refund_requests_closed",
-        on_delete=models.SET_NULL,
-    )
-    refund_request_closed_reason = models.TextField(blank=True)
     approved_at = models.DateTimeField(null=True, blank=True)
     approved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -447,16 +415,6 @@ class StoreOrder(models.Model):
     )
     cancellation_reason = models.TextField(blank=True)
     reconciliation_note = models.TextField(blank=True)
-    refunded_at = models.DateTimeField(null=True, blank=True)
-    refunded_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        null=True,
-        blank=True,
-        related_name="store_orders_refunded",
-        on_delete=models.SET_NULL,
-    )
-    refund_amount_vnd = models.PositiveBigIntegerField(null=True, blank=True)
-    refund_note = models.TextField(blank=True)
     # Soft deletion of an Admin-created order: hidden everywhere, kept for stock history.
     deleted_at = models.DateTimeField(null=True, blank=True, editable=False)
     deleted_by = models.ForeignKey(
@@ -488,7 +446,7 @@ class StoreOrder(models.Model):
                 condition=Q(is_historical=False)
                 | Q(
                     admin_creation_receipt__isnull=False,
-                    status=StoreOrderStatus.DELIVERED,
+                    status__in=[StoreOrderStatus.DELIVERED, StoreOrderStatus.COMPLETED],
                     delivery_date__isnull=False,
                     expires_at__isnull=True,
                 ),
@@ -499,8 +457,28 @@ class StoreOrder(models.Model):
                 name="store_order_initial_status_valid",
             ),
             models.CheckConstraint(
-                condition=Q(payment_method__in=StorePaymentMethod.values),
+                condition=Q(payment_method__in=["", *StorePaymentMethod.values]),
                 name="store_order_payment_method_valid",
+            ),
+            models.CheckConstraint(
+                # A method is recorded exactly when the payment is received.
+                condition=(
+                    Q(payment_status=StorePaymentStatus.RECEIVED, payment_received_at__isnull=False)
+                    & ~Q(payment_method="")
+                )
+                | (~Q(payment_status=StorePaymentStatus.RECEIVED) & Q(payment_method="")),
+                name="store_order_payment_method_when_received",
+            ),
+            models.CheckConstraint(
+                # Completed means nothing is left to collect.
+                condition=~Q(status=StoreOrderStatus.COMPLETED)
+                | Q(
+                    payment_status__in=[
+                        StorePaymentStatus.RECEIVED,
+                        StorePaymentStatus.NOT_REQUIRED,
+                    ]
+                ),
+                name="store_order_completed_settled",
             ),
             models.CheckConstraint(
                 # Transfer details (bank snapshot, reference code) belong to bank transfers.
@@ -555,16 +533,6 @@ class StoreOrder(models.Model):
         return self.is_historical or (
             self.admin_initial_status == StoreOrderInitialStatus.DELIVERED
         )
-
-    @property
-    def refund_status(self):
-        if self.payment_status == StorePaymentStatus.REFUNDED:
-            return "refunded"
-        if self.payment_status == StorePaymentStatus.REFUND_REQUIRED or (
-            self.refund_requested_at is not None and self.refund_request_closed_at is None
-        ):
-            return "pending"
-        return None
 
 
 class StoreOrderLine(models.Model):

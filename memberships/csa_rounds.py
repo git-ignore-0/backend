@@ -11,7 +11,7 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
-from commerce.inventory import inventory_capacity
+from commerce.inventory import WAITING_STATES, inventory_capacity
 from commerce.models import Product, StoreOrder, StoreOrderLine
 from commerce.public_catalog import _public_product_filter
 from commerce.sale_quantity import SaleMode
@@ -565,7 +565,7 @@ def _quota_candidates(membership, selection, group_ids, *, lock=True):
             cycle_quota_id__in=extra_ids,
             released_at__isnull=True,
             consumed_at__isnull=True,
-            line__order__status__in=["payment_pending", "pending_review", "payment_review"],
+            line__order__status__in=WAITING_STATES,
             line__order__expires_at__gt=timezone.now(),
         )
         .values("cycle_quota_id")
@@ -841,7 +841,6 @@ def _write_order(selection):
             reference_code=_reference_code(),
             locale=selection.locale,
             status="pending_review",
-            workflow_version=1,
             payment_status="not_required",
             subtotal_vnd=0,
             shipping_fee_vnd=0,

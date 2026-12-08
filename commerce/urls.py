@@ -15,16 +15,8 @@ urlpatterns = [
     path("public/store-quotes", store_views.PublicStoreQuoteView.as_view()),
     path("public/store-checkouts", store_views.PublicStoreCheckoutView.as_view()),
     path(
-        "public/store-orders/<uuid:order_id>/report-transfer",
-        store_views.PublicStoreTransferReportView.as_view(),
-    ),
-    path(
         "public/store-orders/<uuid:order_id>/cancel",
         store_views.PublicStoreOrderCancelView.as_view(),
-    ),
-    path(
-        "public/store-orders/<uuid:order_id>/request-refund",
-        store_views.PublicStoreRefundRequestView.as_view(),
     ),
     path(
         "public/store-orders/<uuid:order_id>",
@@ -36,10 +28,6 @@ urlpatterns = [
         store_views.PublicStoreOrderLookupCurrentView.as_view(),
     ),
     path("public/store-order-shares/lookup", store_views.PublicStoreOrderShareView.as_view()),
-    path(
-        "public/store-order-shares/report-transfer",
-        store_views.PublicStoreOrderShareView.as_view(report_transfer=True),
-    ),
     path(
         "store-orders/<uuid:order_id>/buy-again",
         store_views.SelfStoreBuyAgainView.as_view(),
@@ -73,14 +61,6 @@ urlpatterns = [
     path(
         "admin/store-orders/<uuid:order_id>/record-payment",
         store_views.AdminStoreOrderRecordPaymentView.as_view(),
-    ),
-    path(
-        "admin/store-orders/<uuid:order_id>/refund",
-        store_views.AdminStoreOrderRefundView.as_view(),
-    ),
-    path(
-        "admin/store-orders/<uuid:order_id>/close-refund-request",
-        store_views.AdminStoreRefundRequestCloseView.as_view(),
     ),
     path(
         "admin/store-orders/<uuid:order_id>/deliver",

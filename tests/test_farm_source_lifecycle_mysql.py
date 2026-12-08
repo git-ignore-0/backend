@@ -143,7 +143,7 @@ def test_remove_and_approval_protect_assigned_then_allocated_source(
     with pytest.raises(lifecycle.FarmConflict, match=f"^{expected_error}$"):
         removing.result()
     assert approving.result().pk == order.pk
-    assert order.status == StoreOrderStatus.PAYMENT_PENDING
+    assert order.status == StoreOrderStatus.PENDING_DELIVERY
     assert reservation.released_at is not None
     allocation = line.stock_allocations.get()
     assert (allocation.batch_id, allocation.quantity) == (batch.pk, 2)

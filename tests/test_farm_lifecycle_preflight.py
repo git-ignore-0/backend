@@ -56,9 +56,7 @@ def test_preflight_accepts_historical_terminal_allocation_and_zero_weekly_archiv
         idempotency_key=uuid.uuid4(),
         allocations=[_allocation(order, batch)],
     )
-    StoreOrder.objects.filter(pk=order.pk).update(
-        status="cancelled", workflow_version=1, expires_at=None
-    )
+    StoreOrder.objects.filter(pk=order.pk).update(status="cancelled", expires_at=None)
     FarmProduct.objects.filter(pk=batch.farm_product_id).update(
         is_active=False, removed_at=timezone.now()
     )

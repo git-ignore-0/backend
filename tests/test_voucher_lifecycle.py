@@ -13,8 +13,6 @@ from commerce.store_orders import (
     create_store_checkout,
     expire_order_if_needed,
     preview_store_voucher,
-    record_store_payment,
-    refund_store_order,
 )
 from identity.models import AccountStatus, User
 from memberships.coupons import CouponError
@@ -89,7 +87,7 @@ def test_csa_releases_once_and_allows_same_uuid_in_store(context, active_user, c
     assert CouponUsage.objects.count() == 2
 
 
-@pytest.mark.parametrize("transition", ["expiry", "cancel_refund"])
+@pytest.mark.parametrize("transition", ["expiry", "cancel"])
 def test_store_releases_and_allows_same_uuid_in_csa(context, active_user, catalog, transition):
     client, voucher, _ = context
     quote = preview(context)
@@ -109,27 +107,9 @@ def test_store_releases_and_allows_same_uuid_in_csa(context, active_user, catalo
         from tests.test_store_orders import approve_review_order
 
         approve_review_order({"id": order.pk}, active_user)
-        record_store_payment(order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4())
         key = uuid.uuid4()
         cancel_store_order(order_id=order.pk, actor=active_user, idempotency_key=key, reason="test")
         cancel_store_order(order_id=order.pk, actor=active_user, idempotency_key=key, reason="test")
-        with pytest.raises(Exception, match="store_refund_state_conflict"):
-            refund_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=uuid.uuid4(),
-                amount_vnd=order.subtotal_vnd + order.shipping_fee_vnd,
-                note="wrong before discount",
-            )
-        refund_key = uuid.uuid4()
-        for _ in range(2):
-            refund_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=refund_key,
-                amount_vnd=order.total_vnd,
-                note="paid total",
-            )
     voucher.refresh_from_db()
     assert voucher.used_count == 0
     token = csa_quote(catalog, active_user, voucher)
