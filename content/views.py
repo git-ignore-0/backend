@@ -13,7 +13,6 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from content.models import (
-    ContentAuditLog,
     ExternalLink,
     MediaAsset,
     SiteSettings,
@@ -844,30 +843,3 @@ class AdminTrackerFarmMediaDetailView(APIView):
                 )
             )
         return admin_no_store(Response(status=status.HTTP_204_NO_CONTENT))
-
-
-class AdminDashboardView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def get(self, request):
-        now = timezone.now()
-        return Response(
-            {
-                "data": {
-                    "upcoming": published_queryset().filter(end_at__gt=now).count(),
-                    "drafts": WorkshopRevision.objects.filter(is_draft=True).count(),
-                    "incomplete_translations": WorkshopTranslation.objects.filter(
-                        revision__is_draft=True, is_ready=False
-                    ).count(),
-                    "recent_activity": [
-                        {
-                            "action": item.action,
-                            "entity_type": item.entity_type,
-                            "entity_id": item.entity_id,
-                            "created_at": item.created_at.isoformat(),
-                        }
-                        for item in ContentAuditLog.objects.all()[:10]
-                    ],
-                }
-            }
-        )

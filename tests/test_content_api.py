@@ -375,14 +375,6 @@ def test_standard_site_link_kind_cannot_be_duplicated(admin_api):
 
 
 @pytest.mark.django_db
-def test_admin_api_requires_group_and_scope(access_token):
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    response = client.get("/api/v1/admin/dashboard")
-    assert response.status_code == 403
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("query", ["page=abc", "page_size=none", "page=0", "page_size=51"])
 def test_public_workshop_pagination_rejects_invalid_values(client, query):
     response = client.get(f"/api/v1/public/workshops?{query}")
