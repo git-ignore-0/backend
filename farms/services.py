@@ -661,13 +661,7 @@ def farm_product_removal_blocker(source, *, now=None, contract_version=1):
     decision_at = now or timezone.now()
     orders = list(
         StoreStockAllocation.objects.filter(batch__farm_product=source)
-        .exclude(
-            line__order__status__in=[
-                StoreOrderStatus.DELIVERED,
-                StoreOrderStatus.COMPLETED,
-                StoreOrderStatus.CANCELLED,
-            ]
-        )
+        .exclude(line__order__status__in=[StoreOrderStatus.COMPLETED, StoreOrderStatus.CANCELLED])
         .order_by("line__order__reference_code", "line__order_id")
         .values_list("line__order_id", "line__order__reference_code")
         .distinct()[:4]

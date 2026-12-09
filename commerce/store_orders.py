@@ -1110,6 +1110,20 @@ def cancel_pending_store_order(
     verify_order_access(
         order, user=user, guest_token=guest_token, contract_version=contract_version
     )
+    return _buyer_cancel(order, user, idempotency_key)
+
+
+@transaction.atomic
+def cancel_looked_up_store_order(*, order_id, idempotency_key, contract_version=None):
+    """Cancel a guest order the caller already proved with its reference code and phone."""
+    order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    if order.buyer_user_id:
+        raise StoreOrderError("store_order_not_found")
+    require_order_contract(order, contract_version)
+    return _buyer_cancel(order, None, idempotency_key)
+
+
+def _buyer_cancel(order, user, idempotency_key):
     fingerprint = request_fingerprint({})
     if _action_replay(order, "buyer_cancel", idempotency_key, fingerprint):
         return order
@@ -1150,10 +1164,6 @@ def _batch_allocation_plan(line, batch_quantities):
         if not needed:
             return allocations
     return []
-
-
-def allocation_suggestion(order):
-    return source_inventory(order)["suggestion"]
 
 
 def source_inventory(order, *, lines=None):
@@ -1494,6 +1504,7 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
     _lock_order_products(order)
     _lock_checkout_identity(actor)
     _lock_order_memberships(order)
+    _require_current_admin(actor)
     _require_action(order, "prepare")
     order_lines = {line.pk: line for line in order.lines.select_for_update().all()}
     farms_by_line = _prepared_lines(order_lines, requested)
@@ -1738,6 +1749,7 @@ def cancel_store_order(
     if _action_replay(order, "cancel", idempotency_key, fingerprint):
         return order
     _lock_cancellation_resources(order, actor=actor)
+    _require_current_admin(actor)
     # A delivered order has its goods with the buyer; only its payment is left to confirm.
     _require_action(order, "cancel")
     # The system moves no money: the Admin pays a received payment back and says so.
@@ -1839,6 +1851,7 @@ def record_store_payment(
     completes = order.status == StoreOrderStatus.DELIVERED
     if completes:
         lock_store_referral_referrer(order)
+    _require_current_admin(actor)
     _require_action(order, "record_payment")
     if completes:
         order.status = StoreOrderStatus.COMPLETED
@@ -1891,6 +1904,7 @@ def _status_transition(*, order_id, actor, idempotency_key, contract_version, ac
     fingerprint = request_fingerprint({})
     if _action_replay(order, action, idempotency_key, fingerprint):
         return order
+    _require_current_admin(actor)
     _require_action(order, action)
     apply(order, timezone.now())
     _record_action(order, action, idempotency_key, fingerprint, actor)
@@ -1943,6 +1957,8 @@ def deliver_store_order(*, order_id, actor, idempotency_key, contract_version=No
         completes = delivered_status(order) == StoreOrderStatus.COMPLETED
         if completes:
             lock_store_referral_referrer(order)
+            # Reward order follows completion order, so read the clock under the lock.
+            now = timezone.now()
         CSASelection.objects.filter(order=order).update(state="delivered")
         order.status = delivered_status(order)
         order.delivered_at = now

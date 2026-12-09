@@ -622,6 +622,27 @@ def test_cancelled_quota_of_an_ended_term_reverses_to_expired_ledger_once(
     assert MembershipUsageReversal.objects.count() == 1
 
 
+def test_prepared_quota_given_back_expires_with_the_term(
+    store_product, member, access_token, monkeypatch
+):
+    from memberships.models import MembershipCycleQuota
+    from memberships.services import ensure_due_cycles
+
+    order = member_checkout(member, access_token, store_product, quantity=3)
+    confirm(order, member)
+    prepare(order, member, quantity=1)
+    quota = MembershipCycleQuota.objects.get()
+    assert (quota.remaining_units, quota.expired_units) == (2, 0)
+    membership = quota.cycle.membership
+    now = datetime.combine(membership.end_date, time.min, VIETNAM)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    monkeypatch.setattr(timezone, "localdate", lambda *args, **kwargs: now.date())
+    ensure_due_cycles(membership, as_of=now.date())
+    quota.refresh_from_db()
+    # The 2 points the smaller order gave back are not held by anything, so they expire.
+    assert (quota.remaining_units, quota.expired_units) == (0, 2)
+
+
 def test_csa_round_order_returns_part_of_its_quota_when_prepared(context):
     from memberships import csa_rounds
     from memberships.models import (

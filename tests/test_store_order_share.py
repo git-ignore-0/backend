@@ -9,7 +9,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import StoreGuestLookupSession, StoreOrder
+from commerce.models import StoreGuestLookupSession, StoreOrder, StoreOrderAction
 from memberships import csa_rounds
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as select_csa_products
@@ -26,6 +26,7 @@ from tests.test_weight_store import weight_product as weight_product
 pytestmark = pytest.mark.django_db
 
 LOOKUP = "/api/v1/public/store-order-shares/lookup"
+CANCEL = "/api/v1/public/store-order-lookups/cancel"
 NOT_FOUND = {"errors": [{"code": "store_order_not_found"}]}
 
 
@@ -195,6 +196,46 @@ def test_share_and_phone_lookup_show_the_payment_qr_only_while_money_is_due(
     assert legacy.json()["data"]["payment_qr"] == qr
     assert act(admin, checkout, "record-payment", payment_method="cash").status_code == 200
     assert use_share(LOOKUP, token).json()["data"]["payment_qr"] is None
+
+
+def test_lookup_session_can_cancel_a_waiting_guest_order_once(admin, checkout):
+    client = APIClient()
+    looked = client.post(
+        "/api/v1/public/store-order-lookups",
+        {
+            "reference_code": checkout["reference_code"],
+            "phone_number": checkout["shipping_address"]["phone_number"],
+        },
+        format="json",
+    )
+    assert looked.status_code == 200
+    key = str(uuid4())
+    cancelled = client.post(CANCEL, {"idempotency_key": key}, format="json")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["data"]["status"] == "cancelled"
+    assert cancelled.json()["data"]["cancellation_reason"] == "buyer_cancelled"
+    replay = client.post(CANCEL, {"idempotency_key": key}, format="json")
+    assert replay.status_code == 200
+    assert (
+        StoreOrderAction.objects.filter(order_id=checkout["id"], action="buyer_cancel").count() == 1
+    )
+    assert APIClient().post(CANCEL, {"idempotency_key": key}, format="json").status_code == 404
+
+
+def test_lookup_cancel_is_refused_once_the_order_is_confirmed(admin, checkout):
+    client = APIClient()
+    client.post(
+        "/api/v1/public/store-order-lookups",
+        {
+            "reference_code": checkout["reference_code"],
+            "phone_number": checkout["shipping_address"]["phone_number"],
+        },
+        format="json",
+    )
+    assert act(admin, checkout, "confirm").status_code == 200
+    refused = client.post(CANCEL, {"idempotency_key": str(uuid4())}, format="json")
+    assert refused.status_code == 409
+    assert refused.json()["errors"][0]["code"] == "store_order_state_conflict"
 
 
 def test_share_preserves_weight_contract_and_price_snapshot(

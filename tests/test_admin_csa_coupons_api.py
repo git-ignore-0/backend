@@ -124,6 +124,14 @@ def test_admin_permission_and_crud(admin_client, catalog):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("scope", ["store", "both"])
+def test_new_vouchers_cannot_apply_to_store_orders(admin_client, scope):
+    created = admin_client.post(BASE, payload(application_scope=scope), format="json")
+    assert created.status_code == 400
+    assert created.json()["errors"][0]["code"] == "coupon_invalid_scope"
+
+
+@pytest.mark.django_db
 def test_coupon_admin_requires_website_admin(active_user, access_token):
     access_token.scope = "profile email content:manage"
     access_token.save(update_fields=["scope"])

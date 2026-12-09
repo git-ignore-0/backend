@@ -249,7 +249,7 @@ def test_source_without_stock_is_not_blocked_by_a_shortfall_it_does_not_change(
     assert empty.removed_at is not None
 
 
-@pytest.mark.parametrize("terminal", [StoreOrderStatus.DELIVERED, StoreOrderStatus.CANCELLED])
+@pytest.mark.parametrize("terminal", [StoreOrderStatus.COMPLETED, StoreOrderStatus.CANCELLED])
 def test_open_allocation_blocks_even_with_other_farm_and_terminal_keeps_history(
     store_product, active_user, payment_settings, terminal
 ):
@@ -273,7 +273,21 @@ def test_open_allocation_blocks_even_with_other_farm_and_terminal_keeps_history(
         {"id": str(order.pk), "reference_code": order.reference_code}
     ]
 
-    StoreOrder.objects.filter(pk=order.pk).update(status=terminal)
+    # Delivered but unpaid: the order is not finished, so the source stays.
+    StoreOrder.objects.filter(pk=order.pk).update(status=StoreOrderStatus.DELIVERED)
+    with pytest.raises(services.FarmConflict, match="farm_product_has_open_allocations"):
+        remove_source(**intent(source, active_user))
+
+    settled = (
+        {
+            "payment_status": "received",
+            "payment_method": "cash",
+            "payment_received_at": timezone.now(),
+        }
+        if terminal == StoreOrderStatus.COMPLETED
+        else {}
+    )
+    StoreOrder.objects.filter(pk=order.pk).update(status=terminal, **settled)
     removed = remove_source(**intent(source, active_user))
     assert removed.removed_at is not None
     allocation = StoreStockAllocation.objects.get(line=line, batch=batch)

@@ -51,6 +51,7 @@ from commerce.serializers import (
     StoreCheckoutSerializer,
     StoreDeliveryDateSerializer,
     StoreGuestLookupSerializer,
+    StoreLookupCancelSerializer,
     StoreOrderCancelAccessSerializer,
     StoreOrderQuerySerializer,
     StoreOrderShareSerializer,
@@ -64,6 +65,7 @@ from commerce.store_orders import (
     VIETNAM,
     StoreOrderError,
     allowed_order_actions,
+    cancel_looked_up_store_order,
     cancel_pending_store_order,
     cancel_store_order,
     change_store_delivery_date,
@@ -937,20 +939,52 @@ class PublicStoreOrderLookupView(StoreAPIView):
         return response
 
 
+def _lookup_session(request):
+    token = request.COOKIES.get("nfv_store_lookup", "")
+    return (
+        StoreGuestLookupSession.objects.select_related("order")
+        .filter(
+            token_hash=hashlib.sha256(token.encode()).hexdigest() if token else "",
+            expires_at__gt=timezone.now(),
+            order__deleted_at__isnull=True,
+        )
+        .first()
+    )
+
+
+class PublicStoreOrderLookupCancelView(StoreAPIView):
+    """A guest who looked an order up may cancel it while it is still waiting for review."""
+
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        if error_response := public_store_scope_error(request):
+            return error_response
+        serializer = StoreLookupCancelSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        session = _lookup_session(request)
+        if session is None:
+            return store_error(StoreOrderError("store_order_not_found"))
+        try:
+            order = cancel_looked_up_store_order(
+                order_id=session.order_id,
+                contract_version=commerce_contract(request),
+                idempotency_key=serializer.validated_data["idempotency_key"],
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
+        return public_order_response(order, request)
+
+
 class PublicStoreOrderLookupCurrentView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        token = request.COOKIES.get("nfv_store_lookup", "")
-        session = (
-            StoreGuestLookupSession.objects.select_related("order")
-            .filter(
-                token_hash=hashlib.sha256(token.encode()).hexdigest() if token else "",
-                expires_at__gt=timezone.now(),
-                order__deleted_at__isnull=True,
-            )
-            .first()
-        )
+        session = _lookup_session(request)
         if session is None:
             return store_error(StoreOrderError("store_order_not_found"))
         reconcile_public_order_lookup(session.order, request)

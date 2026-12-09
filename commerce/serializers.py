@@ -507,6 +507,10 @@ class StoreOrderAccessSerializer(StrictSerializer):
     access_token = serializers.CharField(max_length=128, required=False, allow_blank=True)
 
 
+class StoreLookupCancelSerializer(StrictSerializer):
+    idempotency_key = serializers.UUIDField()
+
+
 class StoreOrderShareSerializer(StrictSerializer):
     share_token = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
 

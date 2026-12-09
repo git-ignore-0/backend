@@ -989,6 +989,15 @@ def allocate_historical_farm_batch(source, status, *, restocked=False):
         create_idempotency_key=uuid4(),
         locale="vi",
         status=status,
+        **(
+            {
+                "payment_status": "received",
+                "payment_method": "cash",
+                "payment_received_at": timezone.now(),
+            }
+            if status == StoreOrderStatus.COMPLETED
+            else {}
+        ),
         subtotal_vnd=10000,
         shipping_fee_vnd=0,
         total_vnd=10000,
@@ -1030,7 +1039,7 @@ def allocate_historical_farm_batch(source, status, *, restocked=False):
 @pytest.mark.parametrize(
     "status,restocked",
     [
-        (StoreOrderStatus.DELIVERED, False),
+        (StoreOrderStatus.COMPLETED, False),
         (StoreOrderStatus.CANCELLED, False),
         (StoreOrderStatus.CANCELLED, True),
     ],

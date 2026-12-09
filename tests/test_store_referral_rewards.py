@@ -186,10 +186,20 @@ def test_cancelled_orders_never_earn_points(order_factory, referral_pair, paymen
 @pytest.mark.parametrize("target", [0, 1])
 @pytest.mark.parametrize("status", [AccountStatus.SUSPENDED, AccountStatus.DELETION_REQUESTED])
 def test_inactive_accounts_do_not_earn_points(order_factory, referral_pair, target, status):
+    from django.contrib.auth.models import Group
+
+    from identity.models import User
     from identity.services import transition_account
 
+    admin = User.objects.create_user(
+        email="ops@example.com",
+        name="Ops",
+        password="StrongPassword12",
+        status=AccountStatus.ACTIVE,
+    )
+    admin.groups.add(Group.objects.get_or_create(name="website_admin")[0])
     transition_account(referral_pair[target], status)
-    complete(order_factory(), referral_pair[0])
+    complete(order_factory(), admin)
     assert point_balance(referral_pair[0]) == 0
 
 

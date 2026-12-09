@@ -26,6 +26,10 @@ urlpatterns = [
         "public/store-order-lookups/current",
         store_views.PublicStoreOrderLookupCurrentView.as_view(),
     ),
+    path(
+        "public/store-order-lookups/cancel",
+        store_views.PublicStoreOrderLookupCancelView.as_view(),
+    ),
     path("public/store-order-shares/lookup", store_views.PublicStoreOrderShareView.as_view()),
     path(
         "store-orders/<uuid:order_id>/buy-again",

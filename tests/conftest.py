@@ -105,3 +105,34 @@ def isolated_auth_rate_limits():
     cache.clear()
     yield
     cache.clear()
+
+
+# Store lifecycle services re-check that the acting user is still a website administrator
+# once they hold the order lock. These modules call them directly with ``active_user``.
+SERVICE_ADMIN_MODULES = {
+    "test_store_workflow",
+    "test_store_referral_rewards",
+    "test_csa_rounds",
+    "test_fractional_csa",
+    "test_voucher_lifecycle",
+    "test_single_farm_inventory",
+    "test_farm_lifecycle_approval",
+    "test_farm_source_lifecycle",
+    "test_farm_deletion_locking",
+    "test_farm_lifecycle_locking",
+    "test_farm_source_lifecycle_settlement_mysql",
+    "test_store_orders",
+    "test_csa_single_farm",
+    "test_farm_lifecycle_preflight",
+}
+
+
+@pytest.fixture(autouse=True)
+def service_actor_is_admin(request):
+    if request.module.__name__.rsplit(".", 1)[-1] in SERVICE_ADMIN_MODULES:
+        if "active_user" in request.fixturenames:
+            from django.contrib.auth.models import Group
+
+            request.getfixturevalue("active_user").groups.add(
+                Group.objects.get_or_create(name="website_admin")[0]
+            )
