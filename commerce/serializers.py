@@ -12,6 +12,7 @@ from commerce.models import (
     STORE_CHECKOUT_MAX_QUANTITY,
     ProductStatus,
     StoreOrderInitialStatus,
+    StoreOrderSource,
     StoreOrderStatus,
     StorePaymentMethod,
     StorePaymentStatus,
@@ -557,7 +558,9 @@ class StoreOrderQuerySerializer(StrictSerializer):
 
 class AdminStoreOrderQuerySerializer(StoreOrderQuerySerializer):
     user_id = serializers.UUIDField(required=False)
-    created_by = serializers.ChoiceField(choices=["admin", "customer"], required=False)
+    source = serializers.ChoiceField(choices=StoreOrderSource.values, required=False)
+    # Not delivered yet although the delivery date has passed.
+    overdue = serializers.BooleanField(default=False)
 
     def to_internal_value(self, data):
         if hasattr(data, "getlist"):
@@ -582,6 +585,8 @@ class StoreActionSerializer(StrictSerializer):
 
 class StoreCancelSerializer(StoreActionSerializer):
     reason = serializers.CharField(max_length=1000, trim_whitespace=True)
+    # Required when the payment was already received: the Admin has paid it back.
+    refund_confirmed = serializers.BooleanField(default=False)
 
 
 class StoreRecordPaymentSerializer(StoreActionSerializer):

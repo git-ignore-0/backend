@@ -15,6 +15,17 @@ class BankDirectoryUnavailable(RuntimeError):
     pass
 
 
+def transfer_qr_payload(*, bank_bin, account_number, account_name, amount, content):
+    """The VietQR fields every payment screen needs; CSA adds its display options."""
+    return {
+        "acqId": bank_bin,
+        "accountNo": account_number,
+        "accountName": account_name,
+        "amount": amount,
+        "addInfo": content,
+    }
+
+
 def _normalized_banks(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise BankDirectoryUnavailable("VietQR returned an invalid bank directory")

@@ -126,7 +126,7 @@ def test_changed_contact_requires_fresh_confirmation(
     assert not StoreOrder.objects.exists()
 
 
-def test_list_filters_by_who_created_the_order(admin, buyer, store_product, payment_settings):
+def test_list_filters_by_the_order_source(admin, buyer, store_product, payment_settings):
     created = create_recorded(admin, recorded_body(store_product, quantity=1, buyer=buyer))
 
     def ids(**query):
@@ -134,10 +134,12 @@ def test_list_filters_by_who_created_the_order(admin, buyer, store_product, paym
         assert response.status_code == 200, response.data
         return [item["id"] for item in response.data["data"]]
 
-    assert ids(created_by="admin") == [created["id"]]
-    assert ids(created_by="customer") == []
+    assert ids(source="admin") == [created["id"]]
+    assert ids(source="customer") == []
+    assert ids(source="csa_round") == []
     assert ids() == [created["id"]]
-    assert admin.get(ORDERS, {"created_by": "someone"}).status_code == 400
+    assert admin.get(ORDERS, {"source": "someone"}).status_code == 400
+    assert admin.get(ORDERS, {"created_by": "admin"}).status_code == 400
 
 
 def test_quote_create_and_recovery_require_admin_scope_and_group(
@@ -525,6 +527,19 @@ def recorded_body(product, *, status="preparing", buyer=None, quantity=2, **chan
     return {**body, **changes}
 
 
+def test_delivered_recorded_order_is_completed_by_recording_its_payment(
+    admin, store_product, payment_settings
+):
+    data = create_recorded(admin, recorded_body(store_product, status="delivered"))
+    paid = act(admin, data, "record-payment", payment_method="bank_transfer")
+    assert paid.status_code == 200
+    assert (paid.data["data"]["status"], paid.data["data"]["payment_status"]) == (
+        "completed",
+        "received",
+    )
+    assert paid.data["data"]["payment_qr"] is None
+
+
 @pytest.mark.parametrize("status", ["preparing", "delivered"])
 def test_every_status_requires_a_supported_shipping_area(
     admin, store_product, payment_settings, status
@@ -611,7 +626,6 @@ def test_recorded_creation_by_status(
         assert saved.delivered_at == delivered_at
         assert saved.confirmed_at is None
         assert saved.delivery_date == delivered_at.astimezone(VIETNAM).date()
-        assert (saved.transfer_content, saved.bank_bin_snapshot) == (None, "")
         assert not StoreStockReservation.objects.exists()
         assert data["allowed_actions"] == ["record_payment", "delete"]
     else:
@@ -747,11 +761,7 @@ def test_zero_total_recorded_order_needs_no_payment(admin, store_product, paymen
         "not_required",
         0,
     )
-    assert (saved.payment_method, saved.payment_received_at, saved.transfer_content) == (
-        "",
-        None,
-        None,
-    )
+    assert (saved.payment_method, saved.payment_received_at) == ("", None)
     free["initial_status"] = "delivered"
     free["delivered_at"] = (timezone.now() - timedelta(hours=1)).isoformat()
     del free["delivery_date"], free["lines"][0]["farm_id"]

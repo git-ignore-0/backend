@@ -115,7 +115,6 @@ def test_checkout_waits_for_review_and_keeps_the_ordered_amounts(store_product):
         "unconfirmed",
     )
     assert order.payment_method == ""
-    assert order.transfer_content is None
     assert (order.ordered_subtotal_vnd, order.ordered_total_vnd) == (90_000, 120_000)
     assert (line.ordered_quantity, line.ordered_cash_quantity, line.ordered_quota_quantity) == (
         2,
@@ -147,9 +146,19 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
     assert (prepared.status, prepared.prepared_by) == ("pending_delivery", active_user)
     assert StoreStockMovement.objects.get(kind="sale").quantity == 2
     assert stock(store_product) == 8
+    assert services.allowed_order_actions(prepared, admin=True) == [
+        "start_delivery",
+        "record_payment",
+        "cancel",
+        "change_delivery_date",
+    ]
     shipping = start_delivery(order, active_user)
     assert (shipping.status, shipping.shipping_by) == ("shipping", active_user)
-    assert services.allowed_order_actions(shipping, admin=True) == ["deliver", "cancel"]
+    assert services.allowed_order_actions(shipping, admin=True) == [
+        "deliver",
+        "record_payment",
+        "cancel",
+    ]
     delivered = deliver(order, active_user)
     assert (delivered.status, delivered.payment_status) == ("delivered", "unconfirmed")
     assert services.allowed_order_actions(delivered, admin=True) == ["record_payment"]
@@ -195,22 +204,75 @@ def test_actions_from_the_wrong_status_conflict(store_product, active_user, stat
     assert order.status == status
 
 
-def test_payment_waits_for_delivery_and_is_recorded_once(store_product, active_user):
+def test_payment_waits_for_the_final_totals_and_is_recorded_once(store_product, active_user):
     order, _ = checkout(store_product)
-    for status in ("pending_review", "preparing", "pending_delivery", "shipping"):
+    for status in ("pending_review", "preparing"):
         order = advance(order, active_user, status)
-        with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
+        with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
             record_payment(order, active_user)
-    deliver(order, active_user)
+    order = advance(order, active_user, "delivered")
     key = uuid.uuid4()
     paid = record_payment(order, active_user, key=key)
     replay = record_payment(order, active_user, key=key)
     assert replay.payment_received_at == paid.payment_received_at
     with pytest.raises(services.StoreOrderError, match="store_idempotency_conflict"):
         record_payment(order, active_user, key=key, method="bank_transfer")
-    with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
+    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
         record_payment(order, active_user)
     assert StoreOrderAction.objects.filter(order=order, action="record_payment").count() == 1
+
+
+@pytest.mark.parametrize("paid_at", ["pending_delivery", "shipping"])
+def test_payment_before_delivery_keeps_the_status_and_delivery_completes_the_order(
+    store_product, active_user, paid_at
+):
+    order, _ = checkout(store_product)
+    order = advance(order, active_user, paid_at)
+    paid = record_payment(order, active_user, method="bank_transfer")
+    assert (paid.status, paid.payment_status, paid.payment_method) == (
+        paid_at,
+        "received",
+        "bank_transfer",
+    )
+    assert paid.payment_received_at is not None
+    assert "record_payment" not in services.allowed_order_actions(paid, admin=True)
+    if paid_at == "pending_delivery":
+        paid = start_delivery(paid, active_user)
+    done = deliver(paid, active_user)
+    assert (done.status, done.payment_status) == ("completed", "received")
+
+
+def test_delivery_without_payment_waits_for_it_to_complete(store_product, active_user):
+    order, _ = checkout(store_product)
+    delivered = advance(order, active_user, "delivered")
+    assert (delivered.status, delivered.payment_status) == ("delivered", "unconfirmed")
+    assert record_payment(delivered, active_user).status == "completed"
+
+
+def test_cancelling_a_received_payment_needs_the_refund_confirmation(store_product, active_user):
+    order, _ = checkout(store_product)
+    order = advance(order, active_user, "pending_delivery")
+    paid = record_payment(order, active_user)
+    with pytest.raises(services.StoreOrderError, match="store_refund_confirmation_required"):
+        cancel(paid, active_user)
+    assert StoreOrder.objects.get(pk=order.pk).status == "pending_delivery"
+    cancelled = services.cancel_store_order(
+        order_id=order.pk,
+        actor=active_user,
+        idempotency_key=uuid.uuid4(),
+        reason="Khách đổi ý",
+        refund_confirmed=True,
+    )
+    assert (cancelled.status, cancelled.payment_status) == ("cancelled", "refunded")
+    assert cancelled.payment_method == "cash"
+    assert stock(store_product) == 10
+
+
+def test_cancelling_an_unpaid_order_leaves_the_payment_unconfirmed(store_product, active_user):
+    order, _ = checkout(store_product)
+    order = advance(order, active_user, "shipping")
+    cancelled = cancel(order, active_user)
+    assert (cancelled.status, cancelled.payment_status) == ("cancelled", "unconfirmed")
 
 
 def test_new_actions_replay_their_key_and_reject_a_changed_request(store_product, active_user):
@@ -520,7 +582,7 @@ def test_prepared_to_zero_total_completes_on_delivery(store_product, member, acc
     start_delivery(order, member)
     delivered = deliver(order, member)
     assert (delivered.status, delivered.payment_method) == ("completed", "")
-    with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
+    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
         record_payment(order, member)
 
 
@@ -660,8 +722,7 @@ def test_native_row_lock_races_serialize_transitions_and_ledgers(store_product, 
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(invoke, (0, 1)))
     assert all(
-        not isinstance(outcome, str)
-        or outcome in {"store_order_state_conflict", "store_payment_state_conflict"}
+        not isinstance(outcome, str) or outcome == "store_order_state_conflict"
         for outcome in outcomes
     )
     order.refresh_from_db()

@@ -370,7 +370,7 @@ def legacy_cancel_order(apps, *, order, actor, reason, usage=None):
     order.cancellation_reason = reason
     order.expires_at = None
     if order.payment_status == "received":
-        order.payment_status = "refund_required"
+        order.payment_status = "refunded"
     order.save()
     apps.get_model("commerce", "StoreOrderAction").objects.create(
         order=order,

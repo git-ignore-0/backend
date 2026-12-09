@@ -212,7 +212,17 @@ def test_save_holds_points_and_stock_then_close_creates_order_once(context):
     assert StoreOrder.objects.count() == 1
     assert quota.remaining_units == 2
     assert selected.order.total_vnd == 0
+    assert selected.order.delivery_date == round_.delivery_date
     assert selected.state == "locked"
+
+
+def test_csa_round_order_cannot_lose_its_delivery_date(context):
+    from django.db import IntegrityError, transaction
+
+    save(context)
+    service.process_round(context[3].pk, now=context[3].closes_at)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        StoreOrder.objects.update(delivery_date=None)
 
 
 def test_round_uses_carried_points_from_the_previous_membership(context, monkeypatch):
@@ -425,6 +435,12 @@ def test_order_can_be_allocated_and_delivered_without_double_debit(context, acce
     approved = prepare_over_api(admin, order.pk, key=key)
     assert_admin_action_receipt(approved, order.pk, "prepare", key)
     assert approved.json()["data"]["csa"]["selection"]["id"] == str(selected.pk)
+    assert approved.json()["data"]["delivery_date"] == context[3].delivery_date.isoformat()
+    StoreOrder.objects.filter(pk=order.pk).update(
+        delivery_date=timezone.localdate() - timedelta(days=1)
+    )
+    overdue = admin.get("/api/v1/admin/store-orders", {"overdue": "true"})
+    assert [item["id"] for item in overdue.json()["data"]] == [str(order.pk)]
     assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 2
     assert not selected.stock_holds.exists()
     with pytest.raises(service.CSARoundError):

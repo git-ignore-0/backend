@@ -204,3 +204,74 @@ def test_store_receipt_is_not_available_to_an_authenticated_non_admin(checkout, 
     assert denied.status_code == 403
     assert "meta" not in denied.data
     assert not StoreOrderAction.objects.filter(order_id=checkout["id"]).exists()
+
+
+def test_payment_qr_follows_the_account_and_stops_once_the_money_arrives(
+    checkout, admin, payment_settings
+):
+    url = f"/api/v1/admin/store-orders/{checkout['id']}"
+    assert admin.get(url).data["data"]["payment_qr"] is None
+    assert ship(admin, checkout).status_code == 200
+    qr = admin.get(url).data["data"]["payment_qr"]
+    reference = StoreOrder.objects.get(pk=checkout["id"]).reference_code
+    assert qr["transfer_content"] == reference
+    assert qr["qr_payload"] == {
+        "acqId": "970436",
+        "accountNo": "123456789",
+        "accountName": "NATURAL FARMING VIETNAM",
+        "amount": 120000,
+        "addInfo": reference,
+    }
+    payment_settings.account_number = "987654321"
+    payment_settings.save()
+    assert admin.get(url).data["data"]["payment_qr"]["account_number"] == "987654321"
+    assert act(admin, checkout, "record-payment", payment_method="cash").status_code == 200
+    assert admin.get(url).data["data"]["payment_qr"] is None
+
+
+def test_payment_qr_is_absent_for_an_order_with_nothing_to_pay(checkout, admin, payment_settings):
+    from commerce.store_orders import store_order_payment_qr
+
+    assert ship(admin, checkout).status_code == 200
+    order = StoreOrder.objects.get(pk=checkout["id"])
+    assert store_order_payment_qr(order) is not None
+    order.total_vnd = 0
+    assert store_order_payment_qr(order) is None
+
+
+def test_cancel_after_payment_needs_the_refund_flag_over_the_api(checkout, admin):
+    assert ship(admin, checkout).status_code == 200
+    assert act(admin, checkout, "record-payment", payment_method="cash").status_code == 200
+    refused = act(admin, checkout, "cancel", reason="Khách đổi ý")
+    assert refused.status_code == 409
+    assert refused.data["errors"][0]["code"] == "store_refund_confirmation_required"
+    done = act(admin, checkout, "cancel", reason="Khách đổi ý", refund_confirmed=True)
+    assert done.status_code == 200
+    assert (done.data["data"]["status"], done.data["data"]["payment_status"]) == (
+        "cancelled",
+        "refunded",
+    )
+    assert done.data["data"]["payment_qr"] is None
+
+
+def test_list_filters_the_overdue_orders(checkout, admin):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    orders = "/api/v1/admin/store-orders"
+
+    def ids(**query):
+        return [item["id"] for item in admin.get(orders, query).data["data"]]
+
+    assert ids(overdue="true") == []
+    assert admin.get(f"{orders}/{checkout['id']}").data["data"]["is_overdue"] is False
+    order = StoreOrder.objects.get(pk=checkout["id"])
+    order.delivery_date = timezone.localdate() - timedelta(days=1)
+    order.save(update_fields=["delivery_date"])
+    assert ids(overdue="true") == [checkout["id"]]
+    detail = admin.get(f"{orders}/{checkout['id']}").data["data"]
+    assert detail["is_overdue"] is True
+    assert ids(overdue="false") == [checkout["id"]]
+    assert act(admin, checkout, "cancel", reason="Hết hàng").status_code == 200
+    assert ids(overdue="true") == []

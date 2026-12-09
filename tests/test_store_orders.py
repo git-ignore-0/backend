@@ -207,7 +207,6 @@ def test_guest_checkout_snapshots_price_shipping_and_reserves_stock(
     assert data["shipping_fee_vnd"] == "30000"
     assert data["total_vnd"] == "120000"
     order = StoreOrder.objects.get(pk=data["id"])
-    assert order.transfer_content is None
     assert order.payment_received_at is None
     assert data["server_time"] is not None
     order = StoreOrder.objects.get(pk=data["id"])

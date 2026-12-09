@@ -397,12 +397,12 @@ def test_vietnam_delivery_day_differs_from_utc(companion):
     assert not days[today.isoformat()]
 
 
-def test_old_order_is_readable_with_null_delivery_date(companion):
+def test_csa_round_order_carries_the_round_delivery_date(companion):
     context, selection = companion
     client = member_client(context[0])
     response = client.get(f"/api/v1/store-orders/{selection.order_id}")
     assert response.status_code == 200
-    assert response.data["data"]["delivery_date"] is None
+    assert response.data["data"]["delivery_date"] == selection.round.delivery_date.isoformat()
     assert response.data["data"]["shipping_benefit"] is None
 
 

@@ -263,6 +263,8 @@ class StorePaymentStatus(models.TextChoices):
     NOT_REQUIRED = "not_required", "Not required"
     UNCONFIRMED = "unconfirmed", "Unconfirmed"
     RECEIVED = "received", "Received"
+    # The order was cancelled after the payment arrived and the Admin paid it back.
+    REFUNDED = "refunded", "Refunded"
 
 
 class StoreOrderSource(models.TextChoices):
@@ -382,12 +384,6 @@ class StoreOrder(models.Model):
     delivery_date = models.DateField(null=True, blank=True)
     shipping_benefit_snapshot = models.JSONField(null=True, blank=True, editable=False)
     shipping_discount_reason = models.CharField(max_length=80, blank=True)
-    bank_bin_snapshot = models.CharField(max_length=6, blank=True)
-    bank_name_snapshot = models.CharField(max_length=160, blank=True)
-    account_number_snapshot = models.CharField(max_length=19, blank=True)
-    account_name_snapshot = models.CharField(max_length=160, blank=True)
-    payment_config_version = models.PositiveIntegerField(null=True, blank=True)
-    transfer_content = models.CharField(max_length=80, unique=True, null=True, blank=True)
     guest_access_token_hash = models.CharField(max_length=64, blank=True, editable=False)
     share_token = models.CharField(max_length=64, unique=True, null=True, editable=False)
     payment_received_at = models.DateTimeField(null=True, blank=True)
@@ -487,6 +483,11 @@ class StoreOrder(models.Model):
                 name="store_csa_round_order_free",
             ),
             models.CheckConstraint(
+                # The order keeps a copy of its round's delivery date (see csa_rounds).
+                condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(delivery_date__isnull=False),
+                name="store_csa_round_order_dated",
+            ),
+            models.CheckConstraint(
                 condition=Q(admin_initial_status__in=["", *StoreOrderInitialStatus.values]),
                 name="store_order_initial_status_valid",
             ),
@@ -495,13 +496,32 @@ class StoreOrder(models.Model):
                 name="store_order_payment_method_valid",
             ),
             models.CheckConstraint(
-                # A method is recorded exactly when the payment is received.
+                # A method is recorded exactly when payment was received, even if refunded after.
                 condition=(
-                    Q(payment_status=StorePaymentStatus.RECEIVED, payment_received_at__isnull=False)
+                    Q(
+                        payment_status__in=[
+                            StorePaymentStatus.RECEIVED,
+                            StorePaymentStatus.REFUNDED,
+                        ],
+                        payment_received_at__isnull=False,
+                    )
                     & ~Q(payment_method="")
                 )
-                | (~Q(payment_status=StorePaymentStatus.RECEIVED) & Q(payment_method="")),
+                | (
+                    ~Q(
+                        payment_status__in=[
+                            StorePaymentStatus.RECEIVED,
+                            StorePaymentStatus.REFUNDED,
+                        ]
+                    )
+                    & Q(payment_method="")
+                ),
                 name="store_order_payment_method_when_received",
+            ),
+            models.CheckConstraint(
+                condition=~Q(payment_status=StorePaymentStatus.REFUNDED)
+                | Q(status=StoreOrderStatus.CANCELLED),
+                name="store_order_refunded_cancelled",
             ),
             models.CheckConstraint(
                 # Completed means nothing is left to collect.
@@ -513,12 +533,6 @@ class StoreOrder(models.Model):
                     ]
                 ),
                 name="store_order_completed_settled",
-            ),
-            models.CheckConstraint(
-                # Transfer details (bank snapshot, reference code) belong to bank transfers.
-                condition=Q(transfer_content__isnull=True)
-                | Q(payment_method=StorePaymentMethod.BANK_TRANSFER),
-                name="store_transfer_details_need_bank_transfer",
             ),
             models.CheckConstraint(
                 condition=Q(status__in=StoreOrderStatus.values),

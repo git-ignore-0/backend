@@ -102,6 +102,18 @@ def test_delete_delivered_order_with_stock_returns_it(admin, store_product, paym
     assert (restock.quantity, restock.cause) == (3, "order_deleted")
 
 
+def test_paid_order_cannot_be_deleted(admin, store_product, payment_settings):
+    order = recorded(admin, store_product, status="pending_delivery")
+    assert (
+        act(admin, {"id": str(order.pk)}, "record-payment", payment_method="cash").status_code
+        == 200
+    )
+    order.refresh_from_db()
+    assert order.payment_status == "received"
+    with pytest.raises(StoreOrderError, match="store_order_delete_paid"):
+        delete_store_order(order_id=order.pk, actor=admin_user(), idempotency_key=uuid4())
+
+
 def test_delete_cancelled_order_only_hides_it(admin, store_product, payment_settings):
     order = recorded(admin, store_product)
     assert act(admin, {"id": str(order.pk)}, "cancel", reason="Nhầm").status_code == 200

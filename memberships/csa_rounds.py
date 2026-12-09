@@ -901,6 +901,8 @@ def _write_order(selection):
             total_vnd=0,
             ordered_subtotal_vnd=0,
             ordered_total_vnd=0,
+            # A round with selections cannot change its date, so the order keeps a copy.
+            delivery_date=selection.round.delivery_date,
             shipping_discount_reason="csa_round",
             **selection.address_snapshot,
         )

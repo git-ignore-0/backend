@@ -103,7 +103,12 @@ ORDER_ACTION_STATUSES = {
     "prepare": {StoreOrderStatus.PREPARING},
     "start_delivery": {StoreOrderStatus.PENDING_DELIVERY},
     "deliver": {StoreOrderStatus.SHIPPING},
-    "record_payment": {StoreOrderStatus.DELIVERED},
+    # Payment can arrive as soon as the totals are final, before or after delivery.
+    "record_payment": {
+        StoreOrderStatus.PENDING_DELIVERY,
+        StoreOrderStatus.SHIPPING,
+        StoreOrderStatus.DELIVERED,
+    },
     "cancel": {
         StoreOrderStatus.PENDING_REVIEW,
         StoreOrderStatus.PREPARING,
@@ -116,14 +121,36 @@ ORDER_ACTION_STATUSES = {
         StoreOrderStatus.PENDING_DELIVERY,
     },
     "buyer_cancel": {StoreOrderStatus.PENDING_REVIEW},
+    # Only Admin-created orders; an order that took money keeps its trail.
+    "delete": set(StoreOrderStatus),
 }
 SOURCE_EXCLUDED_ACTIONS = {
-    StoreOrderSource.CUSTOMER: frozenset(),
+    StoreOrderSource.CUSTOMER: frozenset({"delete"}),
     # Admins create these orders and only an Admin cancels them.
     StoreOrderSource.ADMIN: frozenset({"buyer_cancel"}),
     # Members change or cancel in the round; its delivery date is the round's.
-    StoreOrderSource.CSA_ROUND: frozenset({"buyer_cancel", "change_delivery_date"}),
+    StoreOrderSource.CSA_ROUND: frozenset({"buyer_cancel", "change_delivery_date", "delete"}),
 }
+# Money has reached the shop (and maybe gone back): such an order keeps its trail.
+PAID_PAYMENT_STATUSES = frozenset({StorePaymentStatus.RECEIVED, StorePaymentStatus.REFUNDED})
+# Orders whose goods have not reached the buyer; past their delivery date they are late.
+OVERDUE_STATUSES = (
+    StoreOrderStatus.PENDING_REVIEW,
+    StoreOrderStatus.PREPARING,
+    StoreOrderStatus.PENDING_DELIVERY,
+    StoreOrderStatus.SHIPPING,
+)
+
+
+def order_overdue(order, *, today):
+    """Goods not delivered although the delivery date (Vietnam time) has passed."""
+    return (
+        order.delivery_date is not None
+        and order.delivery_date < today
+        and order.status in OVERDUE_STATUSES
+    )
+
+
 ADMIN_ORDER_ACTIONS = (
     "confirm",
     "prepare",
@@ -132,6 +159,7 @@ ADMIN_ORDER_ACTIONS = (
     "record_payment",
     "cancel",
     "change_delivery_date",
+    "delete",
 )
 
 
@@ -140,6 +168,10 @@ def order_action_allowed(order, action):
         return False
     if order.status not in ORDER_ACTION_STATUSES[action]:
         return False
+    if action == "record_payment":
+        return order.payment_status == StorePaymentStatus.UNCONFIRMED
+    if action == "delete":
+        return order.payment_status not in PAID_PAYMENT_STATUSES
     if action == "confirm":
         # A member reselecting has not settled what the order holds yet.
         csa = getattr(order, "csa_selection", None)
@@ -151,10 +183,43 @@ def allowed_order_actions(order, *, admin):
     """What the viewer may do next, so clients never infer it from the status."""
     if not admin:
         return ["cancel"] if order_action_allowed(order, "buyer_cancel") else []
-    actions = [action for action in ADMIN_ORDER_ACTIONS if order_action_allowed(order, action)]
-    if order.source == StoreOrderSource.ADMIN and order.deleted_at is None:
-        actions.append("delete")
-    return actions
+    return [action for action in ADMIN_ORDER_ACTIONS if order_action_allowed(order, action)]
+
+
+def store_order_payment_qr(order):
+    """Where and how to pay while money is still due, from the Admin's payment settings.
+
+    Nothing is stored on the order: a changed account shows on the next read. The
+    transfer content is the order's reference code. None when there is nothing to pay
+    or no account is set up.
+    """
+    if (
+        order.payment_status != StorePaymentStatus.UNCONFIRMED
+        or not order.total_vnd
+        or order.status not in ORDER_ACTION_STATUSES["record_payment"]
+    ):
+        return None
+    from memberships.banks import transfer_qr_payload
+    from memberships.models import MembershipPaymentSettings
+
+    account = MembershipPaymentSettings.objects.filter(pk="default").first()
+    if account is None:
+        return None
+    return {
+        "bank_bin": account.bank_bin,
+        "bank_name": account.bank_name,
+        "account_number": account.account_number,
+        "account_name": account.account_name,
+        "amount_vnd": order.total_vnd,
+        "transfer_content": order.reference_code,
+        "qr_payload": transfer_qr_payload(
+            bank_bin=account.bank_bin,
+            account_number=account.account_number,
+            account_name=account.account_name,
+            amount=order.total_vnd,
+            content=order.reference_code,
+        ),
+    }
 
 
 def _require_action(order, action):
@@ -1058,20 +1123,16 @@ def cancel_pending_store_order(
     return order
 
 
-def _mark_cancelled(order, actor, reason):
+def _mark_cancelled(order, actor, reason, *, refunded=False):
     order.status = StoreOrderStatus.CANCELLED
     order.cancelled_at = timezone.now()
     order.cancelled_by = actor
     order.cancellation_reason = reason
-    order.save(
-        update_fields=[
-            "status",
-            "cancelled_at",
-            "cancelled_by",
-            "cancellation_reason",
-            "updated_at",
-        ]
-    )
+    fields = ["status", "cancelled_at", "cancelled_by", "cancellation_reason", "updated_at"]
+    if refunded:
+        order.payment_status = StorePaymentStatus.REFUNDED
+        fields.append("payment_status")
+    order.save(update_fields=fields)
 
 
 def _batch_available(batch, consumed):
@@ -1665,18 +1726,24 @@ def _cancel_resources(order, actor, reason, *, cause=StoreStockMovementCause.NON
 
 
 @transaction.atomic
-def cancel_store_order(*, order_id, actor, idempotency_key, reason, contract_version=None):
+def cancel_store_order(
+    *, order_id, actor, idempotency_key, reason, refund_confirmed=False, contract_version=None
+):
     reason = reason.strip()
     if not reason:
         raise StoreOrderError("store_cancellation_reason_required")
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
     require_order_contract(order, contract_version)
-    fingerprint = request_fingerprint({"reason": reason})
+    fingerprint = request_fingerprint({"reason": reason, "refund_confirmed": refund_confirmed})
     if _action_replay(order, "cancel", idempotency_key, fingerprint):
         return order
     _lock_cancellation_resources(order, actor=actor)
     # A delivered order has its goods with the buyer; only its payment is left to confirm.
     _require_action(order, "cancel")
+    # The system moves no money: the Admin pays a received payment back and says so.
+    refunded = order.payment_status == StorePaymentStatus.RECEIVED
+    if refunded and not refund_confirmed:
+        raise StoreOrderError("store_refund_confirmation_required")
     from memberships.csa_rounds import _cancel_locked
     from memberships.models import CSASelection
 
@@ -1684,8 +1751,15 @@ def cancel_store_order(*, order_id, actor, idempotency_key, reason, contract_ver
     if csa:
         _cancel_locked(csa, actor, reason)
     _cancel_resources(order, actor, reason)
-    _mark_cancelled(order, actor, reason)
-    _record_action(order, "cancel", idempotency_key, fingerprint, actor, context={"reason": reason})
+    _mark_cancelled(order, actor, reason, refunded=refunded)
+    _record_action(
+        order,
+        "cancel",
+        idempotency_key,
+        fingerprint,
+        actor,
+        context={"reason": reason, "refunded": refunded},
+    )
     return order
 
 
@@ -1726,6 +1800,8 @@ def delete_store_order(*, order_id, actor, idempotency_key, contract_version=Non
     # Points already credited stay in the referrer's ledger; deleting would hide their source.
     if StoreReferralReward.objects.filter(order=order, point_transaction__isnull=False).exists():
         raise StoreOrderError("store_order_delete_rewarded")
+    if order.payment_status in PAID_PAYMENT_STATUSES:
+        raise StoreOrderError("store_order_delete_paid")
     now = timezone.now()
     fields = ["deleted_at", "deleted_by", "updated_at"]
     # An order cancelled earlier already gave its stock back.
@@ -1754,17 +1830,18 @@ def delete_store_order(*, order_id, actor, idempotency_key, contract_version=Non
 def record_store_payment(
     *, order_id, actor, idempotency_key, payment_method, note="", contract_version=None
 ):
-    """Confirm the payment collected on delivery; this completes the order."""
+    """Confirm the money received; a delivered order is then complete."""
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
     require_order_contract(order, contract_version)
     fingerprint = request_fingerprint({"payment_method": payment_method, "note": note.strip()})
     if _action_replay(order, "record_payment", idempotency_key, fingerprint):
         return order
-    lock_store_referral_referrer(order)
-    # Only a delivered order with money to collect waits here; a free one completes on delivery.
-    if not order_action_allowed(order, "record_payment"):
-        raise StoreOrderError("store_payment_state_conflict")
-    order.status = StoreOrderStatus.COMPLETED
+    completes = order.status == StoreOrderStatus.DELIVERED
+    if completes:
+        lock_store_referral_referrer(order)
+    _require_action(order, "record_payment")
+    if completes:
+        order.status = StoreOrderStatus.COMPLETED
     order.payment_status = StorePaymentStatus.RECEIVED
     order.payment_method = payment_method
     order.payment_received_at = timezone.now()
@@ -1793,16 +1870,17 @@ def record_store_payment(
             "amount_vnd": order.total_vnd,
         },
     )
-    evaluate_store_referral_reward(order_id=order.pk)
+    if completes:
+        evaluate_store_referral_reward(order_id=order.pk)
     return order
 
 
 def delivered_status(order):
     """Where delivery leaves an order: completed when nothing is left to collect."""
     return (
-        StoreOrderStatus.COMPLETED
-        if order.payment_status == StorePaymentStatus.NOT_REQUIRED
-        else StoreOrderStatus.DELIVERED
+        StoreOrderStatus.DELIVERED
+        if order.payment_status == StorePaymentStatus.UNCONFIRMED
+        else StoreOrderStatus.COMPLETED
     )
 
 
@@ -1862,11 +1940,17 @@ def deliver_store_order(*, order_id, actor, idempotency_key, contract_version=No
     def apply(order, now):
         from memberships.models import CSASelection
 
+        completes = delivered_status(order) == StoreOrderStatus.COMPLETED
+        if completes:
+            lock_store_referral_referrer(order)
         CSASelection.objects.filter(order=order).update(state="delivered")
         order.status = delivered_status(order)
         order.delivered_at = now
         order.delivered_by = actor
         order.save(update_fields=["status", "delivered_at", "delivered_by", "updated_at"])
+        # Paid before delivery: delivering completes the order and may earn the referral reward.
+        if completes:
+            evaluate_store_referral_reward(order_id=order.pk)
 
     return _status_transition(
         order_id=order_id,

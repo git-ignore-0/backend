@@ -25,7 +25,7 @@ from memberships.admin_coupons import (
     set_admin_coupon_active,
     validate_coupon_configuration,
 )
-from memberships.banks import BankDirectoryUnavailable, get_transfer_banks
+from memberships.banks import BankDirectoryUnavailable, get_transfer_banks, transfer_qr_payload
 from memberships.contract_access import (
     CSAContractAccessError,
     InvalidContractLocale,
@@ -420,11 +420,13 @@ def csa_purchase_payload(item: CSAPurchaseRequest):
         ),
         "expires_at": item.expires_at.isoformat() if item.expires_at else None,
         "qr_payload": {
-            "acqId": item.bank_bin_snapshot,
-            "accountNo": item.account_number_snapshot,
-            "accountName": item.account_name_snapshot,
-            "amount": initial_amount or "",
-            "addInfo": item.transfer_content,
+            **transfer_qr_payload(
+                bank_bin=item.bank_bin_snapshot,
+                account_number=item.account_number_snapshot,
+                account_name=item.account_name_snapshot,
+                amount=initial_amount or "",
+                content=item.transfer_content,
+            ),
             "format": "text",
             "template": "compact2",
         },

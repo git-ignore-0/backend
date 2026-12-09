@@ -24,6 +24,7 @@ from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from identity.locks import lock_user_for_shared_read
 from identity.models import AuditLog, User
 from members.administrative_units import province_exists, ward_choices
+from memberships.banks import transfer_qr_payload
 from memberships.contract_pdfs import (
     CSAContractPDFStorageError,
     delete_contract_documents,
@@ -898,11 +899,13 @@ def csa_payment_quote_payload(quote_token: str, quote: dict) -> dict:
         **_coupon_payment_payload(plan, coupon),
         "terms": quote["terms"],
         "qr_payload": {
-            "acqId": payment["bank_bin"],
-            "accountNo": payment["account_number"],
-            "accountName": payment["account_name"],
-            "amount": initial_amount,
-            "addInfo": payment["transfer_content"],
+            **transfer_qr_payload(
+                bank_bin=payment["bank_bin"],
+                account_number=payment["account_number"],
+                account_name=payment["account_name"],
+                amount=initial_amount,
+                content=payment["transfer_content"],
+            ),
             "format": "text",
             "template": "compact2",
         },

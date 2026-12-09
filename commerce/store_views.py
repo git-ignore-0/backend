@@ -60,6 +60,8 @@ from commerce.serializers import (
     StrictSerializer,
 )
 from commerce.store_orders import (
+    OVERDUE_STATUSES,
+    VIETNAM,
     StoreOrderError,
     allowed_order_actions,
     cancel_pending_store_order,
@@ -71,6 +73,7 @@ from commerce.store_orders import (
     deliver_store_order,
     get_or_create_store_order_share_token,
     get_shared_store_order,
+    order_overdue,
     prepare_store_order,
     preview_store_quote,
     reconcile_csa_order,
@@ -78,6 +81,7 @@ from commerce.store_orders import (
     require_order_contract,
     source_inventory,
     start_store_delivery,
+    store_order_payment_qr,
     verify_order_access,
 )
 from commerce.store_proxy import trusted_store_client_ip
@@ -117,9 +121,10 @@ def store_error(error):
         "store_order_state_conflict",
         "store_order_delete_forbidden",
         "store_order_delete_rewarded",
+        "store_order_delete_paid",
         "store_allocation_stale",
         "store_allocation_incomplete",
-        "store_payment_state_conflict",
+        "store_refund_confirmation_required",
         "store_requote_required",
         "store_membership_frozen",
         "commerce_weight_disabled",
@@ -200,7 +205,10 @@ def _actor(user_id):
     return str(user_id) if user_id else None
 
 
-def order_payload(order, *, guest_token=None, admin=False, admin_list=False, request=None):
+def order_payload(
+    order, *, guest_token=None, admin=False, admin_list=False, with_payment=True, request=None
+):
+    """``with_payment`` is off in lists: only a single order shows where to pay."""
     viewer = getattr(request, "user", None)
     lines = getattr(order, "payload_lines", None)
     if lines is None:
@@ -218,6 +226,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "allowed_actions": allowed_order_actions(order, admin=admin or admin_list),
         "status": order.status,
         "payment_status": order.payment_status,
+        "payment_qr": store_order_payment_qr(order) if with_payment else None,
         "locale": order.locale,
         "lines": [_line_payload(line, request, version=version) for line in lines],
         "shipping_address": {
@@ -231,6 +240,7 @@ def order_payload(order, *, guest_token=None, admin=False, admin_list=False, req
         "ordered_subtotal_vnd": str(order.ordered_subtotal_vnd),
         "shipping_fee_vnd": str(order.shipping_fee_vnd),
         "delivery_date": order.delivery_date.isoformat() if order.delivery_date else None,
+        "is_overdue": order_overdue(order, today=timezone.now().astimezone(VIETNAM).date()),
         "shipping_benefit": order.shipping_benefit_snapshot,
         "shipping_discount_reason": order.shipping_discount_reason or None,
         "total_vnd": str(order.total_vnd),
@@ -497,7 +507,9 @@ class SelfStoreOrderListView(StoreAPIView):
         return no_store(
             Response(
                 {
-                    "data": [order_payload(item, request=request) for item in rows],
+                    "data": [
+                        order_payload(item, request=request, with_payment=False) for item in rows
+                    ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
@@ -593,9 +605,12 @@ class AdminStoreOrderListView(StoreAPIView):
             rows = rows.filter(buyer_user_id=user_id)
         if payment_status := query.validated_data.get("payment_status"):
             rows = rows.filter(payment_status=payment_status)
-        if created_by := query.validated_data.get("created_by"):
-            admin_created = Q(source=StoreOrderSource.ADMIN)
-            rows = rows.filter(admin_created if created_by == "admin" else ~admin_created)
+        if source := query.validated_data.get("source"):
+            rows = rows.filter(source=source)
+        if query.validated_data["overdue"]:
+            rows = rows.filter(
+                delivery_date__lt=now.astimezone(VIETNAM).date(), status__in=OVERDUE_STATUSES
+            )
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)
@@ -627,7 +642,8 @@ class AdminStoreOrderListView(StoreAPIView):
             Response(
                 {
                     "data": [
-                        order_payload(item, admin_list=True, request=request) for item in rows
+                        order_payload(item, admin_list=True, with_payment=False, request=request)
+                        for item in rows
                     ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }

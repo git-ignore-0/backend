@@ -105,7 +105,6 @@ def test_token_is_unique_across_orders_and_bound_to_its_order(admin, checkout):
     source.pk = uuid4()
     source.reference_code = "SO-SHARE-SECOND"
     source.create_idempotency_key = uuid4()
-    source.transfer_content = None
     source.save(force_insert=True)
     first_token = share(admin, checkout["id"])
     second_token = share(admin, source.pk)
@@ -174,6 +173,28 @@ def test_share_lookup_matches_phone_lookup(admin, checkout):
     assert (
         not {"share_token", "guest_access_token", "source_inventory", "creation"} & current.keys()
     )
+
+
+def test_share_and_phone_lookup_show_the_payment_qr_only_while_money_is_due(
+    admin, checkout, payment_settings
+):
+    token = share(admin, checkout["id"])
+    assert use_share(LOOKUP, token).json()["data"]["payment_qr"] is None
+    assert ship(admin, checkout).status_code == 200
+    qr = use_share(LOOKUP, token).json()["data"]["payment_qr"]
+    assert qr["transfer_content"] == checkout["reference_code"]
+    assert qr["amount_vnd"] == int(checkout["total_vnd"])
+    legacy = APIClient().post(
+        "/api/v1/public/store-order-lookups",
+        {
+            "reference_code": checkout["reference_code"],
+            "phone_number": checkout["shipping_address"]["phone_number"],
+        },
+        format="json",
+    )
+    assert legacy.json()["data"]["payment_qr"] == qr
+    assert act(admin, checkout, "record-payment", payment_method="cash").status_code == 200
+    assert use_share(LOOKUP, token).json()["data"]["payment_qr"] is None
 
 
 def test_share_preserves_weight_contract_and_price_snapshot(
