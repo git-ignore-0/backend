@@ -10,14 +10,12 @@ from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.db.models import F, Q, Sum
-from django.db.models.functions import Round
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.views.decorators.debug import sensitive_variables
 
 from commerce.contract import require_weight_contract, sale_configuration_fingerprint
 from commerce.inventory import (
-    WAITING_STATES,
     active_stock_batches,
     effective_store_stock_reservations,
     inventory_capacity,
@@ -84,8 +82,10 @@ from memberships.models import (
 )
 from memberships.services import (
     ensure_due_cycles,
+    expire_ended_quota,
     quota_availability_rows,
-    quota_term_ended,
+    quota_forfeited,
+    return_quota_units,
     sync_membership_status,
 )
 from referrals.store_rewards import (
@@ -955,34 +955,12 @@ def _release_reservations(order, reason):
             .filter(pk__in=quota_ids)
             .order_by("pk")
         }
-        today = timezone.localdate()
-        ended = {}
+        by_membership = defaultdict(list)
         for quota_id in quota_ids:
             quota = quotas[quota_id]
-            membership = quota.cycle.membership
-            if membership.pk not in ended:
-                ended[membership.pk] = quota_term_ended(membership, as_of=today)
-            if ended[membership.pk]:
-                held_elsewhere = (
-                    StoreQuotaReservation.objects.filter(
-                        cycle_quota_id=quota_id,
-                        released_at__isnull=True,
-                        consumed_at__isnull=True,
-                        line__order__status__in=WAITING_STATES,
-                    )
-                    .exclude(line__order=order)
-                    .aggregate(total=Round(Sum("units"), precision=2))["total"]
-                    or 0
-                )
-                from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
-
-                if preserve_expiring_quota(membership):
-                    continue
-                held_elsewhere += reserved_quota([quota_id]).get(quota_id, 0)
-                kept = min(quota.remaining_units, held_elsewhere)
-                quota.expired_units += quota.remaining_units - kept
-                quota.remaining_units = kept
-                quota.save(update_fields=["expired_units", "remaining_units"])
+            by_membership[quota.cycle.membership].append(quota)
+        for membership, rows in by_membership.items():
+            expire_ended_quota(membership, quotas=rows, exclude_order=order)
         StoreQuotaReservation.objects.filter(
             pk__in=[item.pk for item in quota_reservations]
         ).update(released_at=now)
@@ -1613,19 +1591,16 @@ def _reverse_store_quota(order, actor, reason):
         .filter(pk__in=[item.cycle_quota_id for item in allocations])
         .order_by("pk")
     }
-    today = timezone.localdate()
-    ended = {}
+    forfeited = {}
     for allocation in allocations:
-        quota = quotas[allocation.cycle_quota_id]
         membership = allocation.cycle_quota.cycle.membership
-        if membership.pk not in ended:
-            ended[membership.pk] = quota_term_ended(membership, as_of=today)
-        if ended[membership.pk]:
-            quota.expired_units += allocation.units
-            quota.save(update_fields=["expired_units"])
-        else:
-            quota.remaining_units += allocation.units
-            quota.save(update_fields=["remaining_units"])
+        if membership.pk not in forfeited:
+            forfeited[membership.pk] = quota_forfeited(membership)
+        return_quota_units(
+            quotas[allocation.cycle_quota_id],
+            allocation.units,
+            forfeited=forfeited[membership.pk],
+        )
     MembershipUsageReversal.objects.create(order=usage, actor=actor, reason=reason)
     usage.status = UsageOrderStatus.REVERSED
     usage.reversed_at = timezone.now()

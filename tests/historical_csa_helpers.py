@@ -45,7 +45,7 @@ def legacy_membership(apps, *, user, product, monthly_price_vnd=1_000_000):
         csa_quota_group_id=group.pk,
         csa_quota_cost=2,
     )
-    package = model("MembershipPackage").objects.create(name="CSA", quota_policy="expire")
+    package = model("MembershipPackage").objects.create(name="CSA")
     option = model("MembershipPackagePriceOption").objects.create(
         package=package,
         duration_months=1,
@@ -61,7 +61,6 @@ def legacy_membership(apps, *, user, product, monthly_price_vnd=1_000_000):
         monthly_price_vnd_snapshot=monthly_price_vnd,
         total_price_vnd_snapshot=monthly_price_vnd,
         duration_months_snapshot=1,
-        quota_policy_snapshot="expire",
         farmbrite_order_reference=f"HISTORY-{uuid4()}",
         farmbrite_order_reference_key=str(uuid4()),
         start_date=today,

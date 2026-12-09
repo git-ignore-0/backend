@@ -20,7 +20,6 @@ from memberships.models import (
     Membership,
     MembershipPackage,
     MembershipPackagePriceOption,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     AuthAccountInactive,
@@ -64,9 +63,7 @@ def valid_user_quote(active_user, default_supported_shipping_area, monkeypatch):
         account_name="NATURAL FARMING VIETNAM",
         direct_transfer_enabled=True,
     )
-    package = MembershipPackage.objects.create(
-        name="Legacy quote package", quota_policy=QuotaPolicy.ROLLOVER
-    )
+    package = MembershipPackage.objects.create(name="Legacy quote package")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )

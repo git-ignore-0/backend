@@ -679,6 +679,94 @@ def test_csa_round_order_returns_part_of_its_quota_when_prepared(context):
     assert StoreStockMovement.objects.get(kind="restock").quantity == 1
 
 
+def _prepared_csa_order(context):
+    from memberships import csa_rounds
+    from memberships.models import CSASelection
+    from tests.test_csa_rounds import save
+
+    user, _, _, round_, _ = context
+    save(context, quantity=3)
+    csa_rounds.process_round(round_.pk, now=round_.closes_at)
+    order = CSASelection.objects.get().order
+    confirm(order, user)
+    prepare(order, user, quantity=1)
+    return user, order
+
+
+def _at_term_end(monkeypatch, membership):
+    now = datetime.combine(membership.end_date, time.min, VIETNAM)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    monkeypatch.setattr(timezone, "localdate", lambda *args, **kwargs: now.date())
+    return now
+
+
+def test_csa_round_cancel_after_the_term_ends_expires_the_points_it_returns(context, monkeypatch):
+    from memberships.models import MembershipCycleQuota
+    from memberships.services import expire_ended_quota_batch
+
+    user, order = _prepared_csa_order(context)
+    quota = MembershipCycleQuota.objects.get()
+    membership = quota.cycle.membership
+    now = _at_term_end(monkeypatch, membership)
+
+    cancel(order, user)
+    quota.refresh_from_db()
+    # Same rule as a Store order: the point it kept can no longer be spent, so it expires.
+    assert (quota.remaining_units, quota.expired_units) == (3, 1)
+    assert expire_ended_quota_batch(as_of=now.date()) == 1
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (0, 4)
+
+
+def test_csa_round_cancel_inside_an_admin_extension_returns_the_points(context, monkeypatch):
+    from memberships.models import MembershipCycleQuota
+
+    user, order = _prepared_csa_order(context)
+    quota = MembershipCycleQuota.objects.get()
+    membership = quota.cycle.membership
+    membership.extension_end_date = membership.end_date + timedelta(days=5)
+    membership.save(update_fields=["extension_end_date"])
+    _at_term_end(monkeypatch, membership)
+
+    cancel(order, user)
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (4, 0)
+
+
+@pytest.mark.parametrize("through", ["order", "selection"])
+def test_both_csa_cancel_routes_give_back_the_same_before_preparing(context, through):
+    from memberships import csa_rounds
+    from memberships.models import CSASelection, MembershipCycleQuota
+    from tests.test_csa_rounds import save
+
+    user, _, _, round_, _ = context
+    save(context, quantity=3)
+    csa_rounds.process_round(round_.pk, now=round_.closes_at)
+    selection = CSASelection.objects.get()
+    assert MembershipCycleQuota.objects.get().remaining_units == 1
+    if through == "order":
+        cancel(selection.order, user)
+    else:
+        csa_rounds.cancel_selection(selection_id=selection.pk, actor=user, reason="Cancelled")
+    assert MembershipCycleQuota.objects.get().remaining_units == 4
+    selection.refresh_from_db()
+    selection.order.refresh_from_db()
+    assert (selection.state, selection.order.status) == ("cancelled", "cancelled")
+
+
+def test_selection_cancel_is_refused_once_the_order_took_stock(context):
+    from memberships import csa_rounds
+    from memberships.models import CSASelection
+
+    user, order = _prepared_csa_order(context)
+    selection = CSASelection.objects.get()
+    with pytest.raises(csa_rounds.CSARoundError, match="csa_order_already_allocated"):
+        csa_rounds.cancel_selection(selection_id=selection.pk, actor=user, reason="Late")
+    # The order screen is the way to cancel it: it also puts the stock back.
+    cancel(order, user)
+    assert StoreStockMovement.objects.filter(kind="restock").count() == 1
+
+
 def test_csa_round_order_cannot_be_reopened_once_confirmed(context):
     from memberships import csa_rounds
     from memberships.models import CSASelection

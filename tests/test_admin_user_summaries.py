@@ -18,7 +18,6 @@ from memberships.models import (
     Membership,
     MembershipPackage,
     MembershipPackagePriceOption,
-    QuotaPolicy,
 )
 from referrals.models import PointTransaction, Referral, ReferralAccount
 from tests.test_admin_users_api import cms as cms
@@ -38,9 +37,7 @@ def as_of(monkeypatch):
 
 @pytest.fixture
 def member_row(as_of):
-    package = MembershipPackage.objects.create(
-        name="Mutable catalog", quota_policy=QuotaPolicy.ROLLOVER
-    )
+    package = MembershipPackage.objects.create(name="Mutable catalog")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=1, monthly_price_vnd=1000
     )
@@ -57,7 +54,6 @@ def member_row(as_of):
             duration_months_snapshot=1,
             monthly_price_vnd_snapshot=1000,
             total_price_vnd_snapshot=1000,
-            quota_policy_snapshot=package.quota_policy,
             farmbrite_order_reference=reference,
             farmbrite_order_reference_key=reference,
             status=status,

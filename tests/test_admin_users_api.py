@@ -259,7 +259,7 @@ def test_admin_users_filters_csa_membership_history_before_pagination(cms):
     linked = User.objects.create_user(
         "csa-linked@example.com", name="CSA Garden linked", login_phone_number="0912345678"
     )
-    package = MembershipPackage.objects.create(name="Historical", quota_policy="expire")
+    package = MembershipPackage.objects.create(name="Historical")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=1, monthly_price_vnd=100_000
     )
@@ -271,7 +271,6 @@ def test_admin_users_filters_csa_membership_history_before_pagination(cms):
         monthly_price_vnd_snapshot=100_000,
         total_price_vnd_snapshot=100_000,
         duration_months_snapshot=1,
-        quota_policy_snapshot="expire",
         farmbrite_order_reference="HISTORY-INDICATOR",
         farmbrite_order_reference_key="history-indicator",
         start_date="2020-01-01",

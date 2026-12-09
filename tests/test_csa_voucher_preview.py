@@ -18,7 +18,7 @@ URL = "/api/v1/csa-voucher-preview"
 
 @pytest.fixture
 def preview_data():
-    package = MembershipPackage.objects.create(name="CSA", quota_policy="expire")
+    package = MembershipPackage.objects.create(name="CSA")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
@@ -130,7 +130,7 @@ def test_preview_rejects_percentage_rounded_to_zero(client, preview_data):
     coupon.discount_type = "percent"
     coupon.discount_value = Decimal("0.01")
     coupon.save()
-    package = MembershipPackage.objects.create(name="Small", quota_policy="expire")
+    package = MembershipPackage.objects.create(name="Small")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=1000
     )

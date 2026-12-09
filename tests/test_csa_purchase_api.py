@@ -21,7 +21,6 @@ from memberships.models import (
     Membership,
     MembershipPackage,
     MembershipPackagePriceOption,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     PurchaseRequestConflict,
@@ -63,7 +62,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Gói CSA Online",
         description="Rau theo mùa",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,
@@ -688,7 +686,6 @@ def test_create_rejects_option_from_another_package(
 ):
     other_package = MembershipPackage.objects.create(
         name="Gói khác",
-        quota_policy=QuotaPolicy.EXPIRE,
     )
     other_option = MembershipPackagePriceOption.objects.create(
         package=other_package,

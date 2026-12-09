@@ -258,7 +258,6 @@ def test_migration_refuses_to_shorten_existing_same_day_deadlines(
             customer = Customer.objects.create(user=user, name="Legacy", phone_e164="+84912345678")
             package = apps.get_model("memberships", "MembershipPackage").objects.create(
                 name="Legacy",
-                quota_policy="expire",
             )
             option = apps.get_model("memberships", "MembershipPackagePriceOption").objects.create(
                 package=package,
@@ -274,7 +273,6 @@ def test_migration_refuses_to_shorten_existing_same_day_deadlines(
                 monthly_price_vnd_snapshot=100,
                 total_price_vnd_snapshot=100,
                 duration_months_snapshot=1,
-                quota_policy_snapshot="expire",
                 farmbrite_order_reference="legacy",
                 farmbrite_order_reference_key="legacy",
                 status="active",

@@ -10,7 +10,6 @@ from memberships.models import (
     CSAPurchaseRequestStatus,
     MembershipContentLocale,
     Product,
-    QuotaPolicy,
 )
 from memberships.pricing import MAX_POSITIVE_BIG_INTEGER, calculate_total_price_vnd
 
@@ -407,7 +406,6 @@ class PackagePriceOptionWriteSerializer(StrictSerializer):
 
 class PackageWriteSerializer(StrictSerializer):
     translations = PackageTranslationWriteSerializer(many=True, required=False)
-    quota_policy = serializers.ChoiceField(choices=QuotaPolicy.choices, required=False)
     is_active = serializers.BooleanField(required=False, default=True)
     items = PackageItemWriteSerializer(many=True, allow_empty=False)
     price_options = PackagePriceOptionWriteSerializer(many=True, allow_empty=False, required=False)
@@ -452,7 +450,6 @@ class PackageWriteSerializer(StrictSerializer):
             raise serializers.ValidationError(
                 {"price_options": "At least one active price option is required."}
             )
-        attrs["quota_policy"] = QuotaPolicy.ROLLOVER
         return attrs
 
 

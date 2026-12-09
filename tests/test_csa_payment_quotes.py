@@ -33,7 +33,6 @@ from memberships.models import (
     MembershipPaymentPlan,
     MembershipPaymentPlanInstallment,
     MembershipPaymentType,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     AuthAccountInactive,
@@ -108,9 +107,7 @@ def quote_test_isolation(monkeypatch, db):
 
 @pytest.fixture
 def catalog():
-    package = MembershipPackage.objects.create(
-        name="CSA quote package", quota_policy=QuotaPolicy.ROLLOVER
-    )
+    package = MembershipPackage.objects.create(name="CSA quote package")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
@@ -1101,9 +1098,7 @@ def test_coupon_eligibility_errors(
     plan = make_plan(option, payment_type="full")
     coupon = make_coupon()
     if "package_id" in changes or "price_option_id" in changes:
-        other_package = MembershipPackage.objects.create(
-            name="Other package", quota_policy=QuotaPolicy.ROLLOVER
-        )
+        other_package = MembershipPackage.objects.create(name="Other package")
         other_option = MembershipPackagePriceOption.objects.create(
             package=other_package, duration_months=3, monthly_price_vnd=400_000
         )

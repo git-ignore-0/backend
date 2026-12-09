@@ -52,7 +52,7 @@ def legacy_membership(
     apps, customer, *, start=date(2026, 1, 1), end=date(2026, 2, 1), status="ended"
 ):
     package = apps.get_model("memberships", "MembershipPackage").objects.create(
-        name="Historical CSA", quota_policy="rollover"
+        name="Historical CSA"
     )
     option = apps.get_model("memberships", "MembershipPackagePriceOption").objects.create(
         package=package, duration_months=1, monthly_price_vnd=100_000, active_duration_key=1
@@ -66,7 +66,6 @@ def legacy_membership(
         monthly_price_vnd_snapshot=100_000,
         total_price_vnd_snapshot=100_000,
         duration_months_snapshot=1,
-        quota_policy_snapshot="rollover",
         farmbrite_order_reference=reference,
         farmbrite_order_reference_key=reference,
         start_date=start,

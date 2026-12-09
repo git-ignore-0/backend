@@ -11,7 +11,6 @@ from memberships.models import (
     MembershipPaymentPlan,
     MembershipPaymentPlanInstallment,
     MembershipPaymentType,
-    QuotaPolicy,
 )
 from memberships.payment_plans import (
     PaymentPlanValidationError,
@@ -21,7 +20,7 @@ from memberships.payment_plans import (
 
 @pytest.fixture
 def price_option():
-    package = MembershipPackage.objects.create(name="CSA", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="CSA")
     return MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=1_000_000
     )

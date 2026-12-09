@@ -50,6 +50,12 @@ Use the [CSA expiry command](../memberships/management/commands/expire_csa_purch
 .venv/bin/python manage.py expire_csa_purchase_requests --dry-run
 ```
 
+Run the [CSA quota command](../memberships/management/commands/expire_csa_quota.py) once a day. It moves the unused points of every membership whose term is over to `expired_units`, unless a renewal approved before the term ended continues it. Points still held by a waiting Store order or an open CSA selection stay until that order or selection ends. Without it, points expire only when something touches the membership. It is safe to rerun, and `--dry-run` rolls its changes back.
+
+```bash
+.venv/bin/python manage.py expire_csa_quota --dry-run
+```
+
 ## Production deployment
 
 Follow `docs/backend-deployment-runbook.md` in the `naturalfarmingvietnam` workspace repository.

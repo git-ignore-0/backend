@@ -11,7 +11,6 @@ from memberships.models import (
     MembershipPackage,
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     PurchasePackageUnavailable,
@@ -39,7 +38,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Gói CSA 6 tháng",
         description="Rau theo mùa",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,

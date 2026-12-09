@@ -36,7 +36,6 @@ from memberships.models import (
     MembershipPaymentPlanInstallment,
     MembershipPaymentType,
     Product,
-    QuotaPolicy,
 )
 from memberships.payments import (
     CSAPaymentAmountMismatch,
@@ -92,7 +91,7 @@ def payment_test_environment(monkeypatch, settings, tmp_path):
 @pytest.fixture
 def catalog():
     product = Product.objects.create(name="Vegetables", unit_size=Decimal("1"))
-    package = MembershipPackage.objects.create(name="Six months", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="Six months")
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=10)
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=6, monthly_price_vnd=1_000_000

@@ -40,7 +40,6 @@ from memberships.models import (
     MembershipPaymentSettings,
     MembershipProductSnapshot,
     MembershipStatus,
-    QuotaPolicy,
 )
 from memberships.models import (
     Product as QuotaGroup,
@@ -305,7 +304,7 @@ def attach_active_membership(user, product):
     product.csa_quota_group = group
     product.csa_quota_cost = 2
     product.save(update_fields=["csa_quota_group", "csa_quota_cost", "updated_at"])
-    package = MembershipPackage.objects.create(name="CSA", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="CSA")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=1, monthly_price_vnd=1_000_000
     )
@@ -318,7 +317,6 @@ def attach_active_membership(user, product):
         monthly_price_vnd_snapshot=1_000_000,
         total_price_vnd_snapshot=1_000_000,
         duration_months_snapshot=1,
-        quota_policy_snapshot=QuotaPolicy.EXPIRE,
         farmbrite_order_reference=f"TEST-{uuid.uuid4()}",
         farmbrite_order_reference_key=str(uuid.uuid4()),
         start_date=today,

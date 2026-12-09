@@ -86,7 +86,6 @@ def test_usage_backfill_uses_exact_request_fk_without_inferring_guest_uuid(
         # downgrade. A live guest request would correctly block the final cutover.
         package = old_apps.get_model("memberships", "MembershipPackage").objects.create(
             name="Legacy CSA",
-            quota_policy="rollover",
         )
         option = old_apps.get_model("memberships", "MembershipPackagePriceOption").objects.create(
             package=package,

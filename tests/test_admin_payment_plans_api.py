@@ -17,7 +17,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentPlan,
     Product,
-    QuotaPolicy,
 )
 from memberships.payment_plans import PaymentPlanValidationError, set_admin_payment_plan_active
 from memberships.purchases import update_membership_payment_settings
@@ -27,9 +26,7 @@ from tests.csa_helpers import create_csa_user
 
 @pytest.fixture
 def option():
-    package = MembershipPackage.objects.create(
-        name="CSA", description="Vegetables", quota_policy=QuotaPolicy.EXPIRE
-    )
+    package = MembershipPackage.objects.create(name="CSA", description="Vegetables")
     product = Product.objects.create(name="Vegetables", unit_size=Decimal("1"))
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=1)
     return MembershipPackagePriceOption.objects.create(

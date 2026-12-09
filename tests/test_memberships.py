@@ -35,7 +35,6 @@ from memberships.models import (
     MembershipUsageOrder,
     Product,
     ProductTranslation,
-    QuotaPolicy,
 )
 from memberships.pricing import MAX_POSITIVE_BIG_INTEGER
 from memberships.services import (
@@ -49,7 +48,10 @@ from memberships.services import (
     add_months,
     assign_membership,
     ensure_due_cycles,
+    expire_ended_quota,
+    expire_ended_quota_batch,
     quota_availability_rows,
+    return_quota_units,
     revoke_membership,
     sync_membership_status,
 )
@@ -116,7 +118,6 @@ def package_translations(
 
 def create_package(
     *,
-    policy=QuotaPolicy.EXPIRE,
     quota=2,
     duration=6,
     monthly_price=1_000_000,
@@ -134,7 +135,6 @@ def create_package(
     package = MembershipPackage.objects.create(
         name="Gói CSA",
         description="Giao mỗi chu kỳ",
-        quota_policy=policy,
     )
     MembershipPackageTranslation.objects.bulk_create(
         [MembershipPackageTranslation(package=package, **item) for item in package_translations()]
@@ -702,9 +702,6 @@ def test_customer_memberships_cannot_overlap(active_user):
 def test_existing_multi_month_plan_carries_unused_points_to_the_next_cycle(active_user):
     package, _, option = create_package(quota=100, duration=3)
     membership, _, _ = assign(active_user, package=package, option=option)
-    # Existing contracts can have the old policy on their immutable snapshot.
-    membership.quota_policy_snapshot = QuotaPolicy.EXPIRE
-    membership.save(update_fields=["quota_policy_snapshot"])
     quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
     quota.remaining_units = 50
     quota.expired_units = 10
@@ -718,7 +715,58 @@ def test_existing_multi_month_plan_carries_unused_points_to_the_next_cycle(activ
     assert sum(row[2] for row in quota_availability_rows(membership, as_of=boundary)) == 150
     quota.refresh_from_db()
     assert quota.expired_units == 10
-    assert membership.quota_policy_snapshot == QuotaPolicy.EXPIRE
+
+
+def _single_quota(membership, remaining):
+    quota = MembershipCycleQuota.objects.get(cycle__membership=membership)
+    quota.remaining_units = remaining
+    quota.save(update_fields=["remaining_units"])
+    return quota
+
+
+@pytest.mark.django_db
+def test_points_expire_only_after_the_term_ends(active_user):
+    package, _, option = create_package(quota=100, duration=1)
+    membership, _, _ = assign(active_user, package=package, option=option)
+    quota = _single_quota(membership, 40)
+
+    assert not expire_ended_quota(membership, as_of=membership.start_date)
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (40, 0)
+
+    assert expire_ended_quota(membership, as_of=membership.end_date)
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (0, 40)
+    assert not expire_ended_quota(membership, as_of=membership.end_date)
+
+
+@pytest.mark.django_db
+def test_expiry_batch_expires_ended_memberships_once_and_dry_run_changes_nothing(active_user):
+    package, _, option = create_package(quota=100, duration=1)
+    membership, _, _ = assign(active_user, package=package, option=option)
+    quota = _single_quota(membership, 40)
+
+    assert expire_ended_quota_batch(as_of=membership.start_date) == 0
+    assert expire_ended_quota_batch(as_of=membership.end_date, dry_run=True) == 1
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (40, 0)
+
+    assert expire_ended_quota_batch(as_of=membership.end_date, batch_size=1) == 1
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (0, 40)
+    assert expire_ended_quota_batch(as_of=membership.end_date) == 0
+
+
+@pytest.mark.django_db
+def test_returned_points_go_back_to_their_cycle_or_expire_after_the_term(active_user):
+    package, _, option = create_package(quota=100, duration=1)
+    membership, _, _ = assign(active_user, package=package, option=option)
+    quota = _single_quota(membership, 40)
+
+    return_quota_units(quota, Decimal("5"), forfeited=False)
+    return_quota_units(quota, Decimal("3"), forfeited=True)
+    quota.refresh_from_db()
+    assert (quota.remaining_units, quota.expired_units) == (45, 3)
 
 
 @pytest.mark.django_db
@@ -728,7 +776,6 @@ def test_one_month_renewal_carries_points_only_if_approved_before_expiry(
 ):
     package, _, option = create_package(quota=100, duration=1)
     first, _, _ = assign(active_user, package=package, option=option)
-    assert first.quota_policy_snapshot == QuotaPolicy.ROLLOVER
     MembershipCycleQuota.objects.filter(cycle__membership=first).update(remaining_units=50)
     boundary = datetime.combine(first.end_date, time.min, timezone.get_current_timezone())
     clock = boundary - timedelta(seconds=1) if renewed_before_expiry else boundary
@@ -817,7 +864,7 @@ def test_admin_assignment_api_rejects_unknown_fields_and_returns_snapshot(
     assert contract.terms_acceptance_method == CSAContractTermsAcceptanceMethod.IN_STORE
     assert contract.member_name_snapshot == customer.name
     assert contract.package_name_snapshot == data["package_name"]
-    assert contract.quota_snapshot["policy"] == QuotaPolicy.ROLLOVER
+    assert "policy" not in contract.quota_snapshot
     assert contract.payment_snapshot == {
         "bank_bin": manual_payment_settings.bank_bin,
         "bank_name": manual_payment_settings.bank_name,
@@ -1137,7 +1184,6 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
             description="Live package price",
             upfront_price=Decimal("4500000"),
             duration_months=6,
-            quota_policy="rollover",
         )
         LegacyPackageItem.objects.create(package=package, product=product, quota_units=2)
         request = LegacyRequest.objects.create(
@@ -1152,7 +1198,6 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
             package_description_en_snapshot="Historical description",
             upfront_price_snapshot=Decimal("4614000"),
             duration_months_snapshot=6,
-            quota_policy_snapshot="rollover",
             phone_snapshot="0901234567",
             status="approved",
             open_slot=None,
@@ -1170,7 +1215,6 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
             package_description_en_snapshot="Historical description",
             upfront_price_snapshot=Decimal("4614000"),
             duration_months_snapshot=6,
-            quota_policy_snapshot="rollover",
             start_date=date(2026, 1, 1),
             end_date=date(2026, 7, 1),
             status="active",

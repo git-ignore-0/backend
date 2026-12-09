@@ -12,7 +12,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentPlan,
     MembershipPaymentPlanInstallment,
-    QuotaPolicy,
 )
 
 BASE = "/api/v1/admin/csa-coupons"
@@ -30,7 +29,7 @@ def admin_client(active_user, access_token):
 
 @pytest.fixture
 def catalog():
-    package = MembershipPackage.objects.create(name="CSA", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="CSA")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
@@ -208,7 +207,7 @@ def test_admin_validation_errors(admin_client, changes, code):
 @pytest.mark.django_db
 def test_admin_date_scope_duplicate_and_filter(admin_client, catalog):
     package, option, _plan = catalog
-    wrong_package = MembershipPackage.objects.create(name="Other", quota_policy=QuotaPolicy.EXPIRE)
+    wrong_package = MembershipPackage.objects.create(name="Other")
     invalid_scope = admin_client.post(
         BASE,
         payload(package_ids=[str(wrong_package.pk)], price_option_ids=[str(option.pk)]),

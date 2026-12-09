@@ -375,7 +375,7 @@ def test_csa_bulk_expiry_locks_vouchers_in_uuid_order(
 def test_mysql_concurrent_csa_confirms_swap_vouchers_while_expiring_old_requests(
     context, catalog, active_user
 ):
-    from memberships.models import MembershipPackage, MembershipPackagePriceOption, QuotaPolicy
+    from memberships.models import MembershipPackage, MembershipPackagePriceOption
 
     low, high = ordered_coupon_pair()
     second = User.objects.create_user(
@@ -392,7 +392,7 @@ def test_mysql_concurrent_csa_confirms_swap_vouchers_while_expiring_old_requests
         ward_code="22015",
         address="Second address",
     )
-    package = MembershipPackage.objects.create(name="Second CSA", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="Second CSA")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )

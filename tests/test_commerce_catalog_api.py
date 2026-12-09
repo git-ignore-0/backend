@@ -948,7 +948,6 @@ def test_csa_package_components_remain_editable_with_legacy_public_contract(admi
                 {"locale": "vi", "name": "Gói xanh", "description": ""},
                 {"locale": "en", "name": "Green package", "description": ""},
             ],
-            "quota_policy": "expire",
             "items": [{"product_id": leafy, "quota_units": 2}],
             "price_options": [
                 {"duration_months": 6, "monthly_price_vnd": 1_000_000, "is_active": True}
@@ -993,7 +992,6 @@ def test_admin_package_item_reports_inactive_quota_group(admin_api):
                 {"locale": "vi", "name": "Gói rau", "description": ""},
                 {"locale": "en", "name": "Vegetable package", "description": ""},
             ],
-            "quota_policy": "expire",
             "items": [{"product_id": group["id"], "quota_units": 2}],
             "price_options": [
                 {"duration_months": 6, "monthly_price_vnd": 1_000_000, "is_active": True}
@@ -1048,7 +1046,6 @@ def test_active_package_prevents_quota_group_deactivation(admin_api):
                 {"locale": "vi", "name": "Gói rau", "description": ""},
                 {"locale": "en", "name": "Vegetable package", "description": ""},
             ],
-            "quota_policy": "expire",
             "items": [{"product_id": group["id"], "quota_units": 2}],
             "price_options": [
                 {"duration_months": 6, "monthly_price_vnd": 1_000_000, "is_active": True}
@@ -1099,7 +1096,6 @@ def test_package_create_rechecks_group_after_serializer_validation(admin_api, mo
                 {"locale": "vi", "name": "Gói race", "description": ""},
                 {"locale": "en", "name": "Race package", "description": ""},
             ],
-            "quota_policy": "expire",
             "items": [{"product_id": group["id"], "quota_units": 2}],
             "price_options": [
                 {"duration_months": 6, "monthly_price_vnd": 1_000_000, "is_active": True}

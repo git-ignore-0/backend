@@ -21,7 +21,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     Product,
-    QuotaPolicy,
 )
 from memberships.purchases import create_csa_purchase_request
 from memberships.services import assign_membership_with_contract
@@ -58,7 +57,6 @@ def contract_setup(active_user):
     package = MembershipPackage.objects.create(
         name="Verification package",
         description="Seasonal vegetables",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=2)
     option = MembershipPackagePriceOption.objects.create(

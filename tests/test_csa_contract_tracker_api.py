@@ -24,7 +24,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     Product,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     approve_csa_purchase_request,
@@ -75,7 +74,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Tracked CSA package",
         description="Seasonal vegetables",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=2)
     option = MembershipPackagePriceOption.objects.create(

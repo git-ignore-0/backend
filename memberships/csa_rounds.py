@@ -45,7 +45,12 @@ from memberships.models import (
     MembershipUsageOrder,
     MembershipUsageReversal,
 )
-from memberships.services import ensure_due_cycles, quota_availability_rows
+from memberships.services import (
+    ensure_due_cycles,
+    quota_availability_rows,
+    quota_forfeited,
+    return_quota_units,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -785,12 +790,12 @@ def _reverse_usage(selection, actor, reason):
         allocations = MembershipUsageAllocation.objects.filter(line__order=usage).order_by(
             "cycle_quota_id"
         )
+        forfeited = quota_forfeited(selection.membership)
         for allocation in allocations:
             quota = MembershipCycleQuota.objects.select_for_update().get(
                 pk=allocation.cycle_quota_id
             )
-            quota.remaining_units += allocation.units
-            quota.save(update_fields=["remaining_units"])
+            return_quota_units(quota, allocation.units, forfeited=forfeited)
         MembershipUsageReversal.objects.create(order=usage, actor=actor, reason=reason)
         usage.status = "reversed"
         usage.reversed_at = timezone.now()

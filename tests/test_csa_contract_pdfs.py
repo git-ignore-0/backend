@@ -43,7 +43,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     MembershipStatus,
-    QuotaPolicy,
 )
 from memberships.terms import CSA_TERMS_V1, CSA_TERMS_V2, get_csa_terms
 from tests.csa_helpers import create_csa_user
@@ -151,7 +150,6 @@ def contract(db, contract_snapshot):
     package = MembershipPackage.objects.create(
         name="Live package name",
         description="Live description",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,
@@ -174,7 +172,6 @@ def contract(db, contract_snapshot):
         monthly_price_vnd_snapshot=500_000,
         total_price_vnd_snapshot=contract_snapshot.amount,
         duration_months_snapshot=contract_snapshot.duration_months,
-        quota_policy_snapshot=QuotaPolicy.ROLLOVER,
         farmbrite_order_reference=f"ORDER-{uuid.uuid4()}",
         farmbrite_order_reference_key=f"order-{uuid.uuid4()}",
         start_date=contract_snapshot.start_date,
@@ -382,7 +379,6 @@ def test_pdf_only_contains_selected_package_not_live_catalog(contract):
     MembershipPackage.objects.create(
         name="Gói catalog không được chọn",
         description="Must not appear in PDF",
-        quota_policy=QuotaPolicy.EXPIRE,
     )
 
     text, _pages = _pdf_text(render_contract_pdf(contract, "vi", pdf_version=1))

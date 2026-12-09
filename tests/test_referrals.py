@@ -396,7 +396,7 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
     profile.ward_code = "00004"
     profile.address = "No. 12"
     profile.save(update_fields=["province_code", "ward_code", "address"])
-    package = MembershipPackage.objects.create(name="History", quota_policy="expire")
+    package = MembershipPackage.objects.create(name="History")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=1, monthly_price_vnd=100_000
     )
@@ -408,7 +408,6 @@ def test_admin_authorization_search_pagination_detail_and_point_creation(admin_a
         monthly_price_vnd_snapshot=100_000,
         total_price_vnd_snapshot=100_000,
         duration_months_snapshot=1,
-        quota_policy_snapshot="expire",
         farmbrite_order_reference="REFERRAL-HISTORY",
         farmbrite_order_reference_key="referral-history",
         start_date="2020-01-01",

@@ -19,7 +19,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     Product,
-    QuotaPolicy,
 )
 from memberships.services import (
     assign_membership,
@@ -92,7 +91,6 @@ def contract(active_user):
     package = MembershipPackage.objects.create(
         name="CSA package",
         description="Seasonal produce",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=2)
     option = MembershipPackagePriceOption.objects.create(

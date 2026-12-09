@@ -44,7 +44,7 @@ _LABELS = {
         "quota_item": "Nhóm sản phẩm",
         "quota_amount": "Hạn mức",
         "quota_unit": "Đơn vị",
-        "quota_rollover": "Hạn mức chưa sử dụng được cộng dồn theo chính sách gói.",
+        "quota_rollover": "Hạn mức chưa sử dụng được cộng dồn sang các kỳ sau trong thời hạn gói.",
         "quota_expire": "Hạn mức không sử dụng trong kỳ sẽ hết hiệu lực.",
         "quota_unknown": "Định mức sản phẩm được áp dụng theo snapshot của gói đã chọn.",
         "months": "tháng",
@@ -130,7 +130,7 @@ _LABELS = {
         "quota_item": "Product group",
         "quota_amount": "Quota",
         "quota_unit": "Unit",
-        "quota_rollover": "Quota may roll over according to the selected plan policy.",
+        "quota_rollover": "Unused quota rolls over to later periods within the package term.",
         "quota_expire": "Unused quota expires at the end of each period.",
         "quota_unknown": "Product quota follows the snapshot of the selected plan.",
         "months": "months",
@@ -318,7 +318,8 @@ def _quota_story(quota, labels, locale, styles):
                 styles,
             ),
         ]
-    policy = quota.get("policy") if isinstance(quota, dict) else None
+    # Contracts signed before the policy was dropped still carry one; later ones always roll over.
+    policy = (quota.get("policy") if isinstance(quota, dict) else None) or "rollover"
     return [
         Paragraph(escape(labels["quota"]), styles["subsection"]),
         Paragraph(escape(labels.get(f"quota_{policy}", labels["quota_unknown"])), styles["body"]),

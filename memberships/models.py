@@ -13,11 +13,6 @@ from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from memberships.pricing import calculate_total_price_vnd
 
 
-class QuotaPolicy(models.TextChoices):
-    EXPIRE = "expire", "Expire"
-    ROLLOVER = "rollover", "Rollover"
-
-
 class MembershipStatus(models.TextChoices):
     SCHEDULED = "scheduled", "Scheduled"
     ACTIVE = "active", "Active"
@@ -248,19 +243,12 @@ class MembershipPackage(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200)
     description = models.TextField(blank=True)
-    quota_policy = models.CharField(max_length=16, choices=QuotaPolicy.choices)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["name", "id"]
-        constraints = [
-            models.CheckConstraint(
-                condition=Q(quota_policy__in=QuotaPolicy.values),
-                name="memberships_package_policy_valid",
-            ),
-        ]
 
 
 class MembershipPackagePriceOption(models.Model):
@@ -1246,7 +1234,6 @@ class Membership(models.Model):
         default="monthly",
     )
     duration_months_snapshot = models.PositiveSmallIntegerField()
-    quota_policy_snapshot = models.CharField(max_length=16, choices=QuotaPolicy.choices)
     farmbrite_order_reference = models.CharField(max_length=120, unique=True)
     farmbrite_order_reference_key = models.CharField(max_length=240, unique=True, editable=False)
     start_date = models.DateField()

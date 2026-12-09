@@ -85,7 +85,6 @@ class CSAContractSnapshot:
 
 def _quota_snapshot(membership: Membership) -> dict:
     return {
-        "policy": membership.quota_policy_snapshot,
         "items": [
             {
                 "product_id": str(item.product_id),

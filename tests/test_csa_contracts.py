@@ -35,7 +35,6 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     MembershipStatus,
-    QuotaPolicy,
 )
 from memberships.terms import publish_csa_terms
 from tests.csa_helpers import create_csa_user
@@ -56,7 +55,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Gói CSA hợp đồng",
         description="Rau theo mùa",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,
@@ -84,7 +82,6 @@ def create_membership(package, option, *, phone="0912345678", reference=None):
         monthly_price_vnd_snapshot=500_000,
         total_price_vnd_snapshot=1_500_000,
         duration_months_snapshot=3,
-        quota_policy_snapshot=QuotaPolicy.ROLLOVER,
         farmbrite_order_reference=reference,
         farmbrite_order_reference_key=reference.lower(),
         start_date=date(2026, 10, 1),
@@ -555,7 +552,7 @@ def test_contract_migration_does_not_backfill_legacy_memberships(empty_user_csa_
         Customer = old.get_model("memberships", "CSACustomer")
         LegacyUser = old.get_model("identity", "User")
         LegacyMembership = old.get_model("memberships", "Membership")
-        package = Package.objects.create(name="Legacy package", quota_policy="expire")
+        package = Package.objects.create(name="Legacy package")
         option = PriceOption.objects.create(
             package=package,
             duration_months=3,
@@ -580,7 +577,6 @@ def test_contract_migration_does_not_backfill_legacy_memberships(empty_user_csa_
             monthly_price_vnd_snapshot=500_000,
             total_price_vnd_snapshot=1_500_000,
             duration_months_snapshot=3,
-            quota_policy_snapshot="expire",
             farmbrite_order_reference="LEGACY-CONTRACT-1",
             farmbrite_order_reference_key="legacy-contract-1",
             start_date=date(2026, 1, 1),

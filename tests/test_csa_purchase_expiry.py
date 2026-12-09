@@ -26,7 +26,6 @@ from memberships.models import (
     MembershipPackage,
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     PurchaseRequestExpired,
@@ -60,7 +59,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Expiry package",
         description="Seasonal vegetables",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,

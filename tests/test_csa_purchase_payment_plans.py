@@ -23,7 +23,6 @@ from memberships.models import (
     MembershipPaymentPlanInstallment,
     MembershipPaymentType,
     Product,
-    QuotaPolicy,
 )
 from memberships.purchases import update_membership_payment_settings
 from memberships.terms import get_current_csa_terms
@@ -50,7 +49,7 @@ def bank_directory(monkeypatch, db):
 
 @pytest.fixture
 def catalog():
-    package = MembershipPackage.objects.create(name="CSA 3 months", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="CSA 3 months")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
@@ -295,7 +294,7 @@ def test_plan_from_other_option_or_package_is_rejected(
     other_option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=6, monthly_price_vnd=400_000
     )
-    other_package = MembershipPackage.objects.create(name="Other", quota_policy=QuotaPolicy.EXPIRE)
+    other_package = MembershipPackage.objects.create(name="Other")
     third_option = MembershipPackagePriceOption.objects.create(
         package=other_package, duration_months=3, monthly_price_vnd=400_000
     )
@@ -453,7 +452,7 @@ def test_corrupt_installment_snapshot_cannot_confirm_or_offer_a_qr(
 
     with CaptureQueriesContext(connection) as one_query_set:
         APIClient().get(CATALOG_URL)
-    extra = MembershipPackage.objects.create(name="Second", quota_policy=QuotaPolicy.EXPIRE)
+    extra = MembershipPackage.objects.create(name="Second")
     other_option = MembershipPackagePriceOption.objects.create(
         package=extra, duration_months=3, monthly_price_vnd=400_000
     )

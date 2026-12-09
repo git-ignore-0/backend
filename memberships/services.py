@@ -39,7 +39,6 @@ from memberships.models import (
     MembershipStatus,
     Product,
     ProductTranslation,
-    QuotaPolicy,
 )
 from memberships.payments import confirm_locked_csa_payment, paid_cycle_count, payment_due_at
 from memberships.pricing import calculate_total_price_vnd
@@ -419,7 +418,6 @@ def assign_membership(
                     else "monthly"
                 ),
                 duration_months_snapshot=duration_months,
-                quota_policy_snapshot=QuotaPolicy.ROLLOVER,
                 farmbrite_order_reference=reference,
                 farmbrite_order_reference_key=reference_key,
                 start_date=start_date,
@@ -718,44 +716,113 @@ def ensure_due_cycles(
                 cycle = _create_cycle(source, sequence)
                 if cycle is not None and source.pk == membership.pk:
                     created.append(cycle)
-    if quota_term_ended(membership, as_of=as_of):
-        from commerce.inventory import WAITING_STATES
-        from commerce.models import StoreQuotaReservation
-        from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
+    expire_ended_quota(membership, as_of=as_of)
+    return created
 
-        if preserve_expiring_quota(membership):
-            return created
 
-        expiring = list(
+def expire_ended_quota(
+    membership: Membership,
+    *,
+    quotas=None,
+    as_of: date | None = None,
+    exclude_order=None,
+) -> bool:
+    """Expire the points of a membership whose term is over; True when any were.
+
+    Points still held by a waiting Store order or an open CSA selection stay, because that
+    order or selection may yet be fulfilled. ``quotas`` limits the check to locked rows,
+    and ``exclude_order`` leaves out an order that is giving its holds back right now.
+    Callers hold the membership lock, so quota rows are always locked after it.
+    """
+    if not quota_forfeited(membership, as_of=as_of):
+        return False
+    from commerce.inventory import WAITING_STATES
+    from commerce.models import StoreQuotaReservation
+    from memberships.csa_rounds import reserved_quota
+
+    if quotas is None:
+        quotas = list(
             MembershipCycleQuota.objects.select_for_update(of=("self",))
-            .filter(
-                cycle__membership=membership,
-                remaining_units__gt=0,
-            )
+            .filter(cycle__membership=membership, remaining_units__gt=0)
             .order_by("pk")
         )
-        held_by_quota = {
-            row["cycle_quota_id"]: row["total"]
-            for row in StoreQuotaReservation.objects.filter(
-                cycle_quota_id__in=[quota.pk for quota in expiring],
-                released_at__isnull=True,
-                consumed_at__isnull=True,
-                line__order__status__in=WAITING_STATES,
-            )
-            .values("cycle_quota_id")
-            .annotate(total=Round(Sum("units"), precision=2))
-        }
-        csa_held = reserved_quota([quota.pk for quota in expiring])
-        for quota in expiring:
-            held = min(
-                quota.remaining_units, held_by_quota.get(quota.pk, 0) + csa_held.get(quota.pk, 0)
-            )
-            newly_expired = quota.remaining_units - held
-            if newly_expired:
-                quota.expired_units += newly_expired
-                quota.remaining_units = held
-                quota.save(update_fields=["expired_units", "remaining_units"])
-    return created
+    quota_ids = [quota.pk for quota in quotas]
+    reservations = StoreQuotaReservation.objects.filter(
+        cycle_quota_id__in=quota_ids,
+        released_at__isnull=True,
+        consumed_at__isnull=True,
+        line__order__status__in=WAITING_STATES,
+    )
+    if exclude_order is not None:
+        reservations = reservations.exclude(line__order=exclude_order)
+    store_held = {
+        row["cycle_quota_id"]: row["total"]
+        for row in reservations.values("cycle_quota_id").annotate(
+            total=Round(Sum("units"), precision=2)
+        )
+    }
+    csa_held = reserved_quota(quota_ids)
+    expired = False
+    for quota in quotas:
+        held = min(quota.remaining_units, store_held.get(quota.pk, 0) + csa_held.get(quota.pk, 0))
+        newly_expired = quota.remaining_units - held
+        if newly_expired:
+            quota.expired_units += newly_expired
+            quota.remaining_units = held
+            quota.save(update_fields=["expired_units", "remaining_units"])
+            expired = True
+    return expired
+
+
+def quota_forfeited(membership: Membership, *, as_of: date | None = None) -> bool:
+    """True when unused points can no longer be spent: the term is over and nothing extends it.
+
+    A renewal approved in time, or an Admin extension with a CSA selection still open,
+    keeps the points alive. This is the one rule for points that expire or come back.
+    """
+    from memberships.csa_rounds import preserve_expiring_quota
+
+    as_of = as_of or timezone.localdate()
+    return quota_term_ended(membership, as_of=as_of) and not preserve_expiring_quota(membership)
+
+
+def return_quota_units(quota: MembershipCycleQuota, units, *, forfeited: bool) -> None:
+    """Give points back to the cycle they came from; once forfeited they only expire."""
+    if forfeited:
+        quota.expired_units += units
+        quota.save(update_fields=["expired_units"])
+    else:
+        quota.remaining_units += units
+        quota.save(update_fields=["remaining_units"])
+
+
+def expire_ended_quota_batch(
+    *, as_of: date | None = None, batch_size: int = 100, dry_run: bool = False
+) -> int:
+    """Expire points of every ended membership, one membership per transaction."""
+    as_of = as_of or timezone.localdate()
+    candidates = (
+        Membership.objects.filter(end_date__lte=as_of, cycles__quotas__remaining_units__gt=0)
+        .exclude(status=MembershipStatus.REVOKED)
+        .values_list("pk", flat=True)
+        .distinct()
+        .order_by("pk")
+    )
+    count = 0
+    last = None
+    while True:
+        page = candidates if last is None else candidates.filter(pk__gt=last)
+        ids = list(page[:batch_size])
+        if not ids:
+            return count
+        for membership_id in ids:
+            with transaction.atomic():
+                membership = Membership.objects.select_for_update().get(pk=membership_id)
+                if expire_ended_quota(membership, as_of=as_of):
+                    count += 1
+                if dry_run:
+                    transaction.set_rollback(True)
+        last = ids[-1]
 
 
 def quota_availability_rows(

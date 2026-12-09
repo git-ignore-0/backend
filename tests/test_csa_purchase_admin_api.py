@@ -36,7 +36,6 @@ from memberships.models import (
     MembershipPaymentPlanInstallment,
     MembershipPaymentType,
     Product,
-    QuotaPolicy,
 )
 from memberships.purchases import (
     PurchaseAdminWorkflowConflict,
@@ -100,7 +99,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Gói CSA Online",
         description="Rau theo mùa",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=2)
     option = MembershipPackagePriceOption.objects.create(

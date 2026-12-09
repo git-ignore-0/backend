@@ -72,7 +72,6 @@ from memberships.models import (
     MembershipUsageOrder,
     Product,
     ProductTranslation,
-    QuotaPolicy,
 )
 from memberships.payment_plans import (
     PaymentPlanValidationError,
@@ -633,7 +632,6 @@ def package_payload(item, *, public=False, locale=MembershipContentLocale.VI):
         "id": str(item.pk),
         "name": content["name"],
         "description": content["description"],
-        "quota_policy": QuotaPolicy.ROLLOVER,
         "price_options": [
             price_option_payload(option, public=public)
             for option in item.price_options.all()
@@ -727,7 +725,6 @@ def membership_payload(
         "monthly_price_vnd": str(item.monthly_price_vnd_snapshot),
         "total_price_vnd": str(item.total_price_vnd_snapshot),
         "farmbrite_order_reference": item.farmbrite_order_reference,
-        "quota_policy": item.quota_policy_snapshot,
         "start_date": item.start_date.isoformat(),
         "end_date": item.end_date.isoformat(),
         "extension_end_date": (
