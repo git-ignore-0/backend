@@ -192,8 +192,7 @@ def test_membership_expiry_preserves_a_fractional_hold(
     membership.save(update_fields=["end_date"])
     quota.cycle.end_date = boundary
     quota.cycle.save(update_fields=["end_date"])
-    data = checkout(client, store_product, active_user)
-    StoreOrder.objects.filter(pk=data["id"]).update(expires_at=timezone.now() + timedelta(days=2))
+    checkout(client, store_product, active_user)
     ensure_due_cycles(membership, as_of=boundary)
     quota.refresh_from_db()
     assert quota.remaining_units == Decimal("0.1")

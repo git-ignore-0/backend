@@ -248,7 +248,11 @@ class ProductTranslation(models.Model):
 
 class StoreOrderStatus(models.TextChoices):
     PENDING_REVIEW = "pending_review", "Pending review"
+    # Confirmed by an Admin; stock is still only held until the quantities are prepared.
+    PREPARING = "preparing", "Preparing"
+    # Quantities prepared, stock taken and the total final.
     PENDING_DELIVERY = "pending_delivery", "Pending delivery"
+    SHIPPING = "shipping", "Shipping"
     # Delivered and waiting for the Admin to confirm the payment collected on delivery.
     DELIVERED = "delivered", "Delivered"
     COMPLETED = "completed", "Completed"
@@ -261,10 +265,18 @@ class StorePaymentStatus(models.TextChoices):
     RECEIVED = "received", "Received"
 
 
-class StoreOrderInitialStatus(models.TextChoices):
-    """Where an Admin-recorded order starts; later transitions follow the usual lifecycle."""
+class StoreOrderSource(models.TextChoices):
+    """Who created the order; set once and never changed."""
 
-    PENDING_DELIVERY = "pending_delivery", "Pending delivery"
+    CUSTOMER = "customer", "Customer"
+    ADMIN = "admin", "Admin"
+    CSA_ROUND = "csa_round", "CSA round"
+
+
+class StoreOrderInitialStatus(models.TextChoices):
+    """Where an Admin-created order starts; later transitions follow the usual lifecycle."""
+
+    PREPARING = "preparing", "Preparing"
     DELIVERED = "delivered", "Delivered"
 
 
@@ -332,11 +344,10 @@ class StoreOrder(models.Model):
     admin_creation_receipt = models.OneToOneField(
         "content.AdminCreationReceipt", null=True, editable=False, on_delete=models.PROTECT
     )
-    is_historical = models.BooleanField(default=False, editable=False)
-    # Set only for orders an Admin recorded with a chosen starting status. Blank
-    # values mean the order was placed by a customer or by an older Admin flow.
+    source = models.CharField(max_length=12, choices=StoreOrderSource.choices, editable=False)
     # When the order was placed: now for customer orders, the admin-entered date otherwise.
     placed_at = models.DateTimeField(default=timezone.now, editable=False)
+    # The status an Admin-created order started at; blank for the other sources.
     admin_initial_status = models.CharField(
         max_length=20, blank=True, choices=StoreOrderInitialStatus.choices, editable=False
     )
@@ -361,14 +372,13 @@ class StoreOrder(models.Model):
         choices=StorePaymentStatus.choices,
         default=StorePaymentStatus.UNCONFIRMED,
     )
-    coupon = models.ForeignKey(
-        "memberships.CSACoupon", null=True, blank=True, editable=False, on_delete=models.PROTECT
-    )
-    coupon_snapshot = models.JSONField(null=True, blank=True, editable=False)
-    discount_amount_vnd = models.PositiveBigIntegerField(default=0, editable=False)
+    # Current amounts: as ordered until the quantities are prepared, then as prepared.
     subtotal_vnd = models.PositiveBigIntegerField()
     shipping_fee_vnd = models.PositiveBigIntegerField()
     total_vnd = models.PositiveBigIntegerField()
+    # Amounts when the order was placed, kept to show "ordered -> prepared".
+    ordered_subtotal_vnd = models.PositiveBigIntegerField(editable=False)
+    ordered_total_vnd = models.PositiveBigIntegerField(editable=False)
     delivery_date = models.DateField(null=True, blank=True)
     shipping_benefit_snapshot = models.JSONField(null=True, blank=True, editable=False)
     shipping_discount_reason = models.CharField(max_length=80, blank=True)
@@ -380,7 +390,6 @@ class StoreOrder(models.Model):
     transfer_content = models.CharField(max_length=80, unique=True, null=True, blank=True)
     guest_access_token_hash = models.CharField(max_length=64, blank=True, editable=False)
     share_token = models.CharField(max_length=64, unique=True, null=True, editable=False)
-    expires_at = models.DateTimeField(null=True, blank=True)
     payment_received_at = models.DateTimeField(null=True, blank=True)
     payment_received_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -389,12 +398,28 @@ class StoreOrder(models.Model):
         related_name="store_payments_received",
         on_delete=models.SET_NULL,
     )
-    approved_at = models.DateTimeField(null=True, blank=True)
-    approved_by = models.ForeignKey(
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
         blank=True,
-        related_name="store_orders_approved",
+        related_name="store_orders_confirmed",
+        on_delete=models.SET_NULL,
+    )
+    prepared_at = models.DateTimeField(null=True, blank=True)
+    prepared_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_prepared",
+        on_delete=models.SET_NULL,
+    )
+    shipping_at = models.DateTimeField(null=True, blank=True)
+    shipping_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_shipped",
         on_delete=models.SET_NULL,
     )
     delivered_at = models.DateTimeField(null=True, blank=True)
@@ -437,20 +462,29 @@ class StoreOrder(models.Model):
         base_manager_name = "all_objects"
         ordering = ["-created_at", "-id"]
         indexes = [
-            models.Index(fields=["status", "expires_at"], name="commerce_order_expiry_idx"),
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
         ]
         constraints = [
             models.CheckConstraint(
-                condition=Q(is_historical=False)
-                | Q(
-                    admin_creation_receipt__isnull=False,
-                    status__in=[StoreOrderStatus.DELIVERED, StoreOrderStatus.COMPLETED],
-                    delivery_date__isnull=False,
-                    expires_at__isnull=True,
+                condition=Q(source__in=StoreOrderSource.values),
+                name="store_order_source_valid",
+            ),
+            models.CheckConstraint(
+                # Only Admin-created orders have a creation receipt and a starting status.
+                condition=(
+                    Q(source=StoreOrderSource.ADMIN, admin_creation_receipt__isnull=False)
+                    & ~Q(admin_initial_status="")
+                )
+                | (
+                    ~Q(source=StoreOrderSource.ADMIN)
+                    & Q(admin_creation_receipt__isnull=True, admin_initial_status="", admin_note="")
                 ),
-                name="store_historical_order_terminal",
+                name="store_order_admin_source_complete",
+            ),
+            models.CheckConstraint(
+                condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(total_vnd=0),
+                name="store_csa_round_order_free",
             ),
             models.CheckConstraint(
                 condition=Q(admin_initial_status__in=["", *StoreOrderInitialStatus.values]),
@@ -487,13 +521,6 @@ class StoreOrder(models.Model):
                 name="store_transfer_details_need_bank_transfer",
             ),
             models.CheckConstraint(
-                condition=(
-                    Q(admin_initial_status="", admin_note="")
-                    | (~Q(admin_initial_status="") & Q(admin_creation_receipt__isnull=False))
-                ),
-                name="store_recorded_order_complete",
-            ),
-            models.CheckConstraint(
                 condition=Q(status__in=StoreOrderStatus.values),
                 name="commerce_store_order_status_valid",
             ),
@@ -502,25 +529,16 @@ class StoreOrder(models.Model):
                 name="commerce_store_payment_status_valid",
             ),
             models.CheckConstraint(
-                condition=Q(
-                    total_vnd=models.F("subtotal_vnd")
-                    - models.F("discount_amount_vnd")
-                    + models.F("shipping_fee_vnd")
-                ),
+                condition=Q(total_vnd=models.F("subtotal_vnd") + models.F("shipping_fee_vnd")),
                 name="commerce_store_order_total_exact",
             ),
             models.CheckConstraint(
                 condition=Q(
-                    discount_amount_vnd__gte=0, discount_amount_vnd__lte=models.F("subtotal_vnd")
+                    ordered_total_vnd=models.F("ordered_subtotal_vnd")
+                    + models.F("shipping_fee_vnd"),
+                    subtotal_vnd__lte=models.F("ordered_subtotal_vnd"),
                 ),
-                name="store_discount_within_subtotal",
-            ),
-            models.CheckConstraint(
-                condition=(
-                    Q(coupon__isnull=True, coupon_snapshot__isnull=True, discount_amount_vnd=0)
-                    | Q(coupon__isnull=False, coupon_snapshot__isnull=False)
-                ),
-                name="store_coupon_snapshot_complete",
+                name="store_order_ordered_total_exact",
             ),
         ]
 
@@ -529,10 +547,8 @@ class StoreOrder(models.Model):
 
     @property
     def has_no_stock_sources(self):
-        """Orders recorded as already delivered never touched Farm stock."""
-        return self.is_historical or (
-            self.admin_initial_status == StoreOrderInitialStatus.DELIVERED
-        )
+        """Orders an Admin created as already delivered never touched Farm stock."""
+        return self.admin_initial_status == StoreOrderInitialStatus.DELIVERED
 
 
 class StoreOrderLine(models.Model):
@@ -548,6 +564,7 @@ class StoreOrderLine(models.Model):
     unit_size_snapshot = models.DecimalField(max_digits=10, decimal_places=3)
     unit_label_snapshot = models.CharField(max_length=40)
     unit_price_vnd_snapshot = models.PositiveBigIntegerField()
+    # Current quantities: as ordered until prepared, then as prepared (never more).
     quantity = models.PositiveIntegerField()
     quota_group = models.ForeignKey(
         "memberships.Product",
@@ -561,6 +578,11 @@ class StoreOrderLine(models.Model):
     quota_units = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     cash_quantity = models.PositiveIntegerField()
     cash_subtotal_vnd = models.PositiveBigIntegerField()
+    # As ordered, kept to show "ordered -> prepared".
+    ordered_quantity = models.PositiveIntegerField(editable=False)
+    ordered_quota_quantity = models.PositiveIntegerField(editable=False)
+    ordered_cash_quantity = models.PositiveIntegerField(editable=False)
+    ordered_cash_subtotal_vnd = models.PositiveBigIntegerField(editable=False)
 
     class Meta:
         ordering = ["position", "id"]
@@ -594,6 +616,16 @@ class StoreOrderLine(models.Model):
             models.CheckConstraint(
                 condition=Q(cash_quantity=models.F("quantity") - models.F("quota_quantity")),
                 name="commerce_order_line_split_exact",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    ordered_cash_quantity=models.F("ordered_quantity")
+                    - models.F("ordered_quota_quantity"),
+                    quantity__lte=models.F("ordered_quantity"),
+                    quota_quantity__lte=models.F("ordered_quota_quantity"),
+                    cash_quantity__lte=models.F("ordered_cash_quantity"),
+                ),
+                name="commerce_order_line_within_ordered",
             ),
         ]
 

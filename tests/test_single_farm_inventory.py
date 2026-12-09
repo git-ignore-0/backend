@@ -9,7 +9,7 @@ from django.utils import timezone
 from commerce.inventory import _add_recovery_options, _pack_holds, _partition_assigned
 from commerce.models import StoreStockReservation
 from commerce.serializers import StoreCheckoutSerializer
-from commerce.store_orders import StoreOrderError, create_store_checkout, preview_store_voucher
+from commerce.store_orders import StoreOrderError, create_store_checkout, preview_store_quote
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from tests.test_csa_rounds import context as context
 from tests.test_store_orders import guest_payload
@@ -180,7 +180,7 @@ def test_checkout_reserves_one_farm_and_cannot_use_fragmented_capacity(
         )
     ) == {batch.farm_product.farm_id, alternative.pk}
     with pytest.raises(StoreOrderError) as caught:
-        preview_store_voucher(
+        preview_store_quote(
             user=None, payload=checkout_payload(product, quantity=4, expected_available=2)
         )
     assert caught.value.code == "store_stock_changed"
@@ -207,7 +207,7 @@ def test_public_catalog_and_quote_share_single_farm_limit(client, store_product)
     response = response.json()["data"]
     assert response["available_quantity"] == 8
     assert len(response["suppliers"]) == 2
-    quote = preview_store_voucher(
+    quote = preview_store_quote(
         user=None, payload=checkout_payload(product, quantity=8, expected_available=8)
     )
     assert quote["lines"][0]["expected_available_quantity"] == 8
@@ -388,7 +388,7 @@ def test_stranded_store_hold_keeps_recovery_stock_from_catalog_quote_and_checkou
 ):
     from uuid import uuid4
 
-    from commerce.store_orders import approve_store_order
+    from tests.test_store_orders import confirm_and_prepare
 
     original = store_product.farm_offers.get().stock_batches.get()
     order, _, _ = create_store_checkout(
@@ -398,14 +398,13 @@ def test_stranded_store_hold_keeps_recovery_stock_from_catalog_quote_and_checkou
     hold = order.lines.get().stock_reservations.get()
     assert hold.farm_id == original.farm_product.farm_id
     strand_supply(original, monkeypatch)
-    type(order).objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
 
     payload = checkout_payload(store_product, quantity=4, expected_available=4)
     with pytest.raises(StoreOrderError, match="^store_requote_required$") as conflict:
         create_store_checkout(user=None, payload=payload)
     assert conflict.value.context["available_quantity"] == 0
     with pytest.raises(StoreOrderError, match="^store_stock_changed$") as quote:
-        preview_store_voucher(user=None, payload=payload)
+        preview_store_quote(user=None, payload=payload)
     assert quote.value.context["available_quantity"] == 0
     listing = client.get("/api/v1/public/store-products?locale=vi")
     detail = client.get(f"/api/v1/public/store-products/{store_product.slug}?locale=vi")
@@ -416,18 +415,17 @@ def test_stranded_store_hold_keeps_recovery_stock_from_catalog_quote_and_checkou
     assert hold.farm_id == original.farm_product.farm_id
     assert hold.released_at is None
     assert type(order).objects.count() == 1
-    approve_store_order(
+    confirm_and_prepare(
         order_id=order.pk,
         actor=active_user,
         idempotency_key=uuid4(),
-        sources=[{"line_id": hold.line_id, "farm_id": backup.pk}],
+        farm_id=backup.pk,
     )
     assert hold.line.stock_allocations.get().batch.farm_product.farm_id == backup.pk
 
 
-@pytest.mark.parametrize("release", ["expiry", "cancel"])
 def test_recovery_protection_ends_at_reservation_release(
-    store_product, payment_settings, active_user, monkeypatch, release
+    store_product, payment_settings, active_user, monkeypatch
 ):
     from uuid import uuid4
 
@@ -439,14 +437,10 @@ def test_recovery_protection_ends_at_reservation_release(
     order, _, _ = create_store_checkout(user=None, payload=checkout_payload(product, quantity=4))
     backup = supply(product, "Recovery", 4)
     strand_supply(original, monkeypatch)
-    type(order).objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
     assert inventory_capacity([product.pk], now=timezone.now()).maximum(product.pk) == 0
-    if release == "expiry":
-        type(order).objects.filter(pk=order.pk).update(expires_at=timezone.now())
-    else:
-        cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=uuid4(), reason="Cancelled"
-        )
+    cancel_store_order(
+        order_id=order.pk, actor=active_user, idempotency_key=uuid4(), reason="Cancelled"
+    )
     next_order, _, _ = create_store_checkout(
         user=None, payload=checkout_payload(product, quantity=4, expected_available=4)
     )

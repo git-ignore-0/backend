@@ -9,7 +9,7 @@ from django.db import connection, connections
 
 from commerce.models import StoreOrder
 from commerce.services import transition_product
-from commerce.store_orders import StoreOrderError, approve_store_order
+from commerce.store_orders import StoreOrderError
 from content.creation_receipts import CreationIdempotencyConflict
 from content.models import AdminCreationReceipt, ContentAuditLog
 from farms import services
@@ -23,6 +23,7 @@ from tests.test_farm_stock_batches import make_farm, make_product
 from tests.test_product_lifecycle_locking import checkout_operation as checkout_operation
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
 from tests.test_product_lifecycle_locking import run_in_lock_order
+from tests.test_store_orders import confirm_and_prepare
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -165,7 +166,7 @@ def test_bulk_with_store(store_product, active_user, checkout_operation, bulk_fi
         order, _, _ = checkout_operation()
 
         def other():
-            return approve_store_order(
+            return confirm_and_prepare(
                 order_id=order.pk,
                 actor=active_user,
                 idempotency_key=uuid4(),

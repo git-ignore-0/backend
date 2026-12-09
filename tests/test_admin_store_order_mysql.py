@@ -142,7 +142,7 @@ def test_cross_kind_key_conflict_with_a_shared_address(
     with pytest.raises(StoreOrderError) as caught:
         loser.result()
     assert caught.value.code == "store_idempotency_conflict"
-    assert StoreOrder.objects.get().is_historical is not new_first
+    assert (StoreOrder.objects.get().admin_initial_status == "delivered") is not new_first
     assert AdminCreationReceipt.objects.count() == 1
 
 

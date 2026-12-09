@@ -16,6 +16,7 @@ from tests.historical_csa_helpers import (
     legacy_selection,
     legacy_store_history,
 )
+from tests.store_order_migrations import PAYMENT_AFTER_DELIVERY, migrate_to_latest
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 
@@ -27,7 +28,7 @@ CLASSIFICATION = "farm.product.lifecycle_backfill"
 
 
 def restore_leaf_migrations(latest):
-    MigrationExecutor(connection).migrate(latest)
+    migrate_to_latest(connection)
     assert not MigrationExecutor(connection).migration_plan(latest)
     with connection.cursor() as cursor:
         columns = connection.introspection.get_table_description(
@@ -48,7 +49,7 @@ def historical_allocated_order(
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
-        executor.migrate([("memberships", "0045_farm_stock_assignment")])
+        executor.migrate([("memberships", "0045_farm_stock_assignment"), PAYMENT_AFTER_DELIVERY])
         apps = (
             MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         )
@@ -129,9 +130,12 @@ def test_lifecycle_cutover_and_reapply_preserve_archive_ledger_and_classificatio
     original_native_history = native_history()
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    legacy_targets = [node for node in latest if node[0] not in {"farms", "memberships"}] + [
+    legacy_targets = [
+        node for node in latest if node[0] not in {"commerce", "farms", "memberships"}
+    ] + [
         LEGACY,
         ("memberships", "0045_farm_stock_assignment"),
+        PAYMENT_AFTER_DELIVERY,
     ]
     try:
         executor.migrate(legacy_targets)

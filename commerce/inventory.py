@@ -12,8 +12,8 @@ from commerce.models import StoreOrderStatus, StoreStockReservation
 from farms.models import FarmProductStockBatch
 from farms.stock import batch_net_sold, batch_remaining_units, current_stock_batch_q
 
-# Orders still holding stock and quota reservations until they are approved or expire.
-WAITING_STATES = {StoreOrderStatus.PENDING_REVIEW}
+# Orders still holding stock and quota reservations until they are prepared or cancelled.
+WAITING_STATES = {StoreOrderStatus.PENDING_REVIEW, StoreOrderStatus.PREPARING}
 
 FarmStock = dict[tuple[UUID, UUID], int]
 MAX_INVENTORY_WIRE_QUANTITY = 9_007_199_254_740_991
@@ -30,12 +30,11 @@ def active_stock_batches(*, now=None):
     )
 
 
-def effective_store_stock_reservations(*, now):
+def effective_store_stock_reservations():
     # The CSA selection owns stock for its linked order, including during reselection.
     return StoreStockReservation.objects.filter(
         released_at__isnull=True,
         line__order__status__in=WAITING_STATES,
-        line__order__expires_at__gt=now,
         line__order__csa_selection__isnull=True,
     )
 
@@ -44,7 +43,7 @@ def _effective_inventory_holds(product_ids, *, now):
     from memberships.csa_rounds import effective_stock_hold_rows
 
     return (
-        effective_store_stock_reservations(now=now).filter(product_id__in=product_ids),
+        effective_store_stock_reservations().filter(product_id__in=product_ids),
         effective_stock_hold_rows(now=now).filter(product_id__in=product_ids),
     )
 

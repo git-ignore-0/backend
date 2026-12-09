@@ -1,17 +1,15 @@
 """Public/admin contract for review, delivery and payment; exercises real domain writes."""
 
-from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import Group
-from django.utils import timezone
 from rest_framework.test import APIClient
 
 from commerce.models import StoreOrder, StoreOrderAction
 from commerce.store_orders import StoreOrderError
-from tests.test_store_orders import assert_admin_action_receipt, guest_payload
+from tests.test_store_orders import assert_admin_action_receipt, guest_payload, prepare_over_api
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -47,21 +45,15 @@ def act(client, order, action, **body):
     )
 
 
-def approve(client, order):
-    line = StoreOrder.objects.get(pk=order["id"]).lines.get()
-    batch = line.product.farm_offers.get().stock_batches.get()
-    return act(
-        client,
-        order,
-        "approve",
-        allocations=[
-            {
-                "line_id": str(line.pk),
-                "batch_id": str(batch.pk),
-                "quantity": line.quantity,
-            }
-        ],
-    )
+def prepare(client, order):
+    return prepare_over_api(client, order["id"])
+
+
+def ship(client, order):
+    """Prepare an order and hand it to the shipper."""
+    prepared = prepare(client, order)
+    assert prepared.status_code == 200, prepared.data
+    return act(client, order, "start-delivery")
 
 
 def test_wrong_guest_cannot_cancel_order(checkout):
@@ -73,21 +65,21 @@ def test_wrong_guest_cannot_cancel_order(checkout):
     assert response.status_code == 404
 
 
-@pytest.mark.parametrize("action", ["approve", "record-payment", "cancel", "deliver"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "confirm",
+        "prepare",
+        "start-delivery",
+        "deliver",
+        "record-payment",
+        "cancel",
+        "delivery-date",
+    ],
+)
 def test_guest_cannot_call_admin_actions(checkout, action):
     response = act(APIClient(), checkout, action)
     assert response.status_code in {401, 403}
-
-
-def test_order_list_reconciles_expired_store_page(checkout, admin):
-    StoreOrder.objects.filter(pk=checkout["id"]).update(
-        expires_at=timezone.now() - timedelta(seconds=1)
-    )
-    response = admin.get("/api/v1/admin/store-orders?status=cancelled")
-    assert response.status_code == 200
-    assert response.data["meta"]["total"] == 1
-    assert response.data["data"][0]["status"] == "cancelled"
-    assert StoreOrder.objects.get(pk=checkout["id"]).status == "cancelled"
 
 
 def test_authenticated_missing_scope_never_falls_back_to_valid_guest(checkout, active_user):
@@ -126,7 +118,7 @@ def test_checkout_rejects_non_object_body_without_server_error(body):
 
 
 def test_payment_receipt_replays_and_rejects_another_payload(checkout, admin):
-    assert approve(admin, checkout).status_code == 200
+    assert ship(admin, checkout).status_code == 200
     assert act(admin, checkout, "deliver").status_code == 200
     key = str(uuid4())
     body = {"payment_method": "cash", "note": "Funds verified", "idempotency_key": key}
@@ -189,10 +181,10 @@ def test_rejected_and_rolled_back_actions_do_not_return_a_receipt(checkout, admi
     assert invalid.status_code == 400
     assert "meta" not in invalid.data
 
-    def fail_after_action_write(**_kwargs):
+    def fail_after_action_write(*_args, **_kwargs):
         raise StoreOrderError("store_requote_required")
 
-    monkeypatch.setattr("commerce.store_orders.release_coupon", fail_after_action_write)
+    monkeypatch.setattr("commerce.store_orders._mark_cancelled", fail_after_action_write)
     rolled_back = act(admin, checkout, "cancel", reason="Harvest shortage")
     assert rolled_back.status_code == 409
     assert "meta" not in rolled_back.data

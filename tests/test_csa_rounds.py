@@ -39,7 +39,11 @@ from memberships.models import (
     MembershipUsageOrder,
     MembershipUsageReversal,
 )
-from tests.test_store_orders import assert_admin_action_receipt, attach_active_membership
+from tests.test_store_orders import (
+    assert_admin_action_receipt,
+    attach_active_membership,
+    prepare_over_api,
+)
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
@@ -208,7 +212,6 @@ def test_save_holds_points_and_stock_then_close_creates_order_once(context):
     assert StoreOrder.objects.count() == 1
     assert quota.remaining_units == 2
     assert selected.order.total_vnd == 0
-    assert selected.order.expires_at is None
     assert selected.state == "locked"
 
 
@@ -408,8 +411,6 @@ def test_freeze_preserves_old_round_until_delivery_day_and_blocks_new_round(cont
 def test_order_can_be_allocated_and_delivered_without_double_debit(context, access_token):
     import uuid
 
-    from commerce.store_orders import source_inventory
-
     selected = save(context)
     service.process_round(context[3].pk, now=context[3].closes_at)
     selected.refresh_from_db()
@@ -420,12 +421,9 @@ def test_order_can_be_allocated_and_delivered_without_double_debit(context, acce
     admin = APIClient()
     admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
     path = f"/api/v1/admin/store-orders/{order.pk}"
-    approval = {
-        "idempotency_key": str(uuid.uuid4()),
-        "allocations": source_inventory(order)["suggestion"],
-    }
-    approved = admin.post(f"{path}/approve", approval, format="json")
-    assert_admin_action_receipt(approved, order.pk, "approve", approval["idempotency_key"])
+    key = str(uuid.uuid4())
+    approved = prepare_over_api(admin, order.pk, key=key)
+    assert_admin_action_receipt(approved, order.pk, "prepare", key)
     assert approved.json()["data"]["csa"]["selection"]["id"] == str(selected.pk)
     assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 2
     assert not selected.stock_holds.exists()
@@ -436,11 +434,16 @@ def test_order_can_be_allocated_and_delivered_without_double_debit(context, acce
             deadline=service.delivery_start(context[3]) - timedelta(hours=1),
             now=context[3].closes_at,
         )
+    shipping_key = str(uuid.uuid4())
+    shipping = admin.post(
+        f"{path}/start-delivery", {"idempotency_key": shipping_key}, format="json"
+    )
+    assert_admin_action_receipt(shipping, order.pk, "start_delivery", shipping_key)
     delivery_key = str(uuid.uuid4())
     delivered = admin.post(f"{path}/deliver", {"idempotency_key": delivery_key}, format="json")
     assert_admin_action_receipt(delivered, order.pk, "deliver", delivery_key)
-    replay = admin.post(f"{path}/approve", approval, format="json")
-    assert_admin_action_receipt(replay, order.pk, "approve", approval["idempotency_key"])
+    replay = prepare_over_api(admin, order.pk, key=key)
+    assert_admin_action_receipt(replay, order.pk, "prepare", key)
     # Nothing is left to collect, so delivery completes the order.
     assert replay.json()["data"]["status"] == "completed"
     assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 2
@@ -645,7 +648,7 @@ def test_store_release_at_cycle_boundary_preserves_csa_points(
 ):
     import uuid
 
-    from commerce.models import ShippingAddress, StoreOrder
+    from commerce.models import ShippingAddress
     from commerce.store_orders import cancel_store_order
     from memberships.services import ensure_due_cycles
     from tests.test_store_orders import quota_checkout_payload
@@ -672,7 +675,6 @@ def test_store_release_at_cycle_boundary_preserves_csa_points(
     )
     assert response.status_code == 201, response.json()
     order_id = response.json()["data"]["id"]
-    StoreOrder.objects.filter(pk=order_id).update(expires_at=tomorrow + timedelta(hours=2))
     monkeypatch.setattr(timezone, "now", lambda: tomorrow)
     ensure_due_cycles(member)
     cancel_store_order(order_id=order_id, actor=user, idempotency_key=uuid.uuid4(), reason="cancel")
@@ -1047,7 +1049,7 @@ def test_native_csa_order_count_uses_authoritative_buyer(context, access_token):
     assert line.quota_quantity == 2 and line.quota_units == 2 and line.cash_quantity == 0
     assert order.shipping_fee_vnd == order.subtotal_vnd == order.total_vnd == 0
     assert order.shipping_discount_reason == "csa_round"
-    assert order.payment_status == "not_required" and order.expires_at is None
+    assert order.payment_status == "not_required"
     assert all(getattr(order, key) == value for key, value in selected.address_snapshot.items())
     assert order.recipient_name_snapshot == user.name
     assert order.phone_e164_snapshot == user.login_phone_number

@@ -172,28 +172,3 @@ def check_coupon_customer(*, coupon, user):
         raise CouponError("coupon_authentication_required")
     if CouponUsage.objects.filter(coupon=coupon, user=user, released_at__isnull=True).exists():
         raise CouponError("coupon_already_used")
-
-
-def store_coupon_snapshot(*, coupon, subtotal_vnd, now, check_availability=True):
-    check_coupon_availability(
-        coupon=coupon, scope="store", now=now, check_availability=check_availability
-    )
-    subtotal = _whole_vnd(subtotal_vnd)
-    if coupon.minimum_amount is not None and subtotal < coupon.minimum_amount:
-        raise CouponError("coupon_minimum_amount_not_met")
-    _, value, maximum, discount = calculate_coupon_discount(
-        discount_type=coupon.discount_type,
-        discount_value=coupon.discount_value,
-        maximum_discount_amount=coupon.maximum_discount_amount,
-        initial_payment_amount=subtotal,
-    )
-    return {
-        "id": str(coupon.pk),
-        "code": coupon.code,
-        "discount_type": coupon.discount_type,
-        "discount_value": format(value, "f"),
-        "maximum_discount_amount": format(maximum, "f") if maximum is not None else None,
-        "subtotal_vnd": int(subtotal),
-        "eligible_subtotal_vnd": int(subtotal),
-        "discount_amount_vnd": int(discount),
-    }

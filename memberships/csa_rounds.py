@@ -12,7 +12,14 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from commerce.inventory import WAITING_STATES, inventory_capacity
-from commerce.models import Product, StoreOrder, StoreOrderLine
+from commerce.models import (
+    Product,
+    StoreOrder,
+    StoreOrderLine,
+    StoreOrderSource,
+    StoreOrderStatus,
+    StorePaymentStatus,
+)
 from commerce.public_catalog import _public_product_filter
 from commerce.sale_quantity import SaleMode
 from commerce.store_orders import (
@@ -566,7 +573,6 @@ def _quota_candidates(membership, selection, group_ids, *, lock=True):
             released_at__isnull=True,
             consumed_at__isnull=True,
             line__order__status__in=WAITING_STATES,
-            line__order__expires_at__gt=timezone.now(),
         )
         .values("cycle_quota_id")
         .annotate(total=Sum("units"))
@@ -792,13 +798,11 @@ def _reverse_usage(selection, actor, reason):
     selection.current_usage = None
 
 
-def _consume(selection, actor):
-    _reverse_usage(selection, actor, "CSA reselection")
-    holds = list(
-        selection.quota_holds.select_related("cycle_quota__product_snapshot").order_by(
-            "cycle_quota_id"
-        )
-    )
+def _apply_usage(selection, actor, parts):
+    """Spend quota for the selection.
+
+    ``parts`` lists (quota Product id, snapshot id, cycle quota id, units).
+    """
     usage = MembershipUsageOrder.objects.create(
         membership=selection.membership,
         idempotency_key=uuid.uuid4(),
@@ -808,22 +812,71 @@ def _consume(selection, actor):
     )
     snapshots = dict(selection.membership.product_snapshots.values_list("product_id", "id"))
     by_snapshot = defaultdict(list)
-    for hold in holds:
-        snapshot = hold.cycle_quota.product_snapshot
-        by_snapshot[snapshots.get(snapshot.product_id, snapshot.pk)].append(hold)
+    for product_id, snapshot_id, quota_id, units in parts:
+        by_snapshot[snapshots.get(product_id, snapshot_id)].append((quota_id, units))
     for snapshot_id, group in by_snapshot.items():
         line = MembershipUsageLine.objects.create(
-            order=usage, product_snapshot_id=snapshot_id, units=sum(h.units for h in group)
+            order=usage, product_snapshot_id=snapshot_id, units=sum(units for _, units in group)
         )
-        for hold in group:
-            quota = MembershipCycleQuota.objects.select_for_update().get(pk=hold.cycle_quota_id)
-            if quota.remaining_units < hold.units:
+        for quota_id, units in group:
+            quota = MembershipCycleQuota.objects.select_for_update().get(pk=quota_id)
+            if quota.remaining_units < units:
                 _fail("csa_quota_insufficient")
-            quota.remaining_units -= hold.units
+            quota.remaining_units -= units
             quota.save(update_fields=["remaining_units"])
-            MembershipUsageAllocation.objects.create(line=line, cycle_quota=quota, units=hold.units)
+            MembershipUsageAllocation.objects.create(line=line, cycle_quota=quota, units=units)
     selection.current_usage = usage
+
+
+def _consume(selection, actor):
+    _reverse_usage(selection, actor, "CSA reselection")
+    holds = selection.quota_holds.select_related("cycle_quota__product_snapshot").order_by(
+        "cycle_quota_id"
+    )
+    _apply_usage(
+        selection,
+        actor,
+        [
+            (
+                hold.cycle_quota.product_snapshot.product_id,
+                hold.cycle_quota.product_snapshot_id,
+                hold.cycle_quota_id,
+                hold.units,
+            )
+            for hold in holds
+        ],
+    )
     selection.quota_holds.all().delete()
+
+
+def keep_prepared_usage(selection, lines, actor):
+    """Return the quota of quantities taken off when the order is prepared.
+
+    The applied usage is reversed and a new one records what the order keeps, so the
+    returned part stays on record as a reversal.
+    """
+    usage = MembershipUsageOrder.objects.select_for_update().get(pk=selection.current_usage_id)
+    kept = defaultdict(Decimal)
+    for line in lines:
+        kept[line.quota_group_id] += line.quota_units
+    used = Decimal(0)
+    parts = []
+    for allocation in (
+        MembershipUsageAllocation.objects.filter(line__order=usage)
+        .select_related("line__product_snapshot", "cycle_quota__cycle")
+        .order_by("cycle_quota__cycle__sequence", "cycle_quota_id")
+    ):
+        snapshot = allocation.line.product_snapshot
+        used += allocation.units
+        take = min(allocation.units, kept[snapshot.product_id])
+        if take:
+            kept[snapshot.product_id] -= take
+            parts.append((snapshot.product_id, snapshot.pk, allocation.cycle_quota_id, take))
+    if sum(units for *_, units in parts) == used:
+        return
+    _reverse_usage(selection, actor, f"Order {selection.order.reference_code} prepared")
+    _apply_usage(selection, actor, parts)
+    selection.save(update_fields=["current_usage", "updated_at"])
 
 
 def _write_order(selection):
@@ -835,17 +888,19 @@ def _write_order(selection):
     order = selection.order
     if order is None:
         order = StoreOrder.objects.create(
+            source=StoreOrderSource.CSA_ROUND,
             buyer_user=selection.membership.user,
             create_idempotency_key=uuid.uuid4(),
             request_fingerprint=str(selection.pk),
             reference_code=_reference_code(),
             locale=selection.locale,
-            status="pending_review",
-            payment_status="not_required",
+            status=StoreOrderStatus.PENDING_REVIEW,
+            payment_status=StorePaymentStatus.NOT_REQUIRED,
             subtotal_vnd=0,
             shipping_fee_vnd=0,
             total_vnd=0,
-            expires_at=None,
+            ordered_subtotal_vnd=0,
+            ordered_total_vnd=0,
             shipping_discount_reason="csa_round",
             **selection.address_snapshot,
         )
@@ -873,6 +928,10 @@ def _write_order(selection):
             quota_units=Decimal(s["quota_cost"]) * line.quantity,
             cash_quantity=0,
             cash_subtotal_vnd=0,
+            ordered_quantity=line.quantity,
+            ordered_quota_quantity=line.quantity,
+            ordered_cash_quantity=0,
+            ordered_cash_subtotal_vnd=0,
         )
 
 
@@ -899,7 +958,7 @@ def reopen_selection(*, selection_id, actor, deadline, now=None, expected_revisi
         _fail("csa_reselection_deadline_invalid")
     if (
         selection.state not in ("locked", "confirmed", "reselecting")
-        or (selection.order.status != "pending_review")
+        or (selection.order.status != StoreOrderStatus.PENDING_REVIEW)
         or (selection.state == "reselecting" and now >= selection.reopen_until)
     ):
         _fail("csa_selection_locked")
@@ -979,7 +1038,7 @@ def cancel_selection(*, selection_id, actor, reason):
     _lock_selection_identities(selection, actor)
     Membership.objects.select_for_update().get(pk=selection.membership_id)
     selection = CSASelection.objects.select_for_update().get(pk=selection_id)
-    if selection.order_id and selection.order.approved_at:
+    if selection.order_id and selection.order.prepared_at:
         _fail("csa_order_already_allocated")
     return _cancel_locked(selection, actor, reason)
 

@@ -992,6 +992,9 @@ def allocate_historical_farm_batch(source, status, *, restocked=False):
         subtotal_vnd=10000,
         shipping_fee_vnd=0,
         total_vnd=10000,
+        source="customer",
+        ordered_subtotal_vnd=10000,
+        ordered_total_vnd=10000,
     )
     line = StoreOrderLine.objects.create(
         order=order,
@@ -1005,6 +1008,10 @@ def allocate_historical_farm_batch(source, status, *, restocked=False):
         quantity=1,
         cash_quantity=1,
         cash_subtotal_vnd=10000,
+        ordered_quantity=1,
+        ordered_quota_quantity=0,
+        ordered_cash_quantity=1,
+        ordered_cash_subtotal_vnd=10000,
     )
     allocation = StoreStockAllocation.objects.create(line=line, batch=batch, quantity=1)
     for kind in ["sale", "restock"] if restocked else ["sale"]:

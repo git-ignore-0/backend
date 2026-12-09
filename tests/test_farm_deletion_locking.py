@@ -18,7 +18,6 @@ from commerce.models import (
 from commerce.serializers import StoreCheckoutSerializer
 from commerce.store_orders import (
     StoreOrderError,
-    approve_store_order,
     cancel_store_order,
     create_store_checkout,
 )
@@ -39,7 +38,7 @@ from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_farm_lifecycle_locking import record_resource_locks, second_product_at_same_farm
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
 from tests.test_product_lifecycle_locking import run_in_lock_order
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import confirm_and_prepare, guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -286,7 +285,7 @@ def test_mysql_farm_deletion_and_store_approval_serialize(
 
     def approve():
         with transaction.atomic():
-            approve_store_order(
+            confirm_and_prepare(
                 order_id=order.pk,
                 actor=active_user,
                 idempotency_key=uuid.uuid4(),

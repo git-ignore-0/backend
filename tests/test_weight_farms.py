@@ -342,7 +342,9 @@ def test_weight_supply_changes_keep_gram_reservations_on_assigned_farm(
         subtotal_vnd=361000,
         shipping_fee_vnd=0,
         total_vnd=361000,
-        expires_at=timezone.now() + timedelta(hours=1),
+        source="customer",
+        ordered_subtotal_vnd=361000,
+        ordered_total_vnd=361000,
     )
     line = StoreOrderLine.objects.create(
         order=order,
@@ -354,6 +356,10 @@ def test_weight_supply_changes_keep_gram_reservations_on_assigned_farm(
         quantity=2000,
         cash_quantity=2000,
         cash_subtotal_vnd=361000,
+        ordered_quantity=2000,
+        ordered_quota_quantity=0,
+        ordered_cash_quantity=2000,
+        ordered_cash_subtotal_vnd=361000,
     )
     hold = StoreStockReservation.objects.create(
         line=line, product=weight_source.product, farm=weight_source.farm, quantity=2000

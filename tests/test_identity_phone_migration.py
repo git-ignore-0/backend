@@ -189,6 +189,9 @@ def test_upgrade_from_0003_preserves_identity_and_related_data(legacy_schema):
         subtotal_vnd=100,
         shipping_fee_vnd=0,
         total_vnd=100,
+        source="customer",
+        ordered_subtotal_vnd=100,
+        ordered_total_vnd=100,
     )
     # Outbox holds Core UUID used by forum; never rewrite historical payloads.
     apps.get_model("identity", "IdentityEvent").objects.create(

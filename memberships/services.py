@@ -741,7 +741,6 @@ def ensure_due_cycles(
                 released_at__isnull=True,
                 consumed_at__isnull=True,
                 line__order__status__in=WAITING_STATES,
-                line__order__expires_at__gt=timezone.now(),
             )
             .values("cycle_quota_id")
             .annotate(total=Round(Sum("units"), precision=2))
@@ -802,7 +801,6 @@ def quota_availability_rows(
         released_at__isnull=True,
         consumed_at__isnull=True,
         line__order__status__in=WAITING_STATES,
-        line__order__expires_at__gt=timezone.now(),
     )
     reserved = {
         row["cycle_quota_id"]: row["total"]

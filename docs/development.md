@@ -34,13 +34,9 @@ After editing translations, run the command below and commit both the `.po` and 
 .venv/bin/python scripts/compile_translations.py
 ```
 
-## Expiry workers
+## Scheduled workers
 
-```bash
-.venv/bin/python manage.py expire_store_orders --batch-size 200 --verbosity 0
-```
-
-Run this worker periodically to process eligible orders that have reached `expires_at`, including new orders created in the CMS. See the [command](../commerce/management/commands/expire_store_orders.py) and [Store service](../commerce/store_orders.py).
+Store orders never expire, so no worker processes them.
 
 ```bash
 .venv/bin/python manage.py close_stock_batches --batch-size 500 --verbosity 0

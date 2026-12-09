@@ -12,9 +12,7 @@ from commerce.models import CatalogTreeLock, StoreOrder, StoreOrderStatus, Store
 from commerce.serializers import StoreCheckoutSerializer
 from commerce.store_orders import (
     StoreOrderError,
-    approve_store_order,
     create_store_checkout,
-    restock_store_order,
 )
 from farms import services
 from memberships import csa_rounds
@@ -24,7 +22,6 @@ from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import overlapping_reservation_case as overlapping_reservation_case
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_lifecycle_locking import allocated_selection as allocated_selection
-from tests.test_farm_lifecycle_locking import cancel_native_order
 from tests.test_farm_source_lifecycle_mysql import source_command
 from tests.test_farmer_supply_requests import (
     decide,
@@ -38,7 +35,7 @@ from tests.test_product_lifecycle_locking import isolate_side_effects as isolate
 from tests.test_product_lifecycle_locking import run_in_lock_order
 from tests.test_single_farm_inventory import strand_supply
 from tests.test_single_farm_lifecycle import add_backup_farm, batch_command
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import confirm_and_prepare, guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -63,11 +60,11 @@ def checkout(product, *, quantity, expected):
 
 
 def approve(order, actor, farm, key=None):
-    return approve_store_order(
+    return confirm_and_prepare(
         order_id=order.pk,
         actor=actor,
         idempotency_key=key or uuid.uuid4(),
-        sources=[{"line_id": order.lines.get().pk, "farm_id": farm.pk}],
+        farm_id=farm.pk,
     )
 
 
@@ -77,7 +74,6 @@ def stranded_order(store_product, payment_settings, monkeypatch):
     order = checkout(store_product, quantity=4, expected=10)
     target = add_backup_farm(store_product, 4)
     strand_supply(original, monkeypatch)
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
     return order, target
 
 
@@ -85,7 +81,7 @@ def assert_recovered(order, target):
     assert order.lines.get().stock_reservations.get().released_at is not None
     allocation = order.lines.get().stock_allocations.get()
     assert (allocation.batch.farm_product.farm_id, allocation.quantity) == (target.pk, 4)
-    assert order.actions.filter(action="approve").count() == 1
+    assert order.actions.filter(action="prepare").count() == 1
 
 
 @pytest.mark.parametrize("checkout_first", [True, False], ids=["checkout-first", "approval-first"])
@@ -266,7 +262,7 @@ def test_checkout_and_farm_switch_serialize_without_stealing_a_hold(
         assert order.status == StoreOrderStatus.PENDING_REVIEW
         assert (reservation.farm_id, reservation.released_at) == (original.pk, None)
         assert not StoreStockMovement.objects.exists()
-        assert not order.actions.filter(action="approve").exists()
+        assert not order.actions.filter(action="prepare").exists()
     else:
         assert approval.result().pk == order.pk
         with pytest.raises(StoreOrderError, match="^store_requote_required$") as exc:
@@ -275,7 +271,7 @@ def test_checkout_and_farm_switch_serialize_without_stealing_a_hold(
         assert reservation.released_at is not None
         allocation = order.lines.get().stock_allocations.get()
         assert (allocation.batch.farm_product.farm_id, allocation.quantity) == (target.pk, 6)
-        assert order.actions.filter(action="approve").count() == 1
+        assert order.actions.filter(action="prepare").count() == 1
 
 
 @pytest.mark.parametrize("same_key", [True, False], ids=["same-key", "different-key"])
@@ -298,7 +294,7 @@ def test_two_approvals_create_one_receipt_and_one_farm_allocation(
     else:
         with pytest.raises(StoreOrderError, match="^store_order_state_conflict$"):
             second.result()
-    assert order.actions.filter(action="approve").count() == 1
+    assert order.actions.filter(action="prepare").count() == 1
     allocation = order.lines.get().stock_allocations.get()
     assert (allocation.quantity, allocation.batch.farm_product.farm_id) == (4, farm.pk)
     assert list(allocation.movements.values_list("kind", "quantity")) == [("sale", 4)]
@@ -341,7 +337,7 @@ def test_approval_switch_and_target_source_lifecycle_are_atomic(
             approval.result()
         assert (reservation.farm_id, reservation.released_at) == (original.pk, None)
         assert not StoreStockMovement.objects.exists()
-        assert not order.actions.filter(action="approve").exists()
+        assert not order.actions.filter(action="prepare").exists()
     else:
         assert approval.result().pk == order.pk
         conflict = {"remove": "farm_product_has_open_allocations", "reduce": "stock_sold"}.get(
@@ -356,40 +352,7 @@ def test_approval_switch_and_target_source_lifecycle_are_atomic(
         allocation = order.lines.get().stock_allocations.get()
         assert (allocation.batch_id, allocation.quantity) == (batch.pk, 4)
         assert list(allocation.movements.values_list("kind", "quantity")) == [("sale", 4)]
-        assert order.actions.filter(action="approve").count() == 1
-
-
-@pytest.mark.parametrize("restock_first", [True, False], ids=["restock-first", "checkout-first"])
-def test_checkout_and_historical_restock_share_farm_capacity(
-    context, allocated_selection, payment_settings, restock_first
-):
-    actor, product, *_ = context
-    cancelled = cancel_native_order(allocated_selection, actor)
-    allocation = cancelled.lines.get().stock_allocations.get()
-    farm = allocation.batch.farm_product.farm
-    baseline = allocation.batch.quantity_units - allocation.quantity
-    guest, restock = run_in_lock_order(
-        partial(checkout, product, quantity=1, expected=baseline),
-        partial(
-            restock_store_order,
-            order_id=cancelled.pk,
-            actor=actor,
-            idempotency_key=uuid.uuid4(),
-            allocations=[{"allocation_id": allocation.pk, "quantity": 1}],
-        ),
-        left_first=not restock_first,
-    )
-
-    assert restock.result().pk == cancelled.pk
-    assert allocation.movements.get(kind="restock").quantity == 1
-    if restock_first:
-        with pytest.raises(StoreOrderError, match="^store_requote_required$") as caught:
-            guest.result()
-        assert caught.value.context["available_quantity"] == baseline + 1
-        assert StoreOrder.objects.count() == 1
-    else:
-        reservation = guest.result().lines.get().stock_reservations.get()
-        assert (reservation.farm_id, reservation.quantity) == (farm.pk, 1)
+        assert order.actions.filter(action="prepare").count() == 1
 
 
 @pytest.mark.parametrize("reopen_first", [True, False], ids=["reopen-first", "approve-first"])

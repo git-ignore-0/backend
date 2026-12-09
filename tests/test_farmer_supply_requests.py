@@ -756,6 +756,9 @@ def test_reject_preserves_existing_identity_references(
             subtotal_vnd=10000,
             shipping_fee_vnd=0,
             total_vnd=10000,
+            source="customer",
+            ordered_subtotal_vnd=10000,
+            ordered_total_vnd=10000,
         )
         StoreOrderLine.objects.create(
             order=order,
@@ -769,6 +772,10 @@ def test_reject_preserves_existing_identity_references(
             quantity=1,
             cash_quantity=1,
             cash_subtotal_vnd=10000,
+            ordered_quantity=1,
+            ordered_quota_quantity=0,
+            ordered_cash_quantity=1,
+            ordered_cash_subtotal_vnd=10000,
         )
     assert decide(farm_admin_api, pending["id"], "reject", reason="Test").status_code == 200
     url = f"/api/v1/admin/store-products/{product.pk}"

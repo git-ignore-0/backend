@@ -92,6 +92,9 @@ def order_row(user, **fields):
         shipping_fee_vnd=0,
         total_vnd=1000,
         **fields,
+        source="admin" if "admin_creation_receipt" in fields else "customer",
+        ordered_subtotal_vnd=1000,
+        ordered_total_vnd=1000,
     )
 
 
@@ -382,7 +385,7 @@ def test_exact_owner_includes_historical_orders_and_preserves_receipt_branch(cms
     historical = order_row(
         active_user,
         status="delivered",
-        is_historical=True,
+        admin_initial_status="delivered",
         delivery_date=date(2026, 1, 1),
         admin_creation_receipt=receipt,
     )

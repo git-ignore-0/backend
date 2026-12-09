@@ -35,6 +35,22 @@ from tests.test_weight_farms import assert_weight_snapshot
 WEIGHT_CONTRACT = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
 
 
+def prepare(admin, order, farm_id, **headers):
+    """Confirm a waiting order, then prepare every line in full from ``farm_id``."""
+    url = f"/api/v1/admin/store-orders/{order['id']}"
+    if StoreOrder.objects.get(pk=order["id"]).status == "pending_review":
+        body = {"idempotency_key": str(uuid4())}
+        confirmed = admin.post(f"{url}/confirm", body, format="json", **headers)
+        if confirmed.status_code != 200:
+            return confirmed
+    lines = [
+        {"line_id": line["id"], "quantity": line["quantity"], "farm_id": str(farm_id)}
+        for line in order["lines"]
+    ]
+    body = {"idempotency_key": str(uuid4()), "lines": lines}
+    return admin.post(f"{url}/prepare", body, format="json", **headers)
+
+
 @pytest.fixture
 def weight_product(settings):
     settings.COMMERCE_WEIGHT_ENABLED = True
@@ -307,19 +323,7 @@ def test_v1_unit_checkout_respects_safe_total(
     assert quoted.status_code == 200, quoted.data
     assert created.status_code == 201, created.data
     order = created.json()["data"]
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{order['id']}/approve",
-        {
-            "idempotency_key": str(uuid4()),
-            "sources": [
-                {
-                    "line_id": order["lines"][0]["id"],
-                    "farm_id": str(store_product.farm_offers.get().farm_id),
-                }
-            ],
-        },
-        format="json",
-    )
+    approved = prepare(admin, order, store_product.farm_offers.get().farm_id)
     assert approved.status_code == 200, approved.data
     assert approved.json()["data"]["total_vnd"] == str(total)
 
@@ -343,23 +347,15 @@ def test_zero_total_weight_order_allocates_and_completes_on_delivery(
     assert order["lines"][0]["cash_subtotal_vnd"] == order["total_vnd"] == "0"
     assert order["payment_status"] == StorePaymentStatus.NOT_REQUIRED
     url = f"/api/v1/admin/store-orders/{order['id']}"
-    approved = admin.post(
-        f"{url}/approve",
-        {
-            "idempotency_key": str(uuid4()),
-            "sources": [
-                {
-                    "line_id": order["lines"][0]["id"],
-                    "farm_id": str(weight_product.farm_offers.get().farm_id),
-                }
-            ],
-        },
-        format="json",
-        **WEIGHT_CONTRACT,
-    )
+    farm_id = weight_product.farm_offers.get().farm_id
+    approved = prepare(admin, order, farm_id, **WEIGHT_CONTRACT)
     assert approved.status_code == 200, approved.data
     assert approved.json()["data"]["status"] == "pending_delivery"
     assert StoreStockMovement.objects.get().quantity == 1
+    shipping = admin.post(
+        f"{url}/start-delivery", {"idempotency_key": str(uuid4())}, format="json", **WEIGHT_CONTRACT
+    )
+    assert shipping.status_code == 200, shipping.data
     delivered = admin.post(
         f"{url}/deliver", {"idempotency_key": str(uuid4())}, format="json", **WEIGHT_CONTRACT
     )
@@ -415,18 +411,11 @@ def test_mixed_order_has_fixed_total_and_weight_allocation(
     order = created.json()["data"]
     assert order["subtotal_vnd"] == "146568"
     assert [line["cash_subtotal_vnd"] for line in order["lines"]] == ["96568", "50000"]
-    url = f"/api/v1/admin/store-orders/{order['id']}/approve"
-    approval = {
-        "idempotency_key": str(uuid4()),
-        "sources": [
-            {"line_id": line["id"], "farm_id": str(weight_batch.farm_product.farm_id)}
-            for line in order["lines"]
-        ],
-    }
-    rejected = admin.post(url, approval, format="json")
+    farm_id = weight_batch.farm_product.farm_id
+    rejected = prepare(admin, order, farm_id)
     assert rejected.status_code == 409, rejected.data
     assert not StoreStockMovement.objects.exists()
-    approved = admin.post(url, approval, format="json", **WEIGHT_CONTRACT)
+    approved = prepare(admin, order, farm_id, **WEIGHT_CONTRACT)
     assert approved.status_code == 200, approved.data
     assert approved.data["data"]["total_vnd"] == "176568"
     assert StoreStockMovement.objects.get(batch=weight_batch).quantity == 535
@@ -457,7 +446,7 @@ def test_historical_admin_weight_uses_historical_rate_and_no_stock(admin, weight
     )
     assert created.status_code == 201, created.data
     order = StoreOrder.objects.get()
-    assert order.is_historical
+    assert order.admin_initial_status == "delivered"
     assert order.lines.get().quantity == 50
     assert order.lines.get().sale_mode_snapshot == "weight"
     assert not StoreStockReservation.objects.exists()
@@ -475,6 +464,7 @@ def test_admin_weight_checkout_rechecks_delivery_date_after_receipt_claim(
     url = "/api/v1/admin/store-orders"
     body = order_body(weight_product, quantity=535)
     body["lines"][0]["sale_mode"] = "weight"
+    body["delivery_date"] = today.isoformat()
     quoted = admin.post(f"{url}/quote", body, format="json", **WEIGHT_CONTRACT)
     assert quoted.status_code == 200, quoted.data
     payload = {
@@ -518,14 +508,19 @@ def test_weight_source_suggestion_covers_a_line_above_legacy_allocation_cap(
     )
     assert created.status_code == 201, created.json()
     order_id = created.json()["data"]["id"]
+    confirmed = admin.post(
+        f"/api/v1/admin/store-orders/{order_id}/confirm",
+        {"idempotency_key": str(uuid4())},
+        format="json",
+        **WEIGHT_CONTRACT,
+    )
+    assert confirmed.status_code == 200, confirmed.data
     detail = admin.get(f"/api/v1/admin/store-orders/{order_id}", **WEIGHT_CONTRACT)
     assert detail.status_code == 200, detail.data
     assert [row["quantity"] for row in detail.data["data"]["allocation_suggestion"]] == [quantity]
 
 
-def test_legacy_weight_order_read_leaves_expiry_for_a_compatible_request(
-    client, weight_product, payment_settings
-):
+def test_legacy_client_cannot_read_a_weight_order(client, weight_product, payment_settings):
     payload = guest_payload(weight_product, quantity=535, expected_available=2000)
     payload["delivery_date"] = payload["delivery_date"].isoformat()
     payload["lines"][0].update(sale_mode="weight", expected_unit_price_vnd=180_500)
@@ -538,10 +533,7 @@ def test_legacy_weight_order_read_leaves_expiry_for_a_compatible_request(
     )
     assert created.status_code == 201, created.json()
     data = created.json()["data"]
-    order = StoreOrder.objects.get(pk=data["id"])
-    order.expires_at = timezone.now() - timedelta(seconds=1)
-    order.save(update_fields=["expires_at"])
-    url = f"/api/v1/public/store-orders/{order.pk}"
+    url = f"/api/v1/public/store-orders/{data['id']}"
     access = {"HTTP_X_STORE_ACCESS_TOKEN": data["guest_access_token"]}
 
     legacy = client.get(url, **access)
@@ -549,11 +541,4 @@ def test_legacy_weight_order_read_leaves_expiry_for_a_compatible_request(
     assert legacy.json() == {"errors": [{"code": "commerce_contract_upgrade_required"}]}
     assert legacy.headers["Cache-Control"] == "private, no-store"
     assert legacy.headers["Pragma"] == "no-cache"
-    order.refresh_from_db()
-    assert order.status == "pending_review"
-    assert StoreStockReservation.objects.get().released_at is None
-
     assert client.get(url, **access, **WEIGHT_CONTRACT).status_code == 200
-    order.refresh_from_db()
-    assert order.status == "cancelled"
-    assert StoreStockReservation.objects.get().released_at is not None

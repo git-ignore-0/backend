@@ -49,7 +49,8 @@ def _reject(queryset, reason, *fields):
         raise FarmProductLifecyclePreflightError(f"{reason}: {identifiers}")
 
 
-def _check_ledger(batch, line, allocation, movement):
+def _check_ledger(batch, line, allocation, movement, *, committed_at="approved_at"):
+    """``committed_at`` names the order column set when stock is committed (renamed later)."""
     _reject(
         movement.exclude(
             Q(kind__in=("sale", "restock"), quantity__gt=0)
@@ -71,8 +72,8 @@ def _check_ledger(batch, line, allocation, movement):
     )
     _reject(
         line.annotate(allocated=Sum("stock_allocations__quantity", default=0)).exclude(
-            Q(order__approved_at__isnull=False, allocated=F("quantity"))
-            | Q(order__approved_at__isnull=True, allocated=0)
+            Q(**{f"order__{committed_at}__isnull": False}, allocated=F("quantity"))
+            | Q(**{f"order__{committed_at}__isnull": True}, allocated=0)
         ),
         "order_line_allocation_total",
     )

@@ -1,4 +1,4 @@
-"""Goods first, payment on delivery: approval takes stock, the Admin confirms money last."""
+"""The order lifecycle: confirm, prepare the real quantities, ship, deliver, then collect."""
 
 import uuid
 from datetime import datetime, time, timedelta
@@ -10,6 +10,7 @@ from rest_framework.test import APIClient
 
 from commerce import store_orders as services
 from commerce.models import StoreOrder, StoreOrderAction, StoreStockMovement
+from commerce.sale_quantity import line_subtotal_vnd
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -27,19 +28,36 @@ def checkout(product, *, days=1):
     return StoreOrder.objects.get(pk=data["id"]), data["guest_access_token"]
 
 
-def approve(order, actor):
-    line = order.lines.get()
-    return services.approve_store_order(
-        order_id=order.pk,
-        actor=actor,
-        idempotency_key=uuid.uuid4(),
-        allocations=[
-            {
-                "line_id": line.pk,
-                "batch_id": line.product.farm_offers.get().stock_batches.get().pk,
-                "quantity": line.quantity,
-            }
-        ],
+def stock(product):
+    """What a buyer could still order: physical stock less the holds."""
+    from commerce.inventory import inventory_capacity
+
+    return inventory_capacity([product.pk], now=timezone.now()).maximum(product.pk)
+
+
+def confirm(order, actor, *, key=None):
+    return services.confirm_store_order(
+        order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4()
+    )
+
+
+def prepare(order, actor, *, quantity=None, key=None):
+    lines = [
+        {
+            "line_id": line.pk,
+            "quantity": line.quantity if quantity is None else quantity,
+            "farm_id": line.product.farm_offers.get().farm_id,
+        }
+        for line in order.lines.select_related("product")
+    ]
+    return services.prepare_store_order(
+        order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4(), lines=lines
+    )
+
+
+def start_delivery(order, actor, *, key=None):
+    return services.start_store_delivery(
+        order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4()
     )
 
 
@@ -59,82 +77,292 @@ def record_payment(order, actor, *, key=None, method="cash", note=""):
     )
 
 
-def test_checkout_waits_for_review_until_delivery_end_without_payment_details(store_product):
-    order, _ = checkout(store_product)
-    assert order.status == "pending_review"
-    assert order.payment_status == "unconfirmed"
-    assert order.payment_method == ""
-    assert order.transfer_content is None
-    assert order.account_number_snapshot == ""
-    assert order.expires_at == datetime.combine(
-        order.delivery_date + timedelta(days=1), time.min, VIETNAM
+def cancel(order, actor, *, key=None, reason="Hết hàng"):
+    return services.cancel_store_order(
+        order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4(), reason=reason
     )
 
 
-def test_approval_takes_stock_and_waits_for_delivery_without_deadline(store_product, active_user):
-    order, _ = checkout(store_product)
-    approved = approve(order, active_user)
-    assert approved.status == "pending_delivery"
-    assert approved.payment_status == "unconfirmed"
-    assert approved.expires_at is None
-    assert StoreStockMovement.objects.filter(line__order=order, kind="sale").count() == 1
+def change_date(order, actor, day, *, key=None):
+    return services.change_store_delivery_date(
+        order_id=order.pk, actor=actor, idempotency_key=key or uuid.uuid4(), delivery_date=day
+    )
 
 
-def test_delivery_then_payment_confirmation_completes_the_order(store_product, active_user):
+def advance(order, actor, status):
+    """Move an order through the lifecycle up to ``status``."""
+    steps = [
+        ("preparing", confirm),
+        ("pending_delivery", prepare),
+        ("shipping", start_delivery),
+        ("delivered", deliver),
+    ]
+    order_of = ["pending_review", *(reached for reached, _ in steps)]
+    for reached, step in steps[order_of.index(order.status) :]:
+        if order.status == status:
+            break
+        order = step(order, actor)
+        assert order.status == reached
+    return order
+
+
+def test_checkout_waits_for_review_and_keeps_the_ordered_amounts(store_product):
     order, _ = checkout(store_product)
-    approve(order, active_user)
+    line = order.lines.get()
+    assert (order.status, order.source, order.payment_status) == (
+        "pending_review",
+        "customer",
+        "unconfirmed",
+    )
+    assert order.payment_method == ""
+    assert order.transfer_content is None
+    assert (order.ordered_subtotal_vnd, order.ordered_total_vnd) == (90_000, 120_000)
+    assert (line.ordered_quantity, line.ordered_cash_quantity, line.ordered_quota_quantity) == (
+        2,
+        2,
+        0,
+    )
+    assert line.ordered_cash_subtotal_vnd == 90_000
+    assert services.allowed_order_actions(order, admin=False) == ["cancel"]
+    assert services.allowed_order_actions(order, admin=True) == [
+        "confirm",
+        "cancel",
+        "change_delivery_date",
+    ]
+
+
+def test_each_step_moves_forward_once_and_records_who_did_it(store_product, active_user):
+    order, _ = checkout(store_product)
+    confirmed = confirm(order, active_user)
+    assert (confirmed.status, confirmed.confirmed_by) == ("preparing", active_user)
+    # Confirming only keeps the stock held.
+    assert stock(store_product) == 8
+    assert not StoreStockMovement.objects.exists()
+    assert services.allowed_order_actions(confirmed, admin=True) == [
+        "prepare",
+        "cancel",
+        "change_delivery_date",
+    ]
+    prepared = prepare(order, active_user)
+    assert (prepared.status, prepared.prepared_by) == ("pending_delivery", active_user)
+    assert StoreStockMovement.objects.get(kind="sale").quantity == 2
+    assert stock(store_product) == 8
+    shipping = start_delivery(order, active_user)
+    assert (shipping.status, shipping.shipping_by) == ("shipping", active_user)
+    assert services.allowed_order_actions(shipping, admin=True) == ["deliver", "cancel"]
     delivered = deliver(order, active_user)
-    assert delivered.status == "delivered"
-    assert delivered.payment_status == "unconfirmed"
-    key = uuid.uuid4()
-    paid = record_payment(order, active_user, key=key, method="bank_transfer", note="Bank app")
-    assert paid.status == "completed"
-    assert paid.payment_status == "received"
-    assert paid.payment_method == "bank_transfer"
-    assert paid.payment_received_by == active_user
+    assert (delivered.status, delivered.payment_status) == ("delivered", "unconfirmed")
+    assert services.allowed_order_actions(delivered, admin=True) == ["record_payment"]
+    paid = record_payment(order, active_user, method="bank_transfer", note="Bank app")
+    assert (paid.status, paid.payment_status, paid.payment_method) == (
+        "completed",
+        "received",
+        "bank_transfer",
+    )
     assert paid.reconciliation_note == "Bank app"
-    replay = record_payment(order, active_user, key=key, method="bank_transfer", note="Bank app")
+    assert services.allowed_order_actions(paid, admin=True) == []
+    assert all(
+        value is not None
+        for value in (paid.confirmed_at, paid.prepared_at, paid.shipping_at, paid.delivered_at)
+    )
+
+
+@pytest.mark.parametrize(
+    "status,action",
+    [
+        ("pending_review", "prepare"),
+        ("pending_review", "start_delivery"),
+        ("pending_review", "deliver"),
+        ("preparing", "confirm"),
+        ("preparing", "start_delivery"),
+        ("pending_delivery", "prepare"),
+        ("pending_delivery", "deliver"),
+        ("shipping", "start_delivery"),
+        ("delivered", "deliver"),
+    ],
+)
+def test_actions_from_the_wrong_status_conflict(store_product, active_user, status, action):
+    order = advance(checkout(store_product)[0], active_user, status)
+    step = {
+        "confirm": confirm,
+        "prepare": prepare,
+        "start_delivery": start_delivery,
+        "deliver": deliver,
+    }[action]
+    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
+        step(order, active_user)
+    order.refresh_from_db()
+    assert order.status == status
+
+
+def test_payment_waits_for_delivery_and_is_recorded_once(store_product, active_user):
+    order, _ = checkout(store_product)
+    for status in ("pending_review", "preparing", "pending_delivery", "shipping"):
+        order = advance(order, active_user, status)
+        with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
+            record_payment(order, active_user)
+    deliver(order, active_user)
+    key = uuid.uuid4()
+    paid = record_payment(order, active_user, key=key)
+    replay = record_payment(order, active_user, key=key)
     assert replay.payment_received_at == paid.payment_received_at
     with pytest.raises(services.StoreOrderError, match="store_idempotency_conflict"):
-        record_payment(order, active_user, key=key, method="cash", note="Bank app")
+        record_payment(order, active_user, key=key, method="bank_transfer")
     with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
         record_payment(order, active_user)
     assert StoreOrderAction.objects.filter(order=order, action="record_payment").count() == 1
 
 
-def test_payment_cannot_be_confirmed_before_delivery(store_product, active_user):
+def test_new_actions_replay_their_key_and_reject_a_changed_request(store_product, active_user):
     order, _ = checkout(store_product)
-    with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
-        record_payment(order, active_user)
-    approve(order, active_user)
-    with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
-        record_payment(order, active_user)
-    order.refresh_from_db()
-    assert (order.status, order.payment_status, order.payment_method) == (
-        "pending_delivery",
-        "unconfirmed",
-        "",
+    day = order.delivery_date + timedelta(days=1)
+    key = uuid.uuid4()
+    change_date(order, active_user, day, key=key)
+    assert change_date(order, active_user, day, key=key).delivery_date == day
+    with pytest.raises(services.StoreOrderError, match="store_idempotency_conflict"):
+        change_date(order, active_user, day + timedelta(days=1), key=key)
+    key = uuid.uuid4()
+    confirmed = confirm(order, active_user, key=key)
+    assert confirm(order, active_user, key=key).confirmed_at == confirmed.confirmed_at
+    key = uuid.uuid4()
+    prepare(order, active_user, quantity=1, key=key)
+    assert prepare(order, active_user, quantity=1, key=key).lines.get().quantity == 1
+    with pytest.raises(services.StoreOrderError, match="store_idempotency_conflict"):
+        prepare(order, active_user, quantity=2, key=key)
+    key = uuid.uuid4()
+    shipping = start_delivery(order, active_user, key=key)
+    assert start_delivery(order, active_user, key=key).shipping_at == shipping.shipping_at
+    actions = StoreOrderAction.objects.filter(order=order).values_list("action", flat=True)
+    assert sorted(actions) == ["change_delivery_date", "confirm", "prepare", "start_delivery"]
+    assert StoreStockMovement.objects.filter(kind="sale").count() == 1
+
+
+def test_prepare_takes_less_recomputes_the_total_and_releases_the_rest(store_product, active_user):
+    order, _ = checkout(store_product)
+    confirm(order, active_user)
+    prepared = prepare(order, active_user, quantity=1)
+    line = prepared.lines.get()
+    assert (line.quantity, line.cash_quantity, line.cash_subtotal_vnd) == (1, 1, 45_000)
+    assert (line.ordered_quantity, line.ordered_cash_subtotal_vnd) == (2, 90_000)
+    # The fee stays as placed; only the goods change.
+    assert (prepared.subtotal_vnd, prepared.shipping_fee_vnd, prepared.total_vnd) == (
+        45_000,
+        30_000,
+        75_000,
     )
+    assert (prepared.ordered_subtotal_vnd, prepared.ordered_total_vnd) == (90_000, 120_000)
+    assert StoreStockMovement.objects.get(kind="sale").quantity == 1
+    assert stock(store_product) == 9
+    assert not line.stock_reservations.filter(released_at__isnull=True).exists()
 
 
-def test_payment_rolls_back_when_action_write_fails(store_product, active_user, monkeypatch):
+@pytest.mark.parametrize("quantity", [0, 3])
+def test_prepare_rejects_zero_and_more_than_ordered(store_product, active_user, quantity):
     order, _ = checkout(store_product)
-    approve(order, active_user)
-    deliver(order, active_user)
+    confirm(order, active_user)
+    with pytest.raises(services.StoreOrderError, match="store_prepare_quantity_invalid"):
+        prepare(order, active_user, quantity=quantity)
+    order.refresh_from_db()
+    assert order.status == "preparing"
+    assert stock(store_product) == 8
+
+
+def test_prepare_requires_every_line_and_a_farm_with_stock(store_product, active_user):
+    from farms.models import Farm
+
+    order, _ = checkout(store_product)
+    confirm(order, active_user)
+    line = order.lines.get()
+    with pytest.raises(services.StoreOrderError, match="store_allocation_incomplete"):
+        services.prepare_store_order(
+            order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), lines=[]
+        )
+    other = Farm.objects.create(name_vi="Nông trại B", name_en="Farm B")
+    with pytest.raises(services.StoreOrderError, match="store_allocation_stale"):
+        services.prepare_store_order(
+            order_id=order.pk,
+            actor=active_user,
+            idempotency_key=uuid.uuid4(),
+            lines=[{"line_id": line.pk, "quantity": 2, "farm_id": other.pk}],
+        )
+    order.refresh_from_db()
+    assert order.status == "preparing"
+
+
+def test_weighed_line_can_be_prepared_below_the_minimum(active_user, supported_area, settings):
+    from tests.test_store_orders import make_store_product
+
+    settings.COMMERCE_WEIGHT_ENABLED = True
+    product = make_store_product(
+        sale_mode="weight", min_order_quantity=500, price=180_500, quantity=2_000
+    )
+    payload = guest_payload(product)
+    total = line_subtotal_vnd("weight", 600, 180_500)
+    payload["lines"][0].update(
+        sale_mode="weight",
+        quantity=600,
+        expected_unit_price_vnd=180_500,
+        expected_available_quantity=2_000,
+    )
+    payload.update(expected_total_vnd=total + 30_000)
+    response = APIClient().post(
+        "/api/v1/public/store-checkouts",
+        payload,
+        format="json",
+        HTTP_X_NFV_COMMERCE_CONTRACT="2",
+    )
+    assert response.status_code == 201, response.data
+    order = StoreOrder.objects.get(pk=response.data["data"]["id"])
+    confirm(order, active_user)
+    prepared = prepare(order, active_user, quantity=400)
+    line = prepared.lines.get()
+    assert (line.quantity, line.ordered_quantity) == (400, 600)
+    assert line.cash_subtotal_vnd == line_subtotal_vnd("weight", 400, 180_500)
+    assert prepared.total_vnd == line.cash_subtotal_vnd + 30_000
+    assert stock(product) == 1_600
+
+
+@pytest.mark.parametrize("status", ["pending_review", "preparing", "pending_delivery", "shipping"])
+def test_admin_cancel_returns_everything_the_order_holds(store_product, active_user, status):
+    order = advance(checkout(store_product)[0], active_user, status)
+    assert stock(store_product) == 8
+    with pytest.raises(services.StoreOrderError, match="store_cancellation_reason_required"):
+        cancel(order, active_user, reason=" ")
+    key = uuid.uuid4()
+    result = cancel(order, active_user, key=key, reason="Giao không thành công")
+    assert (result.status, result.cancelled_by) == ("cancelled", active_user)
+    assert result.cancellation_reason == "Giao không thành công"
+    cancel(order, active_user, key=key, reason="Giao không thành công")
+    assert stock(store_product) == 10
+    restocks = StoreStockMovement.objects.filter(line__order=order, kind="restock")
+    assert restocks.count() == (status in {"pending_delivery", "shipping"})
+    assert not order.lines.get().stock_reservations.filter(released_at__isnull=True).exists()
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_admin_cannot_cancel_after_delivery(store_product, active_user, paid):
+    order = advance(checkout(store_product)[0], active_user, "delivered")
+    if paid:
+        record_payment(order, active_user)
+    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
+        cancel(order, active_user)
+
+
+def test_cancel_rolls_back_resources_when_action_write_fails(
+    store_product, active_user, monkeypatch
+):
+    order = advance(checkout(store_product)[0], active_user, "pending_delivery")
 
     def fail(*args, **kwargs):
-        raise RuntimeError("action write failed")
+        raise RuntimeError("injected ledger failure")
 
     monkeypatch.setattr(services, "_record_action", fail)
-    with pytest.raises(RuntimeError, match="action write failed"):
-        record_payment(order, active_user)
+    with pytest.raises(RuntimeError, match="injected ledger failure"):
+        cancel(order, active_user)
     order.refresh_from_db()
-    assert (order.status, order.payment_status, order.payment_method) == (
-        "delivered",
-        "unconfirmed",
-        "",
-    )
-    assert order.payment_received_at is None
+    assert order.status == "pending_delivery"
+    assert stock(store_product) == 8
+    assert not StoreStockMovement.objects.filter(line__order=order, kind="restock").exists()
 
 
 def test_buyer_cancel_releases_reserved_stock_once(store_product):
@@ -143,22 +371,19 @@ def test_buyer_cancel_releases_reserved_stock_once(store_product):
     result = services.cancel_pending_store_order(
         order_id=order.pk, user=None, guest_token=token, idempotency_key=key
     )
-    assert result.status == "cancelled"
-    assert result.payment_status == "unconfirmed"
-    assert not result.lines.get().stock_reservations.filter(released_at__isnull=True).exists()
-    assert services.active_product_stock_totals([store_product.pk])[store_product.pk] == 10
+    assert (result.status, result.cancellation_reason) == ("cancelled", "buyer_cancelled")
+    assert stock(store_product) == 10
     replay = services.cancel_pending_store_order(
         order_id=order.pk, user=None, guest_token=token, idempotency_key=key
     )
     assert replay.cancelled_at == result.cancelled_at
 
 
-@pytest.mark.parametrize("state", ["pending_delivery", "delivered", "completed", "cancelled"])
-def test_buyer_can_cancel_only_while_waiting_for_review(store_product, state):
+@pytest.mark.parametrize("status", ["preparing", "pending_delivery", "shipping", "delivered"])
+def test_buyer_can_cancel_only_while_waiting_for_review(store_product, active_user, status):
     order, token = checkout(store_product)
-    # A completed order has nothing left to collect.
-    settled = {"payment_status": "not_required"} if state == "completed" else {}
-    StoreOrder.objects.filter(pk=order.pk).update(status=state, **settled)
+    order = advance(order, active_user, status)
+    assert services.allowed_order_actions(order, admin=False) == []
     with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
         services.cancel_pending_store_order(
             order_id=order.pk, user=None, guest_token=token, idempotency_key=uuid.uuid4()
@@ -178,139 +403,43 @@ def test_wrong_guest_and_wrong_owner_cannot_cancel(store_product, active_user):
         )
 
 
-def test_admin_cancel_requires_reason_and_restocks_approved_goods_once(store_product, active_user):
+def test_orders_wait_without_a_deadline(store_product, active_user, monkeypatch):
     order, _ = checkout(store_product)
-    with pytest.raises(services.StoreOrderError, match="store_cancellation_reason_required"):
-        services.cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason=" "
-        )
-    approve(order, active_user)
-    assert services.active_product_stock_totals([store_product.pk])[store_product.pk] == 8
-    key = uuid.uuid4()
-    result = services.cancel_store_order(
-        order_id=order.pk, actor=active_user, idempotency_key=key, reason="Insufficient supply"
-    )
-    assert result.status == "cancelled"
-    assert result.payment_status == "unconfirmed"
-    assert result.cancelled_by == active_user
-    services.cancel_store_order(
-        order_id=order.pk, actor=active_user, idempotency_key=key, reason="Insufficient supply"
-    )
-    assert services.active_product_stock_totals([store_product.pk])[store_product.pk] == 10
-    assert StoreStockMovement.objects.filter(line__order=order, kind="restock").count() == 1
-
-
-@pytest.mark.parametrize("paid", [False, True])
-def test_admin_cannot_cancel_after_delivery(store_product, active_user, paid):
-    order, _ = checkout(store_product)
-    approve(order, active_user)
-    deliver(order, active_user)
-    if paid:
-        record_payment(order, active_user)
-    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
-        services.cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="Late"
-        )
-
-
-def test_cancel_rolls_back_resources_when_action_write_fails(
-    store_product, active_user, monkeypatch
-):
-    order, _ = checkout(store_product)
-    approve(order, active_user)
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("injected ledger failure")
-
-    monkeypatch.setattr(services, "_record_action", fail)
-    with pytest.raises(RuntimeError, match="injected ledger failure"):
-        services.cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="Stop"
-        )
-    order.refresh_from_db()
-    assert order.status == "pending_delivery"
-    assert services.active_product_stock_totals([store_product.pk])[store_product.pk] == 8
-    assert not StoreStockMovement.objects.filter(line__order=order, kind="restock").exists()
-
-
-def test_expiry_cancels_unreviewed_order_at_delivery_end(store_product, monkeypatch):
-    order, _ = checkout(store_product)
-    late = datetime.combine(order.delivery_date + timedelta(days=2), time.min, VIETNAM)
+    late = datetime.combine(order.delivery_date + timedelta(days=5), time.min, VIETNAM)
     monkeypatch.setattr(timezone, "now", lambda: late)
-    assert services.expire_store_orders() == 1
+    services.reconcile_csa_order(order.pk)
     order.refresh_from_db()
-    assert order.status == "cancelled"
-    assert order.cancellation_reason == "delivery_date_expired"
-    assert services.expire_store_orders() == 0
-    assert not order.lines.get().stock_reservations.filter(released_at__isnull=True).exists()
+    assert order.status == "pending_review"
+    assert order.lines.get().stock_reservations.get().released_at is None
+    assert confirm(order, active_user).status == "preparing"
 
 
-@pytest.mark.parametrize("state", ["pending_delivery", "delivered"])
-def test_approved_and_delivered_orders_never_expire(store_product, active_user, monkeypatch, state):
-    order, _ = checkout(store_product)
-    approve(order, active_user)
-    if state == "delivered":
-        deliver(order, active_user)
-    monkeypatch.setattr(
-        timezone,
-        "now",
-        lambda: datetime.combine(order.delivery_date + timedelta(days=3), time.min, VIETNAM),
-    )
-    assert services.expire_store_orders() == 0
-    order.refresh_from_db()
-    assert order.status == state
-
-
-@pytest.mark.parametrize("action", ["approve", "cancel", "expire"])
-def test_waiting_for_resource_lock_rechecks_clock(store_product, active_user, monkeypatch, action):
-    order, token = checkout(store_product)
-    old_clock = timezone.now()
-    clock = [old_clock]
-    monkeypatch.setattr(timezone, "now", lambda: clock[0])
-    original = services._lock_order_memberships
-
-    def delayed_lock(order_to_lock):
-        original(order_to_lock)
-        clock[0] = order.expires_at
-
-    monkeypatch.setattr(services, "_lock_order_memberships", delayed_lock)
-    if action == "expire":
-        services.expire_order_if_needed(order.pk, now=old_clock)
-    else:
-        with pytest.raises(services.StoreOrderError, match="store_order_expired"):
-            if action == "approve":
-                approve(order, active_user)
-            else:
-                services.cancel_pending_store_order(
-                    order_id=order.pk, user=None, guest_token=token, idempotency_key=uuid.uuid4()
-                )
-    order.refresh_from_db()
-    assert order.status == "cancelled"
-    assert order.cancellation_reason == "delivery_date_expired"
-
-
-def test_goods_approval_rechecks_clock_after_waiting_for_actor_identity_lock(
-    store_product, active_user, monkeypatch
+@pytest.mark.parametrize("status", ["pending_review", "preparing", "pending_delivery"])
+def test_delivery_date_moves_until_shipping_without_touching_fee_or_stock(
+    store_product, active_user, status
 ):
+    order = advance(checkout(store_product)[0], active_user, status)
+    day = order.delivery_date + timedelta(days=10)
+    moved = change_date(order, active_user, day)
+    assert (moved.delivery_date, moved.status, moved.shipping_fee_vnd) == (day, status, 30_000)
+    assert stock(store_product) == 8
+    action = StoreOrderAction.objects.get(order=order, action="change_delivery_date")
+    assert action.context["to"] == day.isoformat()
+
+
+def test_delivery_date_cannot_move_into_the_past_or_once_shipping(store_product, active_user):
     order, _ = checkout(store_product)
-    clock = [timezone.now()]
-    monkeypatch.setattr(timezone, "now", lambda: clock[0])
-    original = services._lock_checkout_identity
-
-    def delayed_actor_lock(actor):
-        original(actor)
-        clock[0] = order.expires_at
-
-    monkeypatch.setattr(services, "_lock_checkout_identity", delayed_actor_lock)
-    with pytest.raises(services.StoreOrderError, match="store_order_expired"):
-        approve(order, active_user)
-    order.refresh_from_db()
-    assert order.status == "cancelled"
-    assert order.approved_at is None
-    assert not StoreStockMovement.objects.filter(line__order=order).exists()
+    yesterday = timezone.localdate(timezone=VIETNAM) - timedelta(days=1)
+    with pytest.raises(services.StoreOrderError, match="store_delivery_date_invalid"):
+        change_date(order, active_user, yesterday)
+    today = timezone.localdate(timezone=VIETNAM)
+    assert change_date(order, active_user, today).delivery_date == today
+    order = advance(order, active_user, "shipping")
+    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
+        change_date(order, active_user, today + timedelta(days=1))
 
 
-def member_checkout(user, token, product, *, quantity=3, coupon=None):
+def member_checkout(user, token, product, *, quantity=3):
     from commerce.models import ShippingAddress
 
     client = APIClient()
@@ -319,8 +448,6 @@ def member_checkout(user, token, product, *, quantity=3, coupon=None):
         "delivery_date": (timezone.localdate(timezone=VIETNAM) + timedelta(days=1)).isoformat(),
         "lines": [{"product_id": str(product.pk), "quantity": quantity, "use_quota": True}],
     }
-    if coupon:
-        body["coupon_code"] = coupon.code
     response = client.post("/api/v1/public/store-quotes", body, format="json")
     assert response.status_code == 200, response.data
     quote = response.data["data"]
@@ -335,117 +462,168 @@ def member_checkout(user, token, product, *, quantity=3, coupon=None):
         "expected_shipping_fee_vnd": quote["shipping_fee_vnd"],
         "expected_total_vnd": quote["total_vnd"],
     }
-    if coupon:
-        checkout_body.update(coupon_code=coupon.code, expected_voucher_quote=quote["voucher_quote"])
     response = client.post("/api/v1/public/store-checkouts", checkout_body, format="json")
     assert response.status_code == 201, response.data
     return StoreOrder.objects.get(pk=response.data["data"]["id"])
 
 
-@pytest.mark.parametrize("quantity,coupon_zero", [(2, False), (3, False), (3, True)])
-def test_quota_and_voucher_commit_at_goods_then_reverse_once_on_cancel(
-    store_product,
-    active_user,
-    access_token,
-    supported_area,
-    quantity,
-    coupon_zero,
-):
-    from memberships.models import (
-        CouponUsage,
-        CSACoupon,
-        MembershipCycleQuota,
-        MembershipUsageReversal,
-    )
+@pytest.fixture
+def member(active_user, store_product, supported_area):
     from tests.test_store_orders import attach_active_membership
 
+    # Two units of quota (2 points each) and the rest in cash.
     attach_active_membership(active_user, store_product)
     supported_area.shipping_fee_vnd = 0
     supported_area.save(update_fields=["shipping_fee_vnd"])
-    coupon = None
-    if coupon_zero:
-        coupon = CSACoupon.objects.create(
-            code="FULLCASH",
-            application_scope="store",
-            discount_type="fixed",
-            discount_value=45_000,
-            starts_at=timezone.now() - timedelta(days=1),
-            expires_at=timezone.now() + timedelta(days=1),
-        )
-    order = member_checkout(
-        active_user, access_token, store_product, quantity=quantity, coupon=coupon
-    )
-    assert order.status == "pending_review"
-    assert MembershipCycleQuota.objects.get().remaining_units == 4
-    assert order.lines.get().quota_reservations.get().released_at is None
-    approved = approve(order, active_user)
-    assert approved.status == "pending_delivery"
-    assert MembershipCycleQuota.objects.get().remaining_units == 0
-    assert order.lines.get().quota_reservations.get().consumed_at is not None
-    key = uuid.uuid4()
-    services.cancel_store_order(
-        order_id=order.pk, actor=active_user, idempotency_key=key, reason="Supply withdrawn"
-    )
-    services.cancel_store_order(
-        order_id=order.pk, actor=active_user, idempotency_key=key, reason="Supply withdrawn"
-    )
-    assert MembershipCycleQuota.objects.get().remaining_units == 4
-    assert MembershipUsageReversal.objects.count() == 1
-    assert services.active_product_stock_totals([store_product.pk])[store_product.pk] == 10
-    if coupon:
-        coupon.refresh_from_db()
-        assert coupon.used_count == 0
-        assert CouponUsage.objects.get(store_order=order).released_at is not None
+    return active_user
 
 
-def test_zero_total_order_completes_on_delivery(
-    store_product, active_user, access_token, supported_area
+def test_coupon_code_is_no_longer_accepted(store_product, supported_area):
+    payload = guest_payload(store_product)
+    payload["coupon_code"] = "SALE"
+    response = APIClient().post("/api/v1/public/store-checkouts", payload, format="json")
+    assert response.status_code == 400
+    assert not StoreOrder.objects.exists()
+
+
+@pytest.mark.parametrize(
+    "prepared,quota,cash,remaining",
+    [(3, 2, 1, 0), (2, 2, 0, 0), (1, 1, 0, 2)],
+)
+def test_quota_and_cash_line_gives_up_cash_first(
+    store_product, member, access_token, prepared, quota, cash, remaining
 ):
-    from tests.test_store_orders import attach_active_membership
+    from memberships.models import MembershipCycleQuota, MembershipUsageAllocation
 
-    attach_active_membership(active_user, store_product)
-    supported_area.shipping_fee_vnd = 0
-    supported_area.save(update_fields=["shipping_fee_vnd"])
-    order = member_checkout(active_user, access_token, store_product, quantity=2)
-    assert (order.total_vnd, order.payment_status) == (0, "not_required")
-    approve(order, active_user)
-    delivered = deliver(order, active_user)
-    assert delivered.status == "completed"
-    assert delivered.payment_method == ""
+    order = member_checkout(member, access_token, store_product, quantity=3)
+    line = order.lines.get()
+    assert (line.quota_quantity, line.cash_quantity, order.total_vnd) == (2, 1, 45_000)
+    assert MembershipCycleQuota.objects.get().remaining_units == 4
+    confirm(order, member)
+    result = prepare(order, member, quantity=prepared)
+    line = result.lines.get()
+    assert (line.quota_quantity, line.cash_quantity) == (quota, cash)
+    assert line.quota_units == 2 * quota
+    assert result.total_vnd == 45_000 * cash
+    assert MembershipCycleQuota.objects.get().remaining_units == remaining
+    assert MembershipUsageAllocation.objects.get().units == 2 * quota
+    reservation = line.quota_reservations.get()
+    assert (reservation.units, reservation.consumed_at is not None) == (2 * quota, True)
+
+
+def test_prepared_to_zero_total_completes_on_delivery(store_product, member, access_token):
+    order = member_checkout(member, access_token, store_product, quantity=3)
+    assert order.payment_status == "unconfirmed"
+    confirm(order, member)
+    prepared = prepare(order, member, quantity=2)
+    assert (prepared.total_vnd, prepared.payment_status) == (0, "not_required")
+    start_delivery(order, member)
+    delivered = deliver(order, member)
+    assert (delivered.status, delivered.payment_method) == ("completed", "")
     with pytest.raises(services.StoreOrderError, match="store_payment_state_conflict"):
-        record_payment(order, active_user)
+        record_payment(order, member)
+
+
+@pytest.mark.parametrize("status", ["preparing", "pending_delivery", "shipping"])
+def test_cancel_returns_held_or_spent_quota_once(store_product, member, access_token, status):
+    from memberships.models import MembershipCycleQuota, MembershipUsageReversal
+
+    order = member_checkout(member, access_token, store_product, quantity=2)
+    order = advance(order, member, status)
+    spent = status != "preparing"
+    assert MembershipCycleQuota.objects.get().remaining_units == (0 if spent else 4)
+    key = uuid.uuid4()
+    cancel(order, member, key=key)
+    cancel(order, member, key=key)
+    assert MembershipCycleQuota.objects.get().remaining_units == 4
+    assert MembershipUsageReversal.objects.count() == int(spent)
+    assert stock(store_product) == 10
 
 
 def test_cancelled_quota_of_an_ended_term_reverses_to_expired_ledger_once(
-    store_product,
-    active_user,
-    access_token,
-    supported_area,
-    monkeypatch,
+    store_product, member, access_token, monkeypatch
 ):
     from memberships.models import MembershipCycleQuota, MembershipUsageReversal
-    from tests.test_store_orders import attach_active_membership
 
-    attach_active_membership(active_user, store_product)
-    order = member_checkout(active_user, access_token, store_product)
-    approve(order, active_user)
+    order = member_checkout(member, access_token, store_product)
+    advance(order, member, "pending_delivery")
     quota = MembershipCycleQuota.objects.get()
     now = datetime.combine(quota.cycle.membership.end_date, time.min, VIETNAM)
     monkeypatch.setattr(timezone, "now", lambda: now)
     monkeypatch.setattr(timezone, "localdate", lambda *args, **kwargs: now.date())
     key = uuid.uuid4()
     for _ in range(2):
-        services.cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=key, reason="Term ended"
-        )
+        cancel(order, member, key=key, reason="Term ended")
     quota.refresh_from_db()
     assert quota.remaining_units == 0
     assert quota.expired_units == 4
     assert MembershipUsageReversal.objects.count() == 1
 
 
+def test_csa_round_order_returns_part_of_its_quota_when_prepared(context):
+    from memberships import csa_rounds
+    from memberships.models import (
+        CSASelection,
+        MembershipCycleQuota,
+        MembershipUsageOrder,
+        MembershipUsageReversal,
+    )
+    from tests.test_csa_rounds import save
+
+    user, product, _, round_, _ = context
+    save(context, quantity=3)
+    csa_rounds.process_round(round_.pk, now=round_.closes_at)
+    selection = CSASelection.objects.get()
+    order = selection.order
+    assert (order.source, order.status, order.total_vnd) == ("csa_round", "pending_review", 0)
+    assert MembershipCycleQuota.objects.get().remaining_units == 1
+    assert "change_delivery_date" not in services.allowed_order_actions(order, admin=True)
+    with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
+        change_date(order, user, timezone.localdate(timezone=VIETNAM) + timedelta(days=1))
+    confirm(order, user)
+    prepared = prepare(order, user, quantity=1)
+    assert prepared.lines.get().quota_quantity == 1
+    assert MembershipCycleQuota.objects.get().remaining_units == 3
+    assert MembershipUsageReversal.objects.count() == 1
+    selection.refresh_from_db()
+    assert selection.current_usage.status == "applied"
+    assert selection.current_usage.lines.get().units == 1
+    assert MembershipUsageOrder.objects.filter(status="reversed").count() == 1
+    assert not selection.stock_holds.exists()
+    # Cancelling now returns what the order kept and its stock.
+    cancel(order, user)
+    assert MembershipCycleQuota.objects.get().remaining_units == 4
+    assert StoreStockMovement.objects.get(kind="restock").quantity == 1
+
+
+def test_csa_round_order_cannot_be_reopened_once_confirmed(context):
+    from memberships import csa_rounds
+    from memberships.models import CSASelection
+    from tests.test_csa_rounds import save
+
+    user, _, _, round_, now = context
+    save(context, quantity=2)
+    csa_rounds.process_round(round_.pk, now=round_.closes_at)
+    selection = CSASelection.objects.get()
+    confirm(selection.order, user)
+    with pytest.raises(csa_rounds.CSARoundError, match="csa_selection_locked"):
+        csa_rounds.reopen_selection(
+            selection_id=selection.pk,
+            actor=user,
+            deadline=round_.closes_at + timedelta(hours=1),
+            now=round_.closes_at,
+        )
+
+
+@pytest.fixture
+def context(active_user, store_product, monkeypatch):
+    from tests.test_csa_rounds import context as csa_context
+
+    return csa_context.__wrapped__(active_user, store_product, monkeypatch)
+
+
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("race", ["approve_cancel", "payment_payment", "deliver_cancel"])
+@pytest.mark.parametrize("race", ["prepare_cancel", "payment_payment", "deliver_cancel"])
 def test_native_row_lock_races_serialize_transitions_and_ledgers(store_product, active_user, race):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -455,33 +633,25 @@ def test_native_row_lock_races_serialize_transitions_and_ledgers(store_product, 
 
     if not connection.features.has_select_for_update:
         pytest.skip("Requires native row locks (MySQL/PostgreSQL); SQLite cannot prove this race")
-    order, token = checkout(store_product)
-    if race != "approve_cancel":
-        approve(order, active_user)
-    if race == "payment_payment":
-        deliver(order, active_user)
+    order, _ = checkout(store_product)
+    order = advance(
+        order,
+        active_user,
+        {"prepare_cancel": "preparing", "deliver_cancel": "shipping"}.get(race, "delivered"),
+    )
     barrier = Barrier(2)
 
     def invoke(index):
         close_old_connections()
         try:
             barrier.wait(timeout=10)
-            if race == "approve_cancel":
-                if index == 0:
-                    return approve(order, active_user)
-                return services.cancel_pending_store_order(
-                    order_id=order.pk, user=None, guest_token=token, idempotency_key=uuid.uuid4()
-                )
-            if race == "deliver_cancel":
-                if index == 0:
-                    return deliver(order, active_user)
-                return services.cancel_store_order(
-                    order_id=order.pk,
-                    actor=active_user,
-                    idempotency_key=uuid.uuid4(),
-                    reason="Race",
-                )
-            return record_payment(order, active_user)
+            if race == "payment_payment":
+                return record_payment(order, active_user)
+            if index == 1:
+                return cancel(order, active_user, reason="Race")
+            if race == "prepare_cancel":
+                return prepare(order, active_user)
+            return deliver(order, active_user)
         except services.StoreOrderError as error:
             return error.code
         finally:
@@ -499,16 +669,7 @@ def test_native_row_lock_races_serialize_transitions_and_ledgers(store_product, 
         assert order.status == "completed"
         assert StoreOrderAction.objects.filter(order=order, action="record_payment").count() == 1
     if order.status == "cancelled":
-        sold = (
-            StoreStockMovement.objects.filter(line__order=order, kind="sale").aggregate(
-                total=Sum("quantity")
-            )["total"]
-            or 0
-        )
-        restored = (
-            StoreStockMovement.objects.filter(line__order=order, kind="restock").aggregate(
-                total=Sum("quantity")
-            )["total"]
-            or 0
-        )
+        moved = StoreStockMovement.objects.filter(line__order=order)
+        sold = moved.filter(kind="sale").aggregate(total=Sum("quantity"))["total"] or 0
+        restored = moved.filter(kind="restock").aggregate(total=Sum("quantity"))["total"] or 0
         assert restored == sold

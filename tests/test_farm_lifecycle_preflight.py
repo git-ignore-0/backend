@@ -19,12 +19,12 @@ from commerce.models import (
     StoreStockMovementKind,
 )
 from commerce.serializers import StoreCheckoutSerializer
-from commerce.store_orders import approve_store_order, create_store_checkout
+from commerce.store_orders import create_store_checkout
 from farms.models import FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
 from tests.test_farm_lifecycle_approval import _allocation, _select_csa
 from tests.test_farm_lifecycle_approval import inventory as inventory
 from tests.test_farm_lifecycle_approval import membership as membership
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import confirm_and_prepare, guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -50,13 +50,13 @@ def test_preflight_accepts_historical_terminal_allocation_and_zero_weekly_archiv
 
     batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
     order = _place_guest_order(store_product)
-    approve_store_order(
+    confirm_and_prepare(
         order_id=order.pk,
         actor=active_user,
         idempotency_key=uuid.uuid4(),
         allocations=[_allocation(order, batch)],
     )
-    StoreOrder.objects.filter(pk=order.pk).update(status="cancelled", expires_at=None)
+    StoreOrder.objects.filter(pk=order.pk).update(status="cancelled")
     FarmProduct.objects.filter(pk=batch.farm_product_id).update(
         is_active=False, removed_at=timezone.now()
     )
@@ -101,7 +101,7 @@ def test_preflight_rejects_quantity_overrestock_without_mutating_ledger(
 
     batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
     order = _place_guest_order(store_product)
-    approve_store_order(
+    confirm_and_prepare(
         order_id=order.pk,
         actor=active_user,
         idempotency_key=uuid.uuid4(),
@@ -176,9 +176,6 @@ def test_preflight_aggregates_live_store_reservation_and_csa_hold_at_same_clock(
         match=rf"coverage_deficit.*{store_product.pk}.*available=10.*demand=20",
     ):
         validate_lifecycle_preflight(apps, connection)
-
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=clock.now)
-    validate_lifecycle_preflight(apps, connection)
     assert order.lines.get().stock_reservations.get().released_at is None
     assert selection.stock_holds.get().quantity == 10
 

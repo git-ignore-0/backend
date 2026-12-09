@@ -808,7 +808,7 @@ def test_products_projects_inventory_without_materializing_batches(context, monk
     )
     assert other_selection.stock_holds.get().farm_id == second.farm_product.farm_id
 
-    for i, expires_at in enumerate((None, now + timedelta(hours=1), now - timedelta(hours=1))):
+    for i in range(2):
         quantity = 14 if i == 0 else 2
         order = StoreOrder.objects.create(
             reference_code=f"STOCK{i}",
@@ -818,7 +818,9 @@ def test_products_projects_inventory_without_materializing_batches(context, monk
             subtotal_vnd=quantity,
             shipping_fee_vnd=0,
             total_vnd=quantity,
-            expires_at=expires_at,
+            source="customer",
+            ordered_subtotal_vnd=quantity,
+            ordered_total_vnd=quantity,
         )
         line = StoreOrderLine.objects.create(
             order=order,
@@ -832,6 +834,10 @@ def test_products_projects_inventory_without_materializing_batches(context, monk
             quantity=quantity,
             cash_quantity=quantity,
             cash_subtotal_vnd=quantity,
+            ordered_quantity=quantity,
+            ordered_quota_quantity=0,
+            ordered_cash_quantity=quantity,
+            ordered_cash_subtotal_vnd=quantity,
         )
         if i:
             StoreStockReservation.objects.create(

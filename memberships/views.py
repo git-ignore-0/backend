@@ -1988,34 +1988,13 @@ class AdminCouponPreviewView(APIView):
         if not serializer.is_valid():
             return _coupon_input_error(serializer.errors)
         data = dict(serializer.validated_data)
-        target = data.pop("target")
-        plan_id = data.pop("payment_plan_id", None)
-        store_user_id = data.pop("store_user_id", None)
-        delivery_date = data.pop("delivery_date", None)
-        lines = data.pop("lines", None)
-        locale = data.pop("locale")
+        plan_id = data.pop("payment_plan_id")
         data["package_ids"] = [str(value) for value in data.get("package_ids", [])]
         data["price_option_ids"] = [str(value) for value in data.get("price_option_ids", [])]
         coupon = CSACoupon(**data)
         try:
             coupon.code = normalize_coupon_code(coupon.code)
             validate_coupon_configuration(coupon)
-            if target == "store":
-                from commerce.store_orders import StoreOrderError, preview_store_voucher
-                from identity.models import User
-
-                owner = User.objects.filter(pk=store_user_id, is_active=True).first()
-                if owner is None:
-                    return _coupon_error("coupon_customer_not_found")
-                try:
-                    result = preview_store_voucher(
-                        user=owner,
-                        payload={"lines": lines, "locale": locale, "delivery_date": delivery_date},
-                        draft_coupon=coupon,
-                    )
-                except StoreOrderError as error:
-                    return _coupon_error(error.code)
-                return no_store(Response({"data": result}))
             plan = MembershipPaymentPlan.objects.select_related("price_option__package").get(
                 pk=plan_id
             )

@@ -7,28 +7,19 @@ import pytest
 from django.db import close_old_connections, connection
 from django.utils import timezone
 
-from commerce.models import ShippingAddress, StoreOrder
-from commerce.store_orders import (
-    cancel_store_order,
-    create_store_checkout,
-    expire_order_if_needed,
-    preview_store_voucher,
-)
+from commerce.models import ShippingAddress
+from commerce.store_orders import cancel_store_order, create_store_checkout
 from identity.models import AccountStatus, User
 from memberships.coupons import CouponError
-from memberships.expiry import expire_csa_purchase_request_if_due
 from memberships.models import CouponUsage, CSACoupon, CSAPurchaseRequest
 from memberships.purchases import (
     confirm_csa_payment_quote,
     create_csa_payment_quote,
-    mark_csa_purchase_request_refunded,
-    reject_csa_purchase_request,
 )
 from tests.csa_helpers import ensure_published_csa_terms
 from tests.test_csa_payment_quotes import catalog as catalog
 from tests.test_farm_lifecycle_locking import second_product_at_same_farm
-from tests.test_shared_store_vouchers import checkout_body, preview
-from tests.test_shared_store_vouchers import context as context
+from tests.test_store_orders import PROVINCE, WARD
 from tests.test_store_orders import (
     payment_settings as payment_settings,
 )
@@ -43,6 +34,58 @@ from tests.test_store_orders import zero_shipping_fee as zero_shipping_fee
 pytestmark = pytest.mark.django_db
 
 
+@pytest.fixture
+def context(active_user, access_token, payment_settings, supported_area, store_product):
+    from rest_framework.test import APIClient
+
+    active_user.login_phone_number = "0901234567"
+    active_user.save(update_fields=["login_phone_number"])
+    ShippingAddress.objects.create(
+        user=active_user,
+        recipient_name="Owner",
+        phone_number="0901234567",
+        province_code=PROVINCE,
+        ward_code=WARD,
+        address="12 Nguyen Hue",
+    )
+    voucher = CSACoupon.objects.create(
+        code="SHARED30",
+        application_scope="both",
+        discount_type="fixed",
+        discount_value=30_000,
+        usage_limit=3,
+        starts_at=timezone.now() - timedelta(days=1),
+        expires_at=timezone.now() + timedelta(days=1),
+    )
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
+    quote_input = {
+        "delivery_date": timezone.localdate(),
+        "lines": [{"product_id": str(store_product.pk), "quantity": 2, "use_quota": False}],
+    }
+    return client, voucher, quote_input
+
+
+def preview(context):
+    client, _, payload = context
+    response = client.post("/api/v1/public/store-quotes", payload, format="json")
+    assert response.status_code == 200, response.data
+    return response.json()["data"]
+
+
+def checkout_body(quote):
+    return {
+        "delivery_date": timezone.localdate(),
+        "idempotency_key": str(uuid.uuid4()),
+        "locale": "vi",
+        "lines": quote["lines"],
+        "shipping_address_updated_at": quote["shipping_address_updated_at"],
+        "shipping_address_version": quote["shipping_address_version"],
+        "expected_shipping_fee_vnd": int(quote["shipping_fee_vnd"]),
+        "expected_total_vnd": int(quote["total_vnd"]),
+    }
+
+
 def csa_quote(catalog, user, voucher):
     ensure_published_csa_terms()
     package, option = catalog
@@ -51,80 +94,9 @@ def csa_quote(catalog, user, voucher):
     )[0]
 
 
-@pytest.mark.parametrize("transition", ["reject", "expiry"])
-def test_csa_releases_once_and_allows_same_uuid_in_store(context, active_user, catalog, transition):
-    _, voucher, _ = context
-    token = csa_quote(catalog, active_user, voucher)
-    item = confirm_csa_payment_quote(quote_token=token, user=active_user)
-    assert CouponUsage.objects.get().purchase_request == item
-    from commerce.serializers import StoreVoucherPreviewSerializer
-
-    serializer = StoreVoucherPreviewSerializer(data=context[2])
-    serializer.is_valid(raise_exception=True)
-    with pytest.raises(CouponError, match="coupon_already_used"):
-        preview_store_voucher(user=active_user, payload=serializer.validated_data)
-    if transition == "reject":
-        reject_csa_purchase_request(request_id=item.pk, reason="test", actor=active_user)
-        reject_csa_purchase_request(request_id=item.pk, reason="test", actor=active_user)
-        mark_csa_purchase_request_refunded(request_id=item.pk, actor=active_user)
-        mark_csa_purchase_request_refunded(request_id=item.pk, actor=active_user)
-    else:
-        CSAPurchaseRequest.objects.filter(pk=item.pk).update(
-            expires_at=timezone.now() - timedelta(seconds=1)
-        )
-        assert expire_csa_purchase_request_if_due(request_id=item.pk)
-        assert not expire_csa_purchase_request_if_due(request_id=item.pk)
-    voucher.refresh_from_db()
-    assert voucher.used_count == 0
-    assert CouponUsage.objects.get().released_at is not None
-    quote = preview(context)
-    response = context[0].post(
-        "/api/v1/public/store-checkouts", checkout_body(quote, voucher.code), format="json"
-    )
-    assert response.status_code == 201, response.data
-    voucher.refresh_from_db()
-    assert voucher.used_count == 1
-    assert CouponUsage.objects.count() == 2
-
-
-@pytest.mark.parametrize("transition", ["expiry", "cancel"])
-def test_store_releases_and_allows_same_uuid_in_csa(context, active_user, catalog, transition):
-    client, voucher, _ = context
-    quote = preview(context)
-    body = checkout_body(quote, voucher.code)
-    created = client.post("/api/v1/public/store-checkouts", body, format="json")
-    assert created.status_code == 201
-    order = StoreOrder.objects.get()
-    with pytest.raises(CouponError, match="coupon_already_used"):
-        csa_quote(catalog, active_user, voucher)
-    if transition == "expiry":
-        StoreOrder.objects.filter(pk=order.pk).update(
-            expires_at=timezone.now() - timedelta(seconds=1)
-        )
-        expire_order_if_needed(order.pk)
-        expire_order_if_needed(order.pk)
-    else:
-        from tests.test_store_orders import approve_review_order
-
-        approve_review_order({"id": order.pk}, active_user)
-        key = uuid.uuid4()
-        cancel_store_order(order_id=order.pk, actor=active_user, idempotency_key=key, reason="test")
-        cancel_store_order(order_id=order.pk, actor=active_user, idempotency_key=key, reason="test")
-    voucher.refresh_from_db()
-    assert voucher.used_count == 0
-    token = csa_quote(catalog, active_user, voucher)
-    item = confirm_csa_payment_quote(quote_token=token, user=active_user)
-    assert item.coupon_snapshot["discount_amount"] == "30000"
-    voucher.refresh_from_db()
-    assert voucher.used_count == 1
-
-
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
-@pytest.mark.parametrize("branches", [("store", "store"), ("csa", "csa"), ("csa", "store")])
-def test_mysql_last_voucher_use_across_csa_and_store(
-    context, catalog, active_user, store_product, branches
-):
+def test_mysql_last_voucher_use_across_csa_requests(context, catalog, active_user):
     _, voucher, payload = context
     CSACoupon.objects.filter(pk=voucher.pk).update(usage_limit=1)
     voucher.refresh_from_db()
@@ -142,45 +114,14 @@ def test_mysql_last_voucher_use_across_csa_and_store(
         ward_code="22015",
         address="Second address",
     )
-    users = [active_user, second]
-    operations = []
-    second_product_id = None
-    if branches == ("store", "store"):
-        # Isolate voucher contention from stock requotes on a shared product.
-        second_product_id = second_product_at_same_farm(store_product).farm_product.product_id
-    for user, branch in zip(users, branches, strict=True):
-        if branch == "csa":
-            operations.append((branch, user, csa_quote(catalog, user, voucher)))
-        else:
-            from commerce.serializers import StoreVoucherPreviewSerializer
-
-            quote_payload = payload
-            if user == second and second_product_id:
-                quote_payload = {
-                    **payload,
-                    "lines": [{**payload["lines"][0], "product_id": str(second_product_id)}],
-                }
-            serializer = StoreVoucherPreviewSerializer(data=quote_payload)
-            serializer.is_valid(raise_exception=True)
-            quote = preview_store_voucher(user=user, payload=serializer.validated_data)
-            body = checkout_body(quote, voucher.code)
-            # Parse exactly as the transport does.
-            from commerce.serializers import StoreCheckoutSerializer
-
-            serializer = StoreCheckoutSerializer(data=body)
-            serializer.is_valid(raise_exception=True)
-            operations.append((branch, user, serializer.validated_data))
+    operations = [(user, csa_quote(catalog, user, voucher)) for user in (active_user, second)]
     barrier = Barrier(2)
 
     def attempt(operation):
         close_old_connections()
         try:
-            branch, user, data = operation
             barrier.wait(timeout=10)
-            if branch == "csa":
-                confirm_csa_payment_quote(quote_token=data, user=user)
-            else:
-                create_store_checkout(user=user, payload=data)
+            confirm_csa_payment_quote(quote_token=operation[1], user=operation[0])
             return "ok"
         except CouponError as error:
             return error.code
@@ -193,7 +134,7 @@ def test_mysql_last_voucher_use_across_csa_and_store(
     voucher.refresh_from_db()
     assert voucher.used_count == 1
     assert CouponUsage.objects.filter(coupon=voucher).count() == 1
-    assert CSAPurchaseRequest.objects.count() + StoreOrder.objects.count() == 1
+    assert CSAPurchaseRequest.objects.count() == 1
 
 
 def ordered_coupon_pair():
@@ -239,12 +180,11 @@ def test_store_checkout_locks_products_before_identity_and_identity_before_addre
     monkeypatch.setattr(QuerySet, "_fetch_all", observe_locks)
     monkeypatch.setattr(store_orders, "_lock_checkout_identity", observe_identity)
     response = context[0].post(
-        "/api/v1/public/store-checkouts", checkout_body(quote, context[1].code), format="json"
+        "/api/v1/public/store-checkouts", checkout_body(quote), format="json"
     )
     assert response.status_code == 201, response.data
     # Observe the requested order; SQLite does not implement row locks.
     assert locked.index(Product) < locked.index(User) < locked.index(ShippingAddress)
-    assert locked.index(User) < locked.index(CSACoupon)
 
 
 def test_csa_confirm_replay_locks_original_user_before_nonce_lookup(
@@ -321,86 +261,6 @@ def test_mysql_same_csa_quote_concurrent_confirms_replay_once(
     assert CSAPurchaseRequest.objects.count() == CouponUsage.objects.count() == 1
     context[1].refresh_from_db()
     assert context[1].used_count == 1
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
-def test_mysql_checkout_and_approve_by_same_user_do_not_deadlock(
-    context, active_user, store_product, monkeypatch
-):
-    from django.db.models.query import QuerySet
-    from rest_framework.test import APIClient
-
-    from commerce import store_orders
-    from commerce.models import Product, StoreStockMovement
-    from commerce.serializers import StoreCheckoutSerializer
-    from farms.models import FarmProductStockBatch
-    from tests.test_store_orders import guest_payload
-
-    guest = APIClient()
-    created = guest.post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    )
-    assert created.status_code == 201, created.data
-    data = created.json()["data"]
-    assert data["status"] == "pending_review"
-    order = StoreOrder.objects.get(pk=data["id"])
-    batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-    serializer = StoreCheckoutSerializer(data=checkout_body(preview(context), context[1].code))
-    serializer.is_valid(raise_exception=True)
-    product_locked, checkout_waiting = Event(), Event()
-    state = local()
-    lock_products = store_orders._lock_order_products
-    fetch = QuerySet._fetch_all
-
-    def hold_approval_products(order):
-        lock_products(order)
-        product_locked.set()
-        assert checkout_waiting.wait(timeout=10)
-
-    def observe_checkout_product_wait(queryset):
-        if (
-            getattr(state, "checkout", False)
-            and queryset.model is Product
-            and queryset.query.select_for_update
-        ):
-            checkout_waiting.set()
-        fetch(queryset)
-
-    monkeypatch.setattr(store_orders, "_lock_order_products", hold_approval_products)
-    monkeypatch.setattr(QuerySet, "_fetch_all", observe_checkout_product_wait)
-
-    def approve():
-        close_old_connections()
-        try:
-            return store_orders.approve_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=uuid.uuid4(),
-                allocations=[
-                    {"line_id": order.lines.get().pk, "batch_id": batch.pk, "quantity": 2}
-                ],
-            ).pk
-        finally:
-            close_old_connections()
-
-    def checkout():
-        close_old_connections()
-        try:
-            assert product_locked.wait(timeout=10)
-            state.checkout = True
-            return create_store_checkout(user=active_user, payload=serializer.validated_data)[0].pk
-        finally:
-            close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        approval = pool.submit(approve)
-        purchase = pool.submit(checkout)
-        assert approval.result(timeout=30) == order.pk
-        checkout_id = purchase.result(timeout=30)
-    assert checkout_id != order.pk
-    assert StoreStockMovement.objects.filter(actor=active_user).exists()
-    assert CouponUsage.objects.filter(store_order_id=checkout_id).count() == 1
 
 
 def test_csa_confirm_locks_expiring_and_new_vouchers_in_uuid_order(

@@ -64,11 +64,11 @@ def test_frozen_member_cannot_cash_checkout_or_preview(
     client = authenticated_client(context[0])
     payload = cash_payload(context)
     if preview:
-        from commerce.store_orders import StoreOrderError, preview_store_voucher
+        from commerce.store_orders import StoreOrderError, preview_store_quote
 
         payload["lines"][0]["product_id"] = context[1].pk
         with pytest.raises(StoreOrderError, match="store_membership_frozen"):
-            preview_store_voucher(user=context[0], payload=payload)
+            preview_store_quote(user=context[0], payload=payload)
     else:
         response = client.post("/api/v1/public/store-checkouts", payload, format="json")
         assert response.status_code == 409, response.json()

@@ -43,6 +43,9 @@ def make_order_line(product):
         subtotal_vnd=1000,
         shipping_fee_vnd=0,
         total_vnd=1000,
+        source="customer",
+        ordered_subtotal_vnd=1000,
+        ordered_total_vnd=1000,
     )
     return order.lines.create(
         product=product,
@@ -55,6 +58,10 @@ def make_order_line(product):
         quantity=1,
         cash_quantity=1,
         cash_subtotal_vnd=1000,
+        ordered_quantity=1,
+        ordered_quota_quantity=0,
+        ordered_cash_quantity=1,
+        ordered_cash_subtotal_vnd=1000,
     )
 
 

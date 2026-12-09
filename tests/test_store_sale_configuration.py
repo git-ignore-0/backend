@@ -257,21 +257,16 @@ def test_legacy_checkout_and_replay_preserve_existing_payload(
         assert client.post(CHECKOUT, body, format="json", **GUARDED).status_code == 400
 
 
-@pytest.mark.parametrize("endpoint", [QUOTE, CHECKOUT, "/api/v1/store-voucher-preview"])
+@pytest.mark.parametrize("endpoint", [QUOTE, CHECKOUT])
 @pytest.mark.parametrize("fingerprint", [None, "malformed", "a" * 64])
-def test_guarded_schema_cannot_fall_back_to_legacy(
-    active_user, store_product, endpoint, fingerprint
-):
-    client = member_client(active_user) if endpoint.endswith("preview") else APIClient()
+def test_guarded_schema_cannot_fall_back_to_legacy(store_product, endpoint, fingerprint):
+    client = APIClient()
     body = guest_payload(store_product)
     if endpoint != CHECKOUT:
         body = {key: body[key] for key in ("delivery_date", "guest", "lines")}
         body["lines"][0] = {
             key: body["lines"][0][key] for key in ("product_id", "quantity", "use_quota")
         }
-    if endpoint.endswith("preview"):
-        body.pop("guest")
-        body["coupon_code"] = "code"
     line = body["lines"][0]
     line["sale_mode"] = "unit"
     if fingerprint is not None:

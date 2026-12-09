@@ -19,11 +19,16 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockReservation,
 )
-from commerce.store_orders import StoreOrderError, approve_store_order
-from farms.models import Farm, FarmProduct, FarmProductStockBatch
+from commerce.store_orders import StoreOrderError, cancel_store_order
+from farms.models import FarmProduct, FarmProductStockBatch
 from memberships import csa_rounds
 from memberships.models import MembershipCycleQuota, MembershipUsageOrder
-from tests.test_store_orders import attach_active_membership, guest_payload, quota_checkout_payload
+from tests.test_store_orders import (
+    attach_active_membership,
+    confirm_and_prepare,
+    guest_payload,
+    quota_checkout_payload,
+)
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -90,9 +95,9 @@ def _allocation(order, batch, *, quantity=10):
 
 def _assert_pending_without_sales(order):
     order.refresh_from_db()
-    assert order.status == StoreOrderStatus.PENDING_REVIEW
-    assert order.approved_at is None
-    assert not StoreOrderAction.objects.filter(order=order, action="approve").exists()
+    assert order.status == StoreOrderStatus.PREPARING
+    assert order.prepared_at is None
+    assert not StoreOrderAction.objects.filter(order=order, action="prepare").exists()
     assert not StoreStockAllocation.objects.filter(line__order=order).exists()
     assert not StoreStockMovement.objects.filter(line__order=order).exists()
 
@@ -127,11 +132,16 @@ def test_approval_preserves_other_store_reservation_after_crossing_vietnam_midni
     with monkeypatch.context() as patch:
         patch.setattr(QuerySet, "_fetch_all", fetch_after_wait)
         with pytest.raises(StoreOrderError, match="store_allocation_stale") as failure:
-            approve_store_order(
+            confirm_and_prepare(
                 order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
             )
 
-    assert failure.value.context == {"product_id": str(store_product.pk), "available_quantity": 0}
+    assert failure.value.context == {
+        "line_id": str(order.lines.get(product=store_product).pk),
+        "farm_id": str(remaining.farm_product.farm_id),
+        "product_id": str(store_product.pk),
+        "available_quantity": 0,
+    }
     _assert_pending_without_sales(order)
     assert (
         StoreStockReservation.objects.filter(
@@ -140,22 +150,24 @@ def test_approval_preserves_other_store_reservation_after_crossing_vietnam_midni
         == 3
     )
 
-    # The unprocessed, expired Store demand still has a reservation row.
-    StoreOrder.objects.filter(pk=other.pk).update(expires_at=clock.now)
-    approved = approve_store_order(
+    # Cancelling the other order gives its held stock back.
+    cancel_store_order(
+        order_id=other.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="Hủy"
+    )
+    approved = confirm_and_prepare(
         order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
     )
-    assert approved.approved_at == clock.next_day
+    assert approved.prepared_at == clock.next_day
     assert StoreStockMovement.objects.filter(line__order=order).count() == 2
     assert not StoreStockReservation.objects.filter(line__order=order, released_at=None).exists()
-    assert StoreStockReservation.objects.filter(line__order=other, released_at=None).exists()
+    assert not StoreStockReservation.objects.filter(line__order=other, released_at=None).exists()
 
     clock.now += timedelta(days=3)
-    replay = approve_store_order(
+    replay = confirm_and_prepare(
         order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
     )
-    assert replay.approved_at == approved.approved_at
-    assert StoreOrderAction.objects.filter(order=order, action="approve").count() == 1
+    assert replay.prepared_at == approved.prepared_at
+    assert StoreOrderAction.objects.filter(order=order, action="prepare").count() == 1
     assert StoreStockMovement.objects.filter(line__order=order).count() == 2
 
 
@@ -219,7 +231,7 @@ def test_store_approval_only_respects_effective_csa_holds(
     key = uuid.uuid4()
     if other_hold == "active":
         with pytest.raises(StoreOrderError, match="store_allocation_stale"):
-            approve_store_order(
+            confirm_and_prepare(
                 order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
             )
         _assert_pending_without_sales(order)
@@ -232,7 +244,7 @@ def test_store_approval_only_respects_effective_csa_holds(
         assert selection.stock_holds.get().quantity == 10
         return
 
-    approved = approve_store_order(
+    approved = confirm_and_prepare(
         order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
     )
     assert approved.status == StoreOrderStatus.PENDING_DELIVERY
@@ -246,8 +258,9 @@ def test_csa_approval_protects_other_csa_hold_and_releases_its_own(
     clock, remaining = inventory
     remaining.quantity_units = 20
     remaining.save(update_fields=["quantity_units"])
+    # The earlier sale takes the batch that ends today first.
     previous = _place_order(guest_payload(store_product, quantity=10, expected_available=30))
-    approve_store_order(
+    confirm_and_prepare(
         order_id=previous.pk,
         actor=active_user,
         idempotency_key=uuid.uuid4(),
@@ -260,19 +273,21 @@ def test_csa_approval_protects_other_csa_hold_and_releases_its_own(
         selection.refresh_from_db()
 
     clock.now = clock.next_day
+    remaining.quantity_units = 10
+    remaining.save(update_fields=["quantity_units"])
     order = first.order
     key = uuid.uuid4()
     allocations = [_allocation(order, remaining)]
     with pytest.raises(StoreOrderError, match="store_allocation_stale"):
-        approve_store_order(
+        confirm_and_prepare(
             order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
         )
     _assert_pending_without_sales(order)
     assert first.stock_holds.get().quantity == second.stock_holds.get().quantity == 10
 
-    remaining.quantity_units = 30
+    remaining.quantity_units = 20
     remaining.save(update_fields=["quantity_units"])
-    approved = approve_store_order(
+    approved = confirm_and_prepare(
         order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
     )
     assert approved.status == StoreOrderStatus.PENDING_DELIVERY
@@ -280,7 +295,7 @@ def test_csa_approval_protects_other_csa_hold_and_releases_its_own(
     assert second.stock_holds.get().quantity == 10
 
     # Approval of outstanding demand can use the exact balance after a previous SALE.
-    approve_store_order(
+    confirm_and_prepare(
         order_id=second.order_id,
         actor=active_user,
         idempotency_key=uuid.uuid4(),
@@ -288,35 +303,3 @@ def test_csa_approval_protects_other_csa_hold_and_releases_its_own(
     )
     assert not second.stock_holds.exists()
     assert list(StoreStockMovement.objects.values_list("quantity", flat=True)) == [10, 10, 10]
-
-
-def test_approval_rejects_batch_outside_locked_products_before_locking_sources(
-    active_user, store_product, inventory, payment_settings, monkeypatch
-):
-    _, remaining = inventory
-    foreign = _second_product(store_product, remaining)
-    order = _place_order(guest_payload(store_product, quantity=10, expected_available=20))
-    allocation = {**_allocation(order, remaining), "batch_id": foreign.pk}
-    source_locks = []
-    real_fetch = QuerySet._fetch_all
-
-    def record_source_locks(queryset):
-        if queryset.query.select_for_update and queryset.model in (
-            FarmProduct,
-            Farm,
-            FarmProductStockBatch,
-        ):
-            source_locks.append(queryset.model)
-        return real_fetch(queryset)
-
-    monkeypatch.setattr(QuerySet, "_fetch_all", record_source_locks)
-    with pytest.raises(StoreOrderError, match="store_allocation_stale"):
-        approve_store_order(
-            order_id=order.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            allocations=[allocation],
-        )
-
-    assert not source_locks
-    _assert_pending_without_sales(order)

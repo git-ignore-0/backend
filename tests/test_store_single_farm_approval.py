@@ -19,7 +19,6 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockReservation,
 )
-from commerce.store_orders import request_fingerprint
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from tests.test_single_farm_inventory import strand_supply, supply
 from tests.test_store_orders import assert_admin_action_receipt, guest_payload
@@ -90,12 +89,36 @@ def _allocation(line, batch, quantity):
     return {"line_id": str(line.pk), "batch_id": str(batch.pk), "quantity": quantity}
 
 
+def _confirm(admin, order):
+    if StoreOrder.objects.get(pk=order.pk).status == StoreOrderStatus.PENDING_REVIEW:
+        body = {"idempotency_key": str(uuid.uuid4())}
+        response = admin.post(f"{_path(order)}/confirm", body, format="json")
+        assert response.status_code == 200, response.json()
+
+
+def _detail(admin, order):
+    """The admin detail of a confirmed order: Farms are chosen while preparing."""
+    _confirm(admin, order)
+    return admin.get(_path(order))
+
+
+def _prepare(admin, order, sources, *, key=None):
+    """Confirm the order if needed, then prepare every given line in full from its Farm."""
+    _confirm(admin, order)
+    ordered = dict(order.lines.values_list("pk", "ordered_quantity"))
+    lines = [
+        {**source, "quantity": ordered.get(uuid.UUID(source["line_id"]), 1)} for source in sources
+    ]
+    body = {"idempotency_key": str(key or uuid.uuid4()), "lines": lines}
+    return admin.post(f"{_path(order)}/prepare", body, format="json")
+
+
 def _assert_uncommitted(order):
     order.refresh_from_db()
-    assert order.status == StoreOrderStatus.PENDING_REVIEW
+    assert order.status in {StoreOrderStatus.PENDING_REVIEW, StoreOrderStatus.PREPARING}
     assert not StoreStockAllocation.objects.filter(line__order=order).exists()
     assert not StoreStockMovement.objects.filter(line__order=order).exists()
-    assert not StoreOrderAction.objects.filter(order=order, action="approve").exists()
+    assert not StoreOrderAction.objects.filter(order=order, action="prepare").exists()
     assert StoreStockReservation.objects.filter(
         line__order=order, released_at__isnull=True
     ).exists()
@@ -179,14 +202,10 @@ def test_public_availability_matches_checkout_and_replay(
             assert replay.json()["data"]["id"] == str(order.pk)
     if stock == 3_000_000_000:
         line = order.lines.get()
-        inventory = admin.get(_path(order)).json()["data"]["source_inventory"]["lines"][0]
+        inventory = _detail(admin, order).json()["data"]["source_inventory"]["lines"][0]
         selected = next(farm for farm in inventory["farms"] if farm["farm_id"] == str(hold.farm_id))
         assert selected["available_quantity"] == stock
-        approved = admin.post(
-            f"{_path(order)}/approve",
-            {"idempotency_key": str(uuid.uuid4()), "sources": [_source(line, batch)]},
-            format="json",
-        )
+        approved = _prepare(admin, order, [_source(line, batch)], key=uuid.uuid4())
         assert approved.status_code == 200, approved.json()
 
 
@@ -247,7 +266,7 @@ def test_public_and_admin_share_six_from_two_batches_at_one_farm(
     order = _checkout(store_product, quantity=6, expected_available=6)
     line = order.lines.get()
     farm_id = str(early.farm_product.farm_id)
-    detail = admin.get(_path(order)).json()["data"]
+    detail = _detail(admin, order).json()["data"]
     projection = detail["source_inventory"]["lines"][0]
     assert projection["assigned_farm_id"] == projection["suggested_farm_id"] == farm_id
     assert [farm["farm_id"] for farm in projection["farms"] if farm["eligible"]] == [farm_id]
@@ -255,11 +274,7 @@ def test_public_and_admin_share_six_from_two_batches_at_one_farm(
         _allocation(line, early, 3),
         _allocation(line, late, 3),
     ]
-    result = admin.post(
-        f"{_path(order)}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "sources": [_source(line, early)]},
-        format="json",
-    )
+    result = _prepare(admin, order, [_source(line, early)], key=uuid.uuid4())
     assert result.status_code == 200, result.json()
     assert list(
         line.stock_allocations.order_by("batch__end_date").values_list("batch_id", "quantity")
@@ -286,7 +301,7 @@ def test_projection_prefers_eligible_assignment_before_inventory_order(
     )
     for assigned, expected in [(original_farm, original_farm), (None, backup_farm)]:
         StoreStockReservation.objects.filter(line=line).update(farm_id=assigned)
-        response = admin.get(_path(order))
+        response = _detail(admin, order)
         assert response.status_code == 200
         projected = response.json()["data"]["source_inventory"]["lines"][0]
         assert all(farm["eligible"] for farm in projected["farms"])
@@ -329,6 +344,7 @@ def test_source_projection_uses_only_eligible_options_after_stock_reads(
             FarmProductStockBatch.objects.filter(pk=original.pk).update(quantity_units=1)
         return capacity
 
+    _confirm(admin, order)
     monkeypatch.setattr("commerce.store_orders.inventory_capacity", read_then_change)
     response = admin.get(_path(order))
     assert response.status_code == 200, response.json()
@@ -374,7 +390,7 @@ def test_approval_switches_farm_and_allocates_current_batches_in_expiry_order(
     farm_a = str(original.farm_product.farm_id)
     farm_b = str(early.farm_product.farm_id)
     # Farm A has enough only after removing the order's own reservation.
-    detail = admin.get(_path(order)).json()["data"]
+    detail = _detail(admin, order).json()["data"]
     projected = detail["source_inventory"]["lines"][0]
     assert projected == {
         "line_id": str(line.pk),
@@ -405,21 +421,21 @@ def test_approval_switches_farm_and_allocates_current_batches_in_expiry_order(
     )
     key = uuid.uuid4()
     payload = {"idempotency_key": str(key), "sources": [_source(line, early)]}
-    result = admin.post(f"{_path(order)}/approve", payload, format="json")
-    assert_admin_action_receipt(result, order.pk, "approve", key)
+    result = _prepare(admin, order, payload["sources"], key=payload["idempotency_key"])
+    assert_admin_action_receipt(result, order.pk, "prepare", key)
     assert result.json()["data"]["status"] == StoreOrderStatus.PENDING_DELIVERY
     assert set(StoreStockAllocation.objects.values_list("batch_id", "quantity")) == {
         (early.pk, 2),
         (late.pk, 3),
     }
     assert StoreStockMovement.objects.filter(idempotency_key=key, kind="sale").count() == 2
-    assert StoreStockReservation.objects.get(line=line).release_reason == "approved"
+    assert StoreStockReservation.objects.get(line=line).release_reason == "prepared"
     assert StoreStockReservation.objects.get(line__order=other).released_at is None
 
-    replay = admin.post(f"{_path(order)}/approve", payload, format="json")
-    assert_admin_action_receipt(replay, order.pk, "approve", key)
+    replay = _prepare(admin, order, payload["sources"], key=payload["idempotency_key"])
+    assert_admin_action_receipt(replay, order.pk, "prepare", key)
     conflicting = {**payload, "sources": [_source(line, original)]}
-    result = admin.post(f"{_path(order)}/approve", conflicting, format="json")
+    result = _prepare(admin, order, conflicting["sources"], key=conflicting["idempotency_key"])
     assert result.status_code == 409
     assert result.json()["errors"] == [{"code": "store_idempotency_conflict"}]
     assert StoreStockMovement.objects.filter(idempotency_key=key).count() == 2
@@ -440,11 +456,7 @@ def test_approval_rechecks_requested_farm_and_keeps_reservation_on_failure(
         source["farm_id"] = str(uuid.uuid4())
     else:
         source["farm_id"] = str(Farm.objects.create(name_vi="Không có hàng").pk)
-    response = admin.post(
-        f"{_path(order)}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "sources": [source]},
-        format="json",
-    )
+    response = _prepare(admin, order, [source], key=uuid.uuid4())
 
     assert response.status_code == 409
     assert response["Cache-Control"] == "private, no-store"
@@ -462,78 +474,31 @@ def test_approval_rechecks_requested_farm_and_keeps_reservation_on_failure(
     assert StoreStockReservation.objects.get(line=line).farm_id == original.farm_product.farm_id
 
 
-@pytest.mark.parametrize("problem", ["empty", "duplicate", "invalid_uuid", "extra_field", "mixed"])
-def test_approval_serializer_rejects_malformed_source_payloads(admin, order, batches, problem):
+@pytest.mark.parametrize(
+    "problem", ["empty", "duplicate", "invalid_uuid", "extra_field", "no_quantity"]
+)
+def test_prepare_serializer_rejects_malformed_line_payloads(admin, order, batches, problem):
     batch, *_ = batches
     line = order.lines.get()
-    source = _source(line, batch)
-    payload = {"idempotency_key": str(uuid.uuid4()), "sources": [source]}
+    source = {**_source(line, batch), "quantity": line.quantity}
+    lines = [source]
     if problem == "empty":
-        payload["sources"] = []
+        lines = []
     elif problem == "duplicate":
-        payload["sources"].append(source)
+        lines.append(source)
     elif problem == "invalid_uuid":
         source["farm_id"] = "farm"
     elif problem == "extra_field":
-        source["quantity"] = line.quantity
+        source["batch_id"] = str(batch.pk)
     else:
-        payload["allocations"] = [_allocation(line, batch, line.quantity)]
+        del source["quantity"]
+    _confirm(admin, order)
 
-    response = admin.post(f"{_path(order)}/approve", payload, format="json")
+    body = {"idempotency_key": str(uuid.uuid4()), "lines": lines}
+    response = admin.post(f"{_path(order)}/prepare", body, format="json")
 
     assert response.status_code == 400
     _assert_uncommitted(order)
-
-
-def test_uncommitted_legacy_split_is_rejected_but_historical_fingerprint_replays(
-    admin, active_user, order, batches
-):
-    original, early, _ = batches
-    line = order.lines.get()
-    key = uuid.uuid4()
-    legacy = [_allocation(line, original, 2), _allocation(line, early, 2)]
-    payload = {"idempotency_key": str(key), "allocations": legacy}
-    response = admin.post(f"{_path(order)}/approve", payload, format="json")
-    assert response.status_code == 409
-    assert response.json()["errors"][0]["code"] == "store_allocation_mixed_farm"
-    _assert_uncommitted(order)
-
-    # Write the rows an old version would have committed, without today's service.
-    for batch in (original, early):
-        allocation = StoreStockAllocation.objects.create(line=line, batch=batch, quantity=2)
-        StoreStockMovement.objects.create(
-            allocation=allocation,
-            line=line,
-            batch=batch,
-            kind="sale",
-            quantity=2,
-            idempotency_key=key,
-            actor=active_user,
-        )
-    StoreOrderAction.objects.create(
-        order=order,
-        action="approve",
-        idempotency_key=key,
-        request_fingerprint=request_fingerprint({"allocations": legacy}),
-        actor=active_user,
-        context={"allocations": legacy},
-    )
-    StoreStockReservation.objects.filter(line=line).update(released_at=timezone.now())
-    StoreOrder.objects.filter(pk=order.pk).update(
-        status=StoreOrderStatus.PENDING_DELIVERY, approved_at=timezone.now()
-    )
-    response = admin.post(f"{_path(order)}/approve", payload, format="json")
-    assert_admin_action_receipt(response, order.pk, "approve", key)
-    assert {row["farm_id"] for row in response.json()["data"]["allocations"]} == {
-        str(original.farm_product.farm_id),
-        str(early.farm_product.farm_id),
-    }
-
-    payload["allocations"] = list(reversed(legacy))
-    response = admin.post(f"{_path(order)}/approve", payload, format="json")
-    assert response.status_code == 409
-    assert response.json()["errors"] == [{"code": "store_idempotency_conflict"}]
-    assert StoreStockMovement.objects.filter(idempotency_key=key).count() == 2
 
 
 def test_sources_cover_every_line_and_replay_independent_of_source_order(
@@ -571,30 +536,18 @@ def test_sources_cover_every_line_and_replay_independent_of_source_order(
     assert last.stock_reservations.get().farm_id == second_source.farm_id
     sources = [_source(first, first_batch), _source(last, second_batch)]
     key = uuid.uuid4()
-    missing = admin.post(
-        f"{_path(order)}/approve",
-        {"idempotency_key": str(key), "sources": sources[:1]},
-        format="json",
-    )
+    missing = _prepare(admin, order, sources[:1], key=key)
     assert missing.status_code == 409
     assert missing.json()["errors"][0]["code"] == "store_allocation_incomplete"
     foreign = {**sources[0], "line_id": str(uuid.uuid4())}
-    stale = admin.post(
-        f"{_path(order)}/approve",
-        {"idempotency_key": str(key), "sources": [*sources, foreign]},
-        format="json",
-    )
+    stale = _prepare(admin, order, [*sources, foreign], key=key)
     assert stale.status_code == 409
-    assert stale.json()["errors"][0]["code"] == "store_allocation_stale"
+    assert stale.json()["errors"][0]["code"] == "store_allocation_incomplete"
     _assert_uncommitted(order)
 
     for submitted in (sources, list(reversed(sources))):
-        approved = admin.post(
-            f"{_path(order)}/approve",
-            {"idempotency_key": str(key), "sources": submitted},
-            format="json",
-        )
-        assert_admin_action_receipt(approved, order.pk, "approve", key)
+        approved = _prepare(admin, order, submitted, key=key)
+        assert_admin_action_receipt(approved, order.pk, "prepare", key)
     assert list(first.stock_allocations.values_list("batch_id", "quantity")) == [
         (first_batch.pk, 2)
     ]
@@ -622,17 +575,13 @@ def test_admin_can_recover_each_live_hold_from_an_expired_farm(
     assert StoreStockReservation.objects.filter(farm_id=original.farm_id).count() == 2
     for order in (first, second):
         line = order.lines.get()
-        detail = admin.get(_path(order)).json()["data"]["source_inventory"]["lines"][0]
+        detail = _detail(admin, order).json()["data"]["source_inventory"]["lines"][0]
         assert detail["assigned_farm_id"] == str(original.farm_id)
         assert detail["suggested_farm_id"] == str(replacement.pk)
 
         key = uuid.uuid4()
-        result = admin.post(
-            f"{_path(order)}/approve",
-            {"idempotency_key": str(key), "sources": [_source(line, batch)]},
-            format="json",
-        )
-        assert_admin_action_receipt(result, order.pk, "approve", key)
+        result = _prepare(admin, order, [_source(line, batch)], key=key)
+        assert_admin_action_receipt(result, order.pk, "prepare", key)
         assert line.stock_reservations.get().released_at is not None
     assert list(batch.store_stock_movements.values_list("kind", "quantity")) == [
         ("sale", 4),
@@ -658,12 +607,8 @@ def test_partial_recovery_is_explicit_and_never_combines_farms(
 
     selected = second.lines.get()
     batch = backups[0].products.get().stock_batches.get()
-    projection = admin.get(_path(second)).json()["data"]["source_inventory"]["lines"][0]
-    response = admin.post(
-        f"{_path(second)}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "sources": [_source(selected, batch)]},
-        format="json",
-    )
+    projection = _detail(admin, second).json()["data"]["source_inventory"]["lines"][0]
+    response = _prepare(admin, second, [_source(selected, batch)], key=uuid.uuid4())
     if backup_sizes == (4,):
         assert projection["suggested_farm_id"] == str(backups[0].pk)
         assert response.status_code == 200
@@ -695,14 +640,7 @@ def test_partial_recovery_preserves_healthy_and_legacy_holds(
     batch = backup.products.get().stock_batches.get()
 
     def approve_from_backup(order):
-        return admin.post(
-            f"{_path(order)}/approve",
-            {
-                "idempotency_key": str(uuid.uuid4()),
-                "sources": [_source(order.lines.get(), batch)],
-            },
-            format="json",
-        )
+        return _prepare(admin, order, [_source(order.lines.get(), batch)], key=uuid.uuid4())
 
     assert approve_from_backup(stranded).status_code == 409
     _assert_uncommitted(stranded)
@@ -732,14 +670,7 @@ def test_partial_recovery_keeps_legacy_stock_when_removing_own_hold_restores_a_f
     backup = supply(store_product, "Backup", 4)
     batch = backup.products.get().stock_batches.get()
 
-    response = admin.post(
-        f"{_path(first)}/approve",
-        {
-            "idempotency_key": str(uuid.uuid4()),
-            "sources": [_source(first.lines.get(), batch)],
-        },
-        format="json",
-    )
+    response = _prepare(admin, first, [_source(first.lines.get(), batch)], key=uuid.uuid4())
     assert response.status_code == 409
     _assert_uncommitted(first)
     _assert_uncommitted(other)
@@ -791,31 +722,24 @@ def test_approval_preserves_own_capacity_from_a_verified_plan(
             "unassigned": None,
         }[assignment]
     )
-    orders = [first, second, third]
     others = StoreStockReservation.objects.filter(line__order__in=[second, third])
     other_holds = dict(others.values_list("pk", "farm_id"))
     strand_supply(original, monkeypatch)
-    StoreOrder.objects.filter(pk__in=[order.pk for order in orders]).update(
-        expires_at=timezone.now() + timedelta(hours=12)
-    )
     access_token.expires = timezone.now() + timedelta(hours=12)
     access_token.save(update_fields=["expires"])
     before = inventory_capacity([product.pk], now=timezone.now())
     assert before.recovery_shortfalls == {}
     assert before.maximum(product.pk) == 0
 
-    detail = admin.get(_path(first))
+    detail = _detail(admin, first)
     assert detail.status_code == 200, detail.json()
     projection = detail.json()["data"]["source_inventory"]["lines"][0]
     options = {row["farm_id"]: row for row in projection["farms"]}
     key = uuid.uuid4()
     line = own.line
     payload = {"idempotency_key": str(key)}
-    if legacy_shape:
-        payload["allocations"] = [_allocation(line, batch_a, 4)]
-    else:
-        payload["sources"] = [_source(line, batch_a)]
-    response = admin.post(f"{_path(first)}/approve", payload, format="json")
+    payload["sources"] = [_source(line, batch_a)]
+    response = _prepare(admin, first, payload["sources"], key=payload["idempotency_key"])
     assert (
         options[str(farm_a.pk)]["eligible"],
         projection["suggested_farm_id"],
@@ -826,11 +750,14 @@ def test_approval_preserves_own_capacity_from_a_verified_plan(
         200,
     )
     assert options[str(farm_b.pk)]["eligible"] is False
-    assert_admin_action_receipt(response, first.pk, "approve", key)
+    assert_admin_action_receipt(response, first.pk, "prepare", key)
     assert_admin_action_receipt(
-        admin.post(f"{_path(first)}/approve", payload, format="json"), first.pk, "approve", key
+        _prepare(admin, first, payload["sources"], key=payload["idempotency_key"]),
+        first.pk,
+        "prepare",
+        key,
     )
-    assert first.actions.filter(action="approve").count() == 1
+    assert first.actions.filter(action="prepare").count() == 1
     assert list(line.stock_allocations.values_list("batch_id", "quantity")) == [(batch_a.pk, 4)]
     assert list(StoreStockMovement.objects.filter(line=line).values_list("kind", "quantity")) == [
         ("sale", 4)
@@ -842,9 +769,8 @@ def test_approval_preserves_own_capacity_from_a_verified_plan(
     assert after.maximum(product.pk) == 0
 
 
-@pytest.mark.parametrize("legacy_shape", [False, True], ids=["sources", "allocations"])
 def test_approval_rechecks_stock_after_consuming_a_partially_deficient_farm(
-    admin, access_token, store_product, payment_settings, monkeypatch, legacy_shape
+    admin, access_token, store_product, payment_settings, monkeypatch
 ):
     now = timezone.now()
     monkeypatch.setattr(timezone, "now", lambda: now)
@@ -863,7 +789,6 @@ def test_approval_rechecks_stock_after_consuming_a_partially_deficient_farm(
     farm_b = supply(product, "Farm B", 2, farm_id=uuid.UUID(int=2))
     strand_supply(expiring, monkeypatch)
     expiry = timezone.now() + timedelta(hours=12)
-    StoreOrder.objects.filter(pk__in=[first.pk, other.pk]).update(expires_at=expiry)
     access_token.expires = expiry
     access_token.save(update_fields=["expires"])
 
@@ -880,17 +805,14 @@ def test_approval_rechecks_stock_after_consuming_a_partially_deficient_farm(
         )
     assert len(queries) == 1
 
-    detail = admin.get(_path(first))
+    detail = _detail(admin, first)
     assert detail.status_code == 200, detail.json()
     projected = detail.json()["data"]["source_inventory"]["lines"][0]
     options = {row["farm_id"]: row for row in projected["farms"]}
     key = uuid.uuid4()
     payload = {"idempotency_key": str(key)}
-    if legacy_shape:
-        payload["allocations"] = [_allocation(own.line, batch_a, 4)]
-    else:
-        payload["sources"] = [_source(own.line, batch_a)]
-    response = admin.post(f"{_path(first)}/approve", payload, format="json")
+    payload["sources"] = [_source(own.line, batch_a)]
+    response = _prepare(admin, first, payload["sources"], key=payload["idempotency_key"])
     assert (
         options[str(farm_a.pk)]["eligible"],
         projected["suggested_farm_id"],
@@ -901,10 +823,10 @@ def test_approval_rechecks_stock_after_consuming_a_partially_deficient_farm(
         200,
     )
     assert options[str(farm_b.pk)]["eligible"] is False
-    assert_admin_action_receipt(response, first.pk, "approve", key)
-    replay = admin.post(f"{_path(first)}/approve", payload, format="json")
-    assert_admin_action_receipt(replay, first.pk, "approve", key)
-    assert first.actions.filter(action="approve").count() == 1
+    assert_admin_action_receipt(response, first.pk, "prepare", key)
+    replay = _prepare(admin, first, payload["sources"], key=payload["idempotency_key"])
+    assert_admin_action_receipt(replay, first.pk, "prepare", key)
+    assert first.actions.filter(action="prepare").count() == 1
     assert list(own.line.stock_allocations.values_list("batch_id", "quantity")) == [(batch_a.pk, 4)]
     assert list(
         StoreStockMovement.objects.filter(line=own.line).values_list("kind", "quantity")
@@ -918,13 +840,11 @@ def test_approval_rechecks_stock_after_consuming_a_partially_deficient_farm(
     assert not after.recovery_shortfalls
     assert after.maximum(product.pk) == 0
     next_key = uuid.uuid4()
-    recovered = admin.post(
-        f"{_path(other)}/approve",
-        {
-            "idempotency_key": str(next_key),
-            "sources": [{"line_id": str(other_hold.line_id), "farm_id": str(farm_b.pk)}],
-        },
-        format="json",
+    recovered = _prepare(
+        admin,
+        other,
+        [{"line_id": str(other_hold.line_id), "farm_id": str(farm_b.pk)}],
+        key=next_key,
     )
-    assert_admin_action_receipt(recovered, other.pk, "approve", next_key)
+    assert_admin_action_receipt(recovered, other.pk, "prepare", next_key)
     assert other_hold.line.stock_allocations.get().batch.farm_product.farm_id == farm_b.pk

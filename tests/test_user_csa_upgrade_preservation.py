@@ -15,6 +15,11 @@ from tests.historical_csa_helpers import (
     legacy_selection,
     legacy_store_history,
 )
+from tests.store_order_migrations import (
+    PAYMENT_AFTER_DELIVERY,
+    before_order_lifecycle,
+    migrate_to_latest,
+)
 from tests.test_store_orders import store_product as store_product
 from tests.test_user_csa_unification_migration import OLD, legacy_purchase
 from tests.test_user_csa_unification_preflight import _legacy_contract_history
@@ -31,9 +36,10 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(
     clock = timezone.now().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     monkeypatch.setattr(timezone, "now", lambda: clock)
     executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
     try:
-        executor.migrate([OLD, ("identity", "0007_active_accounts_and_session_version")])
+        executor.migrate(
+            [OLD, ("identity", "0007_active_accounts_and_session_version"), PAYMENT_AFTER_DELIVERY]
+        )
         apps = (
             MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         )
@@ -248,7 +254,9 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(
         assert any(before.values()) and empty_business
         assert guest.user_id is None
         assert before["memberships.CSAContractVersion"][0]["id"] == version.pk
-        MigrationExecutor(connection).migrate(latest)
+        # commerce 0025 needs an empty order table, so the upgrade stops just before it.
+        upgrade = MigrationExecutor(connection)
+        upgrade.migrate(before_order_lifecycle(upgrade))
         final = (
             MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         )
@@ -286,9 +294,6 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(
                     for row in expected
                 ]
             assert after[label] == expected, label
-        from farms.preflight import validate_lifecycle_preflight as validate_current
-
-        validate_current(final, connection, now=now)
         connection.check_constraints()
         with pytest.raises(LookupError):
             final.get_model("memberships", "CSACustomer")
@@ -302,4 +307,4 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(
         assert "memberships_csacustomer" not in connection.introspection.table_names()
         assert not final.get_model("memberships", "Membership")._meta.get_field("user").null
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)

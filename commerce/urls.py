@@ -10,7 +10,6 @@ router.register(
 router.register("admin/store-products", views.AdminProductViewSet, basename="admin-store-product")
 
 urlpatterns = [
-    path("store-voucher-preview", store_views.SelfStoreVoucherPreviewView.as_view()),
     path("public/store-delivery-dates", store_views.PublicStoreDeliveryDatesView.as_view()),
     path("public/store-quotes", store_views.PublicStoreQuoteView.as_view()),
     path("public/store-checkouts", store_views.PublicStoreCheckoutView.as_view()),
@@ -47,8 +46,20 @@ urlpatterns = [
         store_views.AdminStoreOrderShareView.as_view(),
     ),
     path(
-        "admin/store-orders/<uuid:order_id>/approve",
-        store_views.AdminStoreOrderApproveView.as_view(),
+        "admin/store-orders/<uuid:order_id>/confirm",
+        store_views.AdminStoreOrderConfirmView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/prepare",
+        store_views.AdminStoreOrderPrepareView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/start-delivery",
+        store_views.AdminStoreOrderStartDeliveryView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/delivery-date",
+        store_views.AdminStoreOrderDeliveryDateView.as_view(),
     ),
     path(
         "admin/store-orders/<uuid:order_id>/cancel",
@@ -65,10 +76,6 @@ urlpatterns = [
     path(
         "admin/store-orders/<uuid:order_id>/deliver",
         store_views.AdminStoreOrderDeliverView.as_view(),
-    ),
-    path(
-        "admin/store-orders/<uuid:order_id>/restock",
-        store_views.AdminStoreOrderRestockView.as_view(),
     ),
     path("public/shipping-areas", views.PublicShippingAreaListView.as_view()),
     path("public/shipping-quotes", views.PublicShippingQuoteView.as_view()),

@@ -8,7 +8,7 @@ import pytest
 from django.db import connection
 
 from commerce.models import StoreOrder, StoreOrderStatus, StoreStockMovement, StoreStockReservation
-from commerce.store_orders import StoreOrderError, active_product_stock_totals, approve_store_order
+from commerce.store_orders import StoreOrderError, active_product_stock_totals
 from content.creation_receipts import CreationIdempotencyConflict
 from content.models import AdminCreationReceipt
 from farms import services
@@ -29,6 +29,7 @@ from tests.test_farm_stock_batches import make_farm, make_product
 from tests.test_product_lifecycle_locking import assert_csa_holds, run_in_lock_order
 from tests.test_product_lifecycle_locking import checkout_operation as checkout_operation
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
+from tests.test_store_orders import confirm_and_prepare
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -306,7 +307,7 @@ def test_bulk_remove_preserves_assigned_then_allocated_stock(
     bulk, approval = run_in_lock_order(
         remove_operation([other, source], active_user),
         partial(
-            approve_store_order,
+            confirm_and_prepare,
             order_id=order.pk,
             actor=active_user,
             idempotency_key=approval_key,
@@ -326,7 +327,7 @@ def test_bulk_remove_preserves_assigned_then_allocated_stock(
     allocation = line.stock_allocations.get()
     assert (allocation.batch_id, allocation.quantity) == (batch.pk, 2)
     assert list(allocation.movements.values_list("kind", "quantity")) == [("sale", 2)]
-    assert order.actions.filter(action="approve", idempotency_key=approval_key).count() == 1
+    assert order.actions.filter(action="prepare", idempotency_key=approval_key).count() == 1
     for candidate in (source, other, backup):
         assert_removal(candidate, removed=False, version=1)
     assert not removal_receipts().exists()

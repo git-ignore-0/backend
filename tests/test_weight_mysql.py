@@ -21,7 +21,6 @@ from commerce.models import (
     StoreStockReservation,
 )
 from commerce.shipping import save_shipping_settings
-from commerce.store_orders import expire_order_if_needed
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch, FarmSupplyRequest
 from tests.test_admin_store_order_creation import order_body
@@ -265,37 +264,6 @@ def test_mysql_weight_approve_and_batch_decrease_preserve_grams(
     assert StoreStockMovement.objects.get(line=line, kind="sale").quantity == 2_000
 
 
-def test_mysql_weight_approve_and_expiry_release_without_allocation(
-    weight_stock, payment_settings, admin
-):
-    product, batch = weight_stock
-    checkout = post_weight_checkout(checkout_payload(product))
-    assert checkout.status_code == 201, checkout.data
-    order = StoreOrder.objects.get()
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now())
-    line = order.lines.get()
-
-    approved, expired = run_concurrently(
-        lambda: admin.post(
-            f"{ADMIN_ORDERS}/{order.pk}/approve",
-            {
-                "idempotency_key": str(uuid4()),
-                "sources": [{"line_id": str(line.pk), "farm_id": str(batch.farm_product.farm_id)}],
-            },
-            format="json",
-            **CONTRACT_V2,
-        ),
-        lambda: expire_order_if_needed(order.pk)[0],
-    )
-
-    assert approved.status_code == 409, approved.data
-    assert expired.status == "cancelled"
-    assert not StoreStockAllocation.objects.exists()
-    assert not StoreStockMovement.objects.exists()
-    reservation = line.stock_reservations.get()
-    assert reservation.quantity == 2_000 and reservation.released_at is not None
-
-
 def test_mysql_weight_farmer_submit_and_approve_replays_create_one_batch(
     weight_stock, farm_admin_api, access_token
 ):
@@ -397,14 +365,23 @@ def test_mysql_weight_fulfillment_survives_sales_switch_off(
         assert response.status_code == 200, response.data
         return response.json()["data"]
 
+    act("confirm")
+    line = order["lines"][0]
     approved = act(
-        "approve",
-        sources=[{"line_id": order["lines"][0]["id"], "farm_id": str(batch.farm_product.farm_id)}],
+        "prepare",
+        lines=[
+            {
+                "line_id": line["id"],
+                "quantity": line["quantity"],
+                "farm_id": str(batch.farm_product.farm_id),
+            }
+        ],
     )
     assert approved["status"] == "pending_delivery"
     sale = StoreStockMovement.objects.get(kind="sale")
     assert sale.quantity == 2_000
     if terminal_action == "deliver":
+        act("start-delivery")
         assert act("deliver")["status"] == "delivered"
         paid = act("record-payment", payment_method="cash")
         assert (paid["status"], paid["payment_status"]) == ("completed", "received")

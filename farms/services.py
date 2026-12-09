@@ -375,7 +375,7 @@ def _supply_reservation_reference(*, farm_id, product_id=None, now):
 
     scope = {"farm_id": farm_id, **({"product_id": product_id} if product_id else {})}
     order = (
-        effective_store_stock_reservations(now=now)
+        effective_store_stock_reservations()
         .filter(**scope)
         .order_by("pk")
         .values_list("line__order_id", "line__order__reference_code")
@@ -661,7 +661,13 @@ def farm_product_removal_blocker(source, *, now=None, contract_version=1):
     decision_at = now or timezone.now()
     orders = list(
         StoreStockAllocation.objects.filter(batch__farm_product=source)
-        .exclude(line__order__status__in=[StoreOrderStatus.DELIVERED, StoreOrderStatus.CANCELLED])
+        .exclude(
+            line__order__status__in=[
+                StoreOrderStatus.DELIVERED,
+                StoreOrderStatus.COMPLETED,
+                StoreOrderStatus.CANCELLED,
+            ]
+        )
         .order_by("line__order__reference_code", "line__order_id")
         .values_list("line__order_id", "line__order__reference_code")
         .distinct()[:4]

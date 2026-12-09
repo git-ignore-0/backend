@@ -396,6 +396,9 @@ def test_sale_mode_conversion_dependency_blocks_capability_and_patch(
             subtotal_vnd=1,
             shipping_fee_vnd=0,
             total_vnd=1,
+            source="customer",
+            ordered_subtotal_vnd=1,
+            ordered_total_vnd=1,
         )
         StoreOrderLine.objects.create(
             order=ref,
@@ -406,6 +409,10 @@ def test_sale_mode_conversion_dependency_blocks_capability_and_patch(
             quantity=1,
             cash_quantity=1,
             cash_subtotal_vnd=1,
+            ordered_quantity=1,
+            ordered_quota_quantity=0,
+            ordered_cash_quantity=1,
+            ordered_cash_subtotal_vnd=1,
         )
         code = "store_order"
     before = Product.objects.values().get(pk=product.pk)

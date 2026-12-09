@@ -15,7 +15,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         now = timezone.now()
-        store = effective_store_stock_reservations(now=now)
+        store = effective_store_stock_reservations()
         csa = effective_stock_hold_rows(now=now)
         products = store.order_by().values_list("product_id", flat=True)
         csa_products = csa.order_by().values_list("product_id", flat=True)

@@ -69,15 +69,19 @@ def _checkout(product, *, quantity, expected_available=10):
 
 
 def _approve(admin, order, batch):
+    url = f"/api/v1/admin/store-orders/{order.pk}"
+    confirmed = admin.post(f"{url}/confirm", {"idempotency_key": str(uuid.uuid4())}, format="json")
+    assert confirmed.status_code == 200, confirmed.json()
     line = order.lines.get()
-    response = admin.post(
-        f"/api/v1/admin/store-orders/{order.pk}/approve",
+    lines = [
         {
-            "idempotency_key": str(uuid.uuid4()),
-            "sources": [{"line_id": str(line.pk), "farm_id": str(batch.farm_product.farm_id)}],
-        },
-        format="json",
-    )
+            "line_id": str(line.pk),
+            "quantity": line.ordered_quantity,
+            "farm_id": str(batch.farm_product.farm_id),
+        }
+    ]
+    body = {"idempotency_key": str(uuid.uuid4()), "lines": lines}
+    response = admin.post(f"{url}/prepare", body, format="json")
     assert response.status_code == 200, response.json()
 
 

@@ -11,7 +11,7 @@ from rest_framework.test import APIClient
 from commerce.models import StoreOrder, StoreStockReservation
 from commerce.store_delivery import VIETNAM, delivery_calendar
 from memberships import csa_rounds
-from memberships.models import CSACoupon, CSARound, CSASelection
+from memberships.models import CSARound, CSASelection
 from tests.test_csa_round_api_fixes import admin_client as admin_client
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save
@@ -255,32 +255,17 @@ def test_multiple_rounds_same_day_checks_all_sources(companion):
 
 
 @pytest.mark.parametrize("quota", [False, True])
-@pytest.mark.parametrize("voucher", [False, True])
-def test_preview_create_change_day_requote_and_retry(companion, payment_settings, quota, voucher):
+def test_preview_create_change_day_requote_and_retry(companion, payment_settings, quota):
     context, selected = companion
     client = member_client(context[0])
     body = preview_body(context, quota=quota)
     if quota:
         body["lines"][0]["quantity"] = 4
-    if voucher:
-        coupon = CSACoupon.objects.create(
-            code="SHIP",
-            application_scope="store",
-            discount_type="fixed",
-            discount_value=1,
-            starts_at=context[4] - timedelta(days=1),
-            expires_at=context[4] + timedelta(days=3),
-        )
-        body["coupon_code"] = coupon.code
     first = client.post("/api/v1/public/store-quotes", body, format="json")
     assert first.status_code == 200, first.data
     quote = first.data["data"]
     assert quote["shipping_fee_vnd"] == "0"
     payload = checkout_body(quote)
-    if voucher:
-        payload.update(
-            coupon_code=body["coupon_code"], expected_voucher_quote=quote["voucher_quote"]
-        )
     # A different date must recalculate, even with unchanged cart/quota.
     other_day = context[4].astimezone(VIETNAM).date()
     changed = client.post(
@@ -356,31 +341,6 @@ def test_guest_quote_and_create_share_calculation(store_product, payment_setting
     assert created.data["data"]["total_vnd"] == quote["total_vnd"]
 
 
-def test_voucher_date_binding_even_when_fee_is_unchanged(companion, payment_settings):
-    context, _ = companion
-    coupon = CSACoupon.objects.create(
-        code="DATE",
-        application_scope="store",
-        discount_type="fixed",
-        discount_value=1,
-        starts_at=context[4] - timedelta(days=1),
-        expires_at=context[4] + timedelta(days=3),
-    )
-    client = member_client(context[0])
-    today = context[4].astimezone(VIETNAM).date()
-    body = {**preview_body(context, day=today), "coupon_code": coupon.code}
-    first = client.post("/api/v1/public/store-quotes", body, format="json").data["data"]
-    body["delivery_date"] = (today + timedelta(days=2)).isoformat()
-    second = client.post("/api/v1/public/store-quotes", body, format="json").data["data"]
-    assert first["total_vnd"] == second["total_vnd"]
-    assert first["voucher_quote"] != second["voucher_quote"]
-    create = checkout_body(second)
-    create.update(coupon_code=coupon.code, expected_voucher_quote=first["voucher_quote"])
-    response = client.post("/api/v1/public/store-checkouts", create, format="json")
-    assert response.status_code == 409
-    assert response.data["errors"][0]["context"]["reason"] == "voucher_changed"
-
-
 @pytest.mark.parametrize("blocked", ["round", "product"])
 def test_checkout_rechecks_cutoff_after_lock_wait(
     companion, payment_settings, monkeypatch, blocked
@@ -412,63 +372,6 @@ def test_checkout_rechecks_cutoff_after_lock_wait(
     assert response.data["errors"][0]["code"] == "store_requote_required"
     assert StoreOrder.objects.count() == 1
     assert not StoreStockReservation.objects.exists()
-
-
-def test_admin_confirmation_rechecks_companion_reason_even_when_fee_stays_zero(
-    admin_client, companion, payment_settings, supported_area, monkeypatch
-):
-    from django.db.models.query import QuerySet
-
-    from commerce.models import Product
-
-    (user, product, _, round_, now), _ = companion
-    supported_area.shipping_fee_vnd = 0
-    supported_area.save(update_fields=["shipping_fee_vnd"])
-    round_.refresh_from_db()
-    body = {
-        "kind": "new",
-        "buyer_user_id": str(user.pk),
-        "delivery_date": round_.delivery_date.isoformat(),
-        "lines": [{"product_id": str(product.pk), "quantity": 1}],
-    }
-    endpoint = "/api/v1/admin/store-orders"
-    first = admin_client.post(f"{endpoint}/quote", body, format="json")
-    assert first.status_code == 200, first.data
-    quote = first.data["data"]
-    assert quote["shipping_fee_vnd"] == "0"
-    assert quote["shipping_discount_reason"] == "csa_companion_delivery"
-
-    clock = [now]
-    monkeypatch.setattr(timezone, "now", lambda: clock[0])
-    original = QuerySet._fetch_all
-
-    def fetch(rows):
-        result = original(rows)
-        # The cutoff passes while the creation waits for the Product lock.
-        if rows.model is Product and rows.query.select_for_update:
-            clock[0] = round_.companion_delivery_cutoff
-        return result
-
-    payload = {**body, "confirmation": quote["confirmation"], "idempotency_key": str(uuid4())}
-    with monkeypatch.context() as patch:
-        patch.setattr(QuerySet, "_fetch_all", fetch)
-        response = admin_client.post(endpoint, payload, format="json")
-
-    assert response.status_code == 409, response.data
-    assert response.data["errors"] == [
-        {"code": "store_requote_required", "context": {"reason": "confirmation_changed"}}
-    ]
-    assert not StoreOrder.objects.filter(admin_creation_receipt__isnull=False).exists()
-    assert not StoreStockReservation.objects.exists()
-
-    refreshed = admin_client.post(f"{endpoint}/quote", body, format="json").data["data"]
-    assert refreshed["shipping_fee_vnd"] == quote["shipping_fee_vnd"]
-    assert refreshed["shipping_discount_reason"] is None
-    created = admin_client.post(
-        endpoint, {**payload, "confirmation": refreshed["confirmation"]}, format="json"
-    )
-    assert created.status_code == 201, created.data
-    assert created.data["data"]["shipping_discount_reason"] is None
 
 
 def test_vietnam_delivery_day_differs_from_utc(companion):

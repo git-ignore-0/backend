@@ -113,7 +113,7 @@ def test_removal_reports_legacy_hold_shortfall_when_backup_stock_is_fragmented(
     assert order.lines.get().stock_reservations.get().farm_id is None
 
 
-@pytest.mark.parametrize("terminal", ["released", "expired"])
+@pytest.mark.parametrize("terminal", ["released", "cancelled"])
 def test_delete_capability_and_mutation_guard_active_reservation_then_keep_historical_row(
     store_product, active_user, payment_settings, terminal
 ):
@@ -134,9 +134,7 @@ def test_delete_capability_and_mutation_guard_active_reservation_then_keep_histo
     if terminal == "released":
         StoreStockReservation.objects.filter(pk=reservation.pk).update(released_at=timezone.now())
     else:
-        StoreOrder.objects.filter(pk=order.pk).update(
-            expires_at=timezone.now() - timedelta(seconds=1)
-        )
+        StoreOrder.objects.filter(pk=order.pk).update(status="cancelled")
     assert services.farm_capabilities(source.farm_id)["delete"] == {
         "allowed": True,
         "reasons": [],
@@ -157,13 +155,12 @@ def test_recovery_source_changes_cannot_strand_existing_order(
     from tests.test_single_farm_inventory import strand_supply
 
     original = store_product.farm_offers.get().stock_batches.get()
-    order = order_for(store_product, quantity=4)
+    order_for(store_product, quantity=4)
     backup = add_backup_farm(store_product, 4)
     source = backup.products.get()
     source.stock_batches.update(end_date=timezone.localdate() + timedelta(days=2))
     batch = source.stock_batches.get()
     strand_supply(original, monkeypatch)
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
     command = batch_command(source, batch, active_user)
     if operation == "remove":
         capability = source_capabilities(source, now=timezone.now())
@@ -210,12 +207,11 @@ def test_increasing_recovery_farm_stock_restores_recovery_and_new_capacity(
     from tests.test_single_farm_inventory import strand_supply
 
     original = store_product.farm_offers.get().stock_batches.get()
-    order = order_for(store_product, quantity=4)
+    order_for(store_product, quantity=4)
     backup = add_backup_farm(store_product, 3)
     source = backup.products.get()
     batch = source.stock_batches.get()
     strand_supply(original, monkeypatch)
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
     before = inventory_capacity([store_product.pk], now=timezone.now())
     assert store_product.pk in before.recovery_shortfalls
     services.update_stock_batch(

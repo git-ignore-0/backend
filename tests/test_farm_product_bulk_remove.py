@@ -9,7 +9,6 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from commerce.models import Product, StoreStockAllocation, StoreStockMovement, StoreStockReservation
-from commerce.store_orders import approve_store_order
 from content.models import AdminCreationReceipt, ContentAuditLog
 from farms import services
 from farms.models import FarmProduct, FarmProductStockBatch
@@ -21,6 +20,7 @@ from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_source_lifecycle import order_for
 from tests.test_farm_stock_batches import make_farm, make_product
 from tests.test_farms_api import farm_admin_api as farm_admin_api
+from tests.test_store_orders import confirm_and_prepare
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -438,7 +438,7 @@ def test_bulk_blocks_open_allocation_without_partial_removal(
     good = FarmProduct.objects.create(farm_id=source.farm_id, product=make_product("GOOD"))
     order = order_for(store_product)
     line = order.lines.get()
-    approve_store_order(
+    confirm_and_prepare(
         order_id=order.pk,
         actor=active_user,
         idempotency_key=uuid4(),

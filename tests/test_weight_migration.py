@@ -13,6 +13,7 @@ from rest_framework.test import APIClient
 from commerce.models import CatalogTreeLock, Product, StoreOrder, StoreOrderLine
 from content.models import AdminCreationReceipt
 from farms.models import FarmProduct, FarmProductStockBatch, FarmSupplyRequestItem
+from tests.store_order_migrations import migrate_to_latest
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save
 from tests.test_farm_stock_batches import make_farm
@@ -172,11 +173,11 @@ def test_sale_mode_migration_blocks_rollback_with_weight_data(payment_settings, 
         response = APIClient().post(CHECKOUT, payload, format="json", **CONTRACT_V2)
         assert response.status_code == 201, response.data
         batch.delete()
-        # A paid order fits the payment rules on both sides of commerce 0024, so the
+        # A paid order fits the rules on every side of commerce 0024 and 0025, so the
         # rollback reaches the WEIGHT check (see tests/store_order_migrations.py).
         StoreOrder.objects.update(
             status="pending_delivery",
-            approved_at=timezone.now(),
+            prepared_at=timezone.now(),
             payment_status="received",
             payment_received_at=timezone.now(),
             payment_method="bank_transfer",
@@ -197,15 +198,18 @@ def test_sale_mode_migration_blocks_rollback_with_weight_data(payment_settings, 
         if weight_record == "product":
             assert Product.objects.get(pk=store_product.pk).sale_mode == "weight"
         else:
-            line = StoreOrderLine.objects.get()
-            assert (line.sale_mode_snapshot, line.quantity, line.cash_subtotal_vnd) == (
+            # The rollback undid commerce 0025 before stopping, so read only older columns.
+            line = StoreOrderLine.objects.values_list(
+                "sale_mode_snapshot", "quantity", "cash_subtotal_vnd"
+            ).get()
+            assert line == (
                 "weight",
                 2235,
                 100_575,
             )
         assert EXPANDED in MigrationExecutor(connection).loader.applied_migrations
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)
 
 
 @pytest.mark.django_db(transaction=True)

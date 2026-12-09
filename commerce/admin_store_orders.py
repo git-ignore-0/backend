@@ -1,7 +1,6 @@
 """Admin quote, creation and receipt handling for Store orders."""
 
 from functools import partial
-from uuid import uuid4, uuid5
 
 from django.db import transaction
 from django.db.models import Q
@@ -17,25 +16,23 @@ from commerce.models import (
     StoreOrder,
     StoreOrderInitialStatus,
     StoreOrderLine,
+    StoreOrderSource,
     StoreOrderStatus,
     StorePaymentStatus,
+    StoreStockReservation,
 )
 from commerce.public_catalog import _public_product_filter
 from commerce.sale_quantity import line_subtotal_vnd, price_basis_quantity
-from commerce.shipping import active_shipping_area
 from commerce.store_delivery import VIETNAM
 from commerce.store_orders import (
     StoreOrderError,
     _active_membership_for_user,
     _address_for_checkout,
-    _approve_store_order_atomic,
-    _create_store_checkout,
     _lock_checkout_identity,
     _reference_code,
     _store_address_version,
     _store_line_snapshots,
     _store_products,
-    calculate_store_quote,
     delivered_status,
     request_fingerprint,
     validate_store_sale_line,
@@ -61,123 +58,6 @@ def _buyer(payload):
     if not user.can_access_core():
         raise StoreOrderError("store_buyer_ineligible")
     return user
-
-
-def _retail_payload(payload):
-    return {
-        **payload,
-        "lines": [{**line, "use_quota": False} for line in payload["lines"]],
-    }
-
-
-def _historical_products(payload, *, lock=False):
-    return _store_products(
-        payload["lines"],
-        eligible=Q(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES),
-        lock=lock,
-        include_unavailable_ids=True,
-    )
-
-
-def _historical_quote(*, user, payload, products, lock=False):
-    address, _, saved_address = _address_for_checkout(
-        user, payload.get("guest"), lock=lock, admin=True, historical=True
-    )
-    delivery_date = payload["delivery_date"]
-    if delivery_date >= timezone.now().astimezone(VIETNAM).date():
-        raise StoreOrderError("store_delivery_date_invalid")
-    line_values = []
-    for item in payload["lines"]:
-        product = products[item["product_id"]]
-        validate_store_sale_line(item, product, historical=True)
-        amount = line_subtotal_vnd(product.sale_mode, item["quantity"], item["unit_price_vnd"])
-        line_values.append((item, product, amount))
-    subtotal = sum(amount for _, _, amount in line_values)
-    shipping_fee = payload["shipping_fee_vnd"]
-    return {
-        "address": address,
-        "address_version": _store_address_version(saved_address, address),
-        "line_values": line_values,
-        "subtotal": subtotal,
-        "shipping_fee": shipping_fee,
-        "total": subtotal + shipping_fee,
-        "delivery_date": delivery_date,
-    }
-
-
-def _preview(quote, lines):
-    if quote["total"] > MAX_STORE_ORDER_AMOUNT_VND:
-        raise StoreOrderError("store_order_amount_out_of_range")
-    address = quote["address"]
-    return {
-        "delivery_date": quote["delivery_date"].isoformat(),
-        "shipping_address": {
-            "recipient_name": address["recipient_name_snapshot"],
-            "phone_number": address["phone_e164_snapshot"],
-            "province_code": address["province_code_snapshot"],
-            "ward_code": address["ward_code_snapshot"],
-            "address": address["address_snapshot"],
-        },
-        "shipping_address_version": quote["address_version"],
-        "shipping_discount_reason": (
-            "csa_companion_delivery" if quote.get("free_shipping") else None
-        ),
-        "subtotal_vnd": str(quote["subtotal"]),
-        "shipping_fee_vnd": str(quote["shipping_fee"]),
-        "total_vnd": str(quote["total"]),
-        "lines": lines,
-    }
-
-
-def _preview_line(item, product, locale, unit_price, subtotal, available=None):
-    line = {
-        "product_id": str(item["product_id"]),
-        "quantity": item["quantity"],
-        "unit_price_vnd": str(unit_price),
-        "subtotal_vnd": str(subtotal),
-        "available_quantity": available,
-    }
-    if "sale_mode" in item:
-        line.update(
-            sale_mode=product.sale_mode,
-            price_basis_quantity=price_basis_quantity(product.sale_mode),
-        )
-    if locale is not None:
-        snapshot = _store_line_snapshots(product, locale)
-        line.update(
-            name=snapshot["name_snapshot"],
-            sku=snapshot["sku_snapshot"],
-            unit_size=str(snapshot["unit_size_snapshot"]),
-            unit_label=snapshot["unit_label_snapshot"],
-        )
-    return line
-
-
-def _retail_preview(quote, locale):
-    return _preview(
-        quote,
-        [
-            _preview_line(
-                item,
-                product,
-                locale,
-                product.retail_price_vnd,
-                subtotal,
-                inventory_wire_quantity(quote["inventory"].maximum(product.pk)),
-            )
-            for _, item, product, _, _, subtotal, _ in quote["line_values"]
-        ],
-    )
-
-
-def _historical_preview(quote, locale):
-    return _preview(
-        quote,
-        [
-            _preview_line(item, product, locale, item["unit_price_vnd"], subtotal)
-            for item, product, subtotal in quote["line_values"]
-        ],
-    )
 
 
 def _recorded_delivered(payload):
@@ -210,12 +90,11 @@ def _check_recorded_dates(payload, *, now):
         raise StoreOrderError("store_delivery_date_invalid")
 
 
-def _recorded_farm_rows(inventory, product, item, farm_names):
-    """Farms that can fill this line, and the one the Backend would pick."""
-    farm_ids = inventory.farms_by_product.get(product.pk, ())
+def _check_recorded_farm(inventory, product, item):
+    """The chosen Farm, if any, can fill the line from its stock selling today."""
     farm_id = item.get("farm_id")
     if farm_id is not None:
-        if farm_id not in farm_ids:
+        if farm_id not in inventory.farms_by_product.get(product.pk, ()):
             # A Farm that offers the Product but has no stock left is a stock problem.
             offered = FarmProduct.objects.filter(
                 product=product, farm_id=farm_id, removed_at__isnull=True, farm__is_active=True
@@ -238,6 +117,13 @@ def _recorded_farm_rows(inventory, product, item, farm_names):
                     "available_quantity": inventory_wire_quantity(remaining),
                 },
             )
+
+
+def _recorded_farm_rows(inventory, product, item, farm_names):
+    """Farms that can fill this line, and the one the Backend would pick."""
+    _check_recorded_farm(inventory, product, item)
+    farm_id = item.get("farm_id")
+    farm_ids = inventory.farms_by_product.get(product.pk, ())
     rows = [
         {
             "farm_id": str(candidate),
@@ -284,15 +170,10 @@ def _recorded_quote(*, user, payload, products, lock=False):
                 pk__in={farm for farms in inventory.farms_by_product.values() for farm in farms}
             ).values_list("pk", name_field)
         )
-    if area is None:
-        area = active_shipping_area(
-            province_code=address["province_code_snapshot"],
-            ward_code=address["ward_code_snapshot"],
-        )
     line_values = []
     for item in payload["lines"]:
         product = products[item["product_id"]]
-        validate_store_sale_line(item, product, historical=delivered)
+        validate_store_sale_line(item, product, delivered=delivered)
         suggested_price = (
             product.retail_price_vnd if product.status == ProductStatus.ACTIVE else None
         )
@@ -315,7 +196,7 @@ def _recorded_quote(*, user, payload, products, lock=False):
                 "suggested_farm_id": suggested_farm_id,
             }
         )
-    suggested_fee = area.shipping_fee_vnd if area is not None else None
+    suggested_fee = area.shipping_fee_vnd
     shipping_fee = payload.get("shipping_fee_vnd", suggested_fee)
     amounts = [row["subtotal"] for row in line_values]
     subtotal = None if None in amounts else sum(amounts)
@@ -420,7 +301,7 @@ def admin_store_order_farm_options(*, payload):
         include_unavailable_ids=True,
     )
     for item in payload["lines"]:
-        validate_store_sale_line(item, products[item["product_id"]], historical=False)
+        validate_store_sale_line(item, products[item["product_id"]])
     inventory = inventory_capacity(products, now=timezone.now())
     name_field = "name_vi" if payload["locale"] == "vi" else "name_en"
     farm_names = dict(
@@ -444,72 +325,18 @@ def admin_store_order_farm_options(*, payload):
 
 
 def quote_admin_store_order(*, actor, payload):
-    user = _buyer(payload)
-    snapshot_locale = payload["locale"] if payload.get("include_line_snapshot") else None
-    if payload["kind"] == "recorded":
-        quote = _recorded_quote(user=user, payload=payload, products=_recorded_products(payload))
-        return {
-            **_recorded_preview(quote, payload),
-            "confirmation": _confirmation(
-                actor, payload, _recorded_preview(quote, payload, core=True)
-            ),
-        }
-    if payload["kind"] == "historical":
-        quote = _historical_quote(
-            user=user, payload=payload, products=_historical_products(payload)
-        )
-        preview = _historical_preview(quote, snapshot_locale)
-    else:
-        quote = calculate_store_quote(
-            user=user, payload=_retail_payload(payload), admin_actor=actor
-        )
-        preview = _retail_preview(quote, snapshot_locale)
-    return {**preview, "confirmation": _confirmation(actor, payload, preview)}
+    quote = _recorded_quote(
+        user=_buyer(payload), payload=payload, products=_recorded_products(payload)
+    )
+    return {
+        **_recorded_preview(quote, payload),
+        "confirmation": _confirmation(actor, payload, _recorded_preview(quote, payload, core=True)),
+    }
 
 
 def _confirm_quote(preview, *, actor, intent, confirmation):
     if not constant_time_compare(confirmation, _confirmation(actor, intent, preview)):
         raise StoreOrderError("store_requote_required", context={"reason": "confirmation_changed"})
-
-
-def _record_historical_order(*, user, payload, receipt, quote):
-    payment_status = (
-        StorePaymentStatus.UNCONFIRMED if quote["total"] else StorePaymentStatus.NOT_REQUIRED
-    )
-    order = StoreOrder(
-        reference_code=_reference_code(),
-        buyer_user=user,
-        admin_creation_receipt=receipt,
-        is_historical=True,
-        create_idempotency_key=receipt.key,
-        request_fingerprint=receipt.request_fingerprint,
-        locale=payload["locale"],
-        **quote["address"],
-        payment_status=payment_status,
-        subtotal_vnd=quote["subtotal"],
-        shipping_fee_vnd=quote["shipping_fee"],
-        total_vnd=quote["total"],
-        delivery_date=quote["delivery_date"],
-    )
-    # Delivered already; the Admin confirms the payment later, as for any delivered order.
-    order.status = delivered_status(order)
-    order.save(force_insert=True)
-    StoreOrderLine.objects.bulk_create(
-        [
-            StoreOrderLine(
-                order=order,
-                product=product,
-                position=position,
-                **_store_line_snapshots(product, payload["locale"]),
-                unit_price_vnd_snapshot=item["unit_price_vnd"],
-                quantity=item["quantity"],
-                cash_quantity=item["quantity"],
-                cash_subtotal_vnd=subtotal,
-            )
-            for position, (item, product, subtotal) in enumerate(quote["line_values"])
-        ]
-    )
-    return order
 
 
 def _create_recorded_lines(order, payload, quote):
@@ -524,69 +351,74 @@ def _create_recorded_lines(order, payload, quote):
                 quantity=row["item"]["quantity"],
                 cash_quantity=row["item"]["quantity"],
                 cash_subtotal_vnd=row["subtotal"],
+                ordered_quantity=row["item"]["quantity"],
+                ordered_quota_quantity=0,
+                ordered_cash_quantity=row["item"]["quantity"],
+                ordered_cash_subtotal_vnd=row["subtotal"],
             )
             for position, row in enumerate(quote["line_values"])
         ]
     )
 
 
-def _record_recorded_order(*, actor, user, payload, receipt, quote):
-    """Create the order at its chosen starting status, then follow the usual lifecycle."""
+def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
+    """Create the order at its chosen starting status, then follow the usual lifecycle.
+
+    The Admin confirms the order by creating it: a preparing order holds its stock on
+    the chosen Farms; a delivered one never touches stock and waits for its payment.
+    """
     if quote["total"] is None:
         raise StoreOrderError("store_order_invalid")
     status = payload["initial_status"]
     placed_at = payload["placed_at"]
     total = quote["total"]
-    common = {
-        "reference_code": _reference_code(),
-        "buyer_user": user,
-        "admin_creation_receipt": receipt,
-        "create_idempotency_key": receipt.key,
-        "request_fingerprint": receipt.request_fingerprint,
-        "locale": payload["locale"],
+    order = StoreOrder(
+        source=StoreOrderSource.ADMIN,
+        reference_code=_reference_code(),
+        buyer_user=user,
+        admin_creation_receipt=receipt,
+        create_idempotency_key=receipt.key,
+        request_fingerprint=receipt.request_fingerprint,
+        locale=payload["locale"],
         **quote["address"],
-        "subtotal_vnd": quote["subtotal"],
-        "shipping_fee_vnd": quote["shipping_fee"],
-        "total_vnd": total,
-        "delivery_date": quote["delivery_date"],
-        "placed_at": placed_at,
-        "admin_initial_status": status,
-        "admin_note": payload["admin_note"],
-        "approved_at": placed_at,
-        "payment_status": StorePaymentStatus.UNCONFIRMED
-        if total
-        else StorePaymentStatus.NOT_REQUIRED,
-    }
+        subtotal_vnd=quote["subtotal"],
+        shipping_fee_vnd=quote["shipping_fee"],
+        total_vnd=total,
+        ordered_subtotal_vnd=quote["subtotal"],
+        ordered_total_vnd=total,
+        delivery_date=quote["delivery_date"],
+        placed_at=placed_at,
+        admin_initial_status=status,
+        admin_note=payload["admin_note"],
+        payment_status=StorePaymentStatus.UNCONFIRMED if total else StorePaymentStatus.NOT_REQUIRED,
+    )
     if status == StoreOrderInitialStatus.DELIVERED:
-        # Delivered already; the Admin confirms the payment later, as for any delivered order.
-        order = StoreOrder(
-            **common
-            | {
-                "approved_by": actor,
-                "delivered_at": payload["delivered_at"],
-                "delivered_by": actor,
-            }
-        )
+        order.delivered_at = payload["delivered_at"]
+        order.delivered_by = actor
         order.status = delivered_status(order)
         order.save(force_insert=True)
         _create_recorded_lines(order, payload, quote)
         return order
-    order = StoreOrder.objects.create(**common | {"status": StoreOrderStatus.PENDING_REVIEW})
+    order.status = StoreOrderStatus.PREPARING
+    order.confirmed_at = placed_at
+    order.confirmed_by = actor
+    order.save(force_insert=True)
     lines = _create_recorded_lines(order, payload, quote)
-    sources = [
-        {"line_id": line.pk, "farm_id": row["item"]["farm_id"]}
-        for line, row in zip(lines, quote["line_values"], strict=True)
-    ]
-    # Approval takes the stock and leaves the order waiting for delivery; it never
-    # gives a recorded order a deadline.
-    _approve_store_order_atomic(
-        order_id=order.pk,
-        actor=actor,
-        idempotency_key=uuid5(order.pk, "recorded:approve"),
-        allocations=None,
-        sources=sources,
+    # The receipt claim may have waited: check the chosen Farms against stock now.
+    inventory = inventory_capacity(products, now=timezone.now())
+    for row in quote["line_values"]:
+        _check_recorded_farm(inventory, row["product"], row["item"])
+    StoreStockReservation.objects.bulk_create(
+        [
+            StoreStockReservation(
+                line=line,
+                product=row["product"],
+                farm_id=row["item"]["farm_id"],
+                quantity=line.quantity,
+            )
+            for line, row in zip(lines, quote["line_values"], strict=True)
+        ]
     )
-    order.refresh_from_db()
     return order
 
 
@@ -628,7 +460,6 @@ def create_admin_store_order(*, actor, payload):
     confirm = partial(
         _confirm_quote, actor=actor, intent=intent, confirmation=payload["confirmation"]
     )
-    snapshot_locale = intent["locale"] if intent.get("include_line_snapshot") else None
     receipt_claimed = False
 
     def claim_receipt():
@@ -638,63 +469,28 @@ def create_admin_store_order(*, actor, payload):
         )
         return receipt, receipt_claimed
 
-    def accept_new_quote(quote):
-        confirm(_retail_preview(quote, snapshot_locale))
-
     try:
-        if intent["kind"] == "recorded":
-            CatalogTreeLock.objects.select_for_update().get(pk=1)
-            products = _recorded_products(intent, lock=True)
-            if receipt := find_receipt():
-                return receipt, False
-            user = _buyer(intent)
-            _lock_checkout_identity(user, actor=actor)
-            quote = _recorded_quote(user=user, payload=intent, products=products, lock=True)
-            confirm(_recorded_preview(quote, intent, core=True))
-            receipt, created = claim_receipt()
-            if not created:
-                return receipt, False
-            # Claiming the receipt may have waited past midnight.
-            _check_recorded_dates(intent, now=timezone.now())
-            order = _record_recorded_order(
-                actor=actor,
-                user=user,
-                payload=intent,
-                receipt=receipt,
-                quote=quote,
-            )
-        elif intent["kind"] == "historical":
-            products = _historical_products(intent, lock=True)
-            if receipt := find_receipt():
-                return receipt, False
-            user = _buyer(intent)
-            _lock_checkout_identity(user, actor=actor)
-            quote = _historical_quote(user=user, payload=intent, products=products, lock=True)
-            confirm(_historical_preview(quote, snapshot_locale))
-            # Both kinds finish taking address and other domain locks before
-            # claiming the same actor/key slot.
-            receipt, created = claim_receipt()
-            if not created:
-                return receipt, False
-            order = _record_historical_order(
-                user=user, payload=intent, receipt=receipt, quote=quote
-            )
-        else:
-            CatalogTreeLock.objects.select_for_update().get(pk=1)
-            if receipt := find_receipt():
-                return receipt, False
-            order, _, created = _create_store_checkout(
-                user=_buyer(intent),
-                payload=_retail_payload(intent),
-                key=uuid4(),
-                fingerprint=fingerprint,
-                admin_actor=actor,
-                claim_admin_receipt=claim_receipt,
-                confirm_admin_quote=accept_new_quote,
-            )
-            receipt = order.admin_creation_receipt
-            if not created:
-                return receipt, False
+        CatalogTreeLock.objects.select_for_update().get(pk=1)
+        products = _recorded_products(intent, lock=True)
+        if receipt := find_receipt():
+            return receipt, False
+        user = _buyer(intent)
+        _lock_checkout_identity(user, actor=actor)
+        quote = _recorded_quote(user=user, payload=intent, products=products, lock=True)
+        confirm(_recorded_preview(quote, intent, core=True))
+        receipt, created = claim_receipt()
+        if not created:
+            return receipt, False
+        # Claiming the receipt may have waited past midnight.
+        _check_recorded_dates(intent, now=timezone.now())
+        order = _record_recorded_order(
+            actor=actor,
+            user=user,
+            payload=intent,
+            receipt=receipt,
+            quote=quote,
+            products=products,
+        )
     except CreationIdempotencyConflict as error:
         find_receipt()  # A concurrent close has the same unique slot.
         raise StoreOrderError("store_idempotency_conflict") from error

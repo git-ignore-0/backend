@@ -284,7 +284,7 @@ def test_save_rechecks_membership_end_date_after_stock_read(context, monkeypatch
 def test_store_order_refresh_only_processes_its_own_csa_selection(context):
     import copy
 
-    from commerce.store_orders import expire_order_if_needed
+    from commerce.store_orders import reconcile_csa_order
 
     selected = save(context)
     service.process_round(context[3].pk, now=context[3].closes_at)
@@ -296,6 +296,6 @@ def test_store_order_refresh_only_processes_its_own_csa_selection(context):
     other_member.farmbrite_order_reference_key = str(uuid.uuid4())
     other_member.save(force_insert=True)
     other = CSASelection.objects.create(round=context[3], membership=other_member)
-    expire_order_if_needed(selected.order_id, now=context[3].closes_at)
+    reconcile_csa_order(selected.order_id, now=context[3].closes_at)
     other.refresh_from_db()
     assert other.state == "selecting"

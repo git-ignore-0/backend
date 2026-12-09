@@ -10,9 +10,9 @@ from django.db.models import Exists, F, OuterRef, Q, Sum
 from django.db.models.functions import Cast, Round
 from django.utils import timezone
 
+from commerce.inventory import WAITING_STATES
 from farms.migrations._lifecycle_preflight import (
     SAMPLE_LIMIT,
-    STORE_WAITING,
     TERMINAL,
     VIETNAM,
     _check_ledger,
@@ -34,17 +34,15 @@ def _check_demand(
     )
     _reject(
         reservation.filter(released_at__isnull=True).exclude(
-            line__order__status__in=STORE_WAITING,
-            line__order__approved_at__isnull=True,
-            line__order__expires_at__isnull=False,
+            line__order__status__in=WAITING_STATES,
+            line__order__prepared_at__isnull=True,
             line__order__csa_selection__isnull=True,
         ),
         "store_unreleased_reservation_state",
     )
     current_store_lines = line.filter(
-        order__status__in=STORE_WAITING,
-        order__approved_at__isnull=True,
-        order__expires_at__gt=now,
+        order__status__in=WAITING_STATES,
+        order__prepared_at__isnull=True,
         order__csa_selection__isnull=True,
     )
     _reject(
@@ -116,13 +114,13 @@ def _check_demand(
     )
     _reject(
         hold.filter(
-            selection__in=effective_selections, selection__order__approved_at__isnull=False
+            selection__in=effective_selections, selection__order__prepared_at__isnull=False
         ),
         "csa_hold_after_sale",
     )
     _reject(
         selection_line.filter(
-            selection__in=effective_selections, selection__order__approved_at__isnull=True
+            selection__in=effective_selections, selection__order__prepared_at__isnull=True
         ).exclude(
             Exists(
                 hold.filter(
@@ -163,8 +161,7 @@ def _check_demand(
     return (
         reservation.filter(
             released_at__isnull=True,
-            line__order__status__in=STORE_WAITING,
-            line__order__expires_at__gt=now,
+            line__order__status__in=WAITING_STATES,
         ),
         hold.filter(selection__in=effective_selections),
     )
@@ -304,7 +301,7 @@ def validate_lifecycle_preflight(apps, connection, *, now=None):
     except LookupError:
         # Before farms 0011 there are no write-offs: the check runs ahead of the upgrade too.
         write_offs = None
-    _check_ledger(batch, line, allocation, movement)
+    _check_ledger(batch, line, allocation, movement, committed_at="prepared_at")
     retail, csa = _check_demand(
         line, reservation, quota_reservation, selection, selection_line, hold, quota_hold, now=now
     )

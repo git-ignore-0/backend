@@ -13,11 +13,8 @@ from commerce.models import (
     StoreStockMovement,
 )
 from commerce.store_orders import (
-    StoreOrderError,
     _restore_committed_stock,
     active_product_stock_totals,
-    approve_store_order,
-    restock_store_order,
 )
 from content.models import AdminCreationReceipt, ContentAuditLog
 from farms import services
@@ -28,7 +25,7 @@ from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save
 from tests.test_farms_api import farm_payload
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import confirm_and_prepare, guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -260,7 +257,7 @@ def test_open_allocation_blocks_even_with_other_farm_and_terminal_keeps_history(
     batch = source.stock_batches.get()
     order = order_for(store_product)
     line = order.lines.get()
-    approve_store_order(
+    confirm_and_prepare(
         order_id=order.pk,
         actor=active_user,
         idempotency_key=uuid.uuid4(),
@@ -270,8 +267,6 @@ def test_open_allocation_blocks_even_with_other_farm_and_terminal_keeps_history(
         farm=Farm.objects.create(**farm_payload(name_en="Other")), product=store_product
     )
     other.stock_batches.create(**values(50))
-    # An elapsed payment deadline does not make an allocated order terminal.
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
     with pytest.raises(services.FarmConflict, match="farm_product_has_open_allocations") as error:
         remove_source(**intent(source, active_user))
     assert error.value.context["orders"] == [
@@ -288,14 +283,6 @@ def test_open_allocation_blocks_even_with_other_farm_and_terminal_keeps_history(
     if terminal == StoreOrderStatus.CANCELLED:
         restored = restore(removed, active_user)
         services.create_stock_batch(**intent(restored, active_user), data=values(4))
-        with pytest.raises(StoreOrderError, match="store_restock_invalid") as error:
-            restock_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=uuid.uuid4(),
-                allocations=[{"allocation_id": allocation.pk, "quantity": 1}],
-            )
-        assert error.value.context["reason"] == "batch_historical"
         _restore_committed_stock(order, active_user)
         assert (
             StoreStockMovement.objects.get(allocation=allocation, kind="restock").batch_id
@@ -384,13 +371,15 @@ def test_remove_checks_shortfall_even_if_target_already_contributes_zero(removal
 
 
 def test_source_inventory_suggestion_preserves_effective_other_demand(
-    store_product, payment_settings
+    store_product, payment_settings, active_user
 ):
-    from commerce.store_orders import source_inventory
+    from commerce.store_orders import cancel_store_order, confirm_store_order, source_inventory
 
     first = order_for(store_product, quantity=5)
     other = order_for(store_product, quantity=5, expected_available=5)
     store_product.farm_offers.get().stock_batches.update(quantity_units=7)
+    confirm_store_order(order_id=first.pk, actor=active_user, idempotency_key=uuid.uuid4())
+    first.refresh_from_db()
 
     inventory = source_inventory(first)
     assert inventory["suggestion"] == []
@@ -406,7 +395,9 @@ def test_source_inventory_suggestion_preserves_effective_other_demand(
             "other_orders_quantity": 5,
         }
     ]
-    StoreOrder.objects.filter(pk=other.pk).update(expires_at=timezone.now())
+    cancel_store_order(
+        order_id=other.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="Hủy"
+    )
     inventory = source_inventory(first)
     assert inventory["suggestion"][0]["quantity"] == 5
     assert inventory["product_reservations"][0]["other_orders_quantity"] == 0

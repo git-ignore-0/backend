@@ -22,7 +22,7 @@ from tests.test_admin_store_order_creation import (
     error_code,
     recorded_body,
 )
-from tests.test_store_orders import guest_payload
+from tests.test_store_orders import guest_payload, prepare_over_api
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -40,9 +40,15 @@ def clear_throttle(isolated_auth_rate_limits):
 
 
 def recorded(admin, product, *, status="pending_delivery", quantity=3, buyer=None):
+    """An admin order moved on to ``status``; a waiting one has its stock taken."""
+    initial = "delivered" if status == "delivered" else "preparing"
     data = create_recorded(
-        admin, recorded_body(product, status=status, quantity=quantity, buyer=buyer)
+        admin, recorded_body(product, status=initial, quantity=quantity, buyer=buyer)
     )
+    if status in {"pending_delivery", "shipping"}:
+        assert prepare_over_api(admin, data["id"]).status_code == 200
+    if status == "shipping":
+        assert act(admin, data, "start-delivery").status_code == 200
     return StoreOrder.objects.get(pk=data["id"])
 
 
@@ -89,7 +95,7 @@ def test_delete_pending_delivery_returns_stock_once_marked_as_deletion(
 
 
 def test_delete_delivered_order_with_stock_returns_it(admin, store_product, payment_settings):
-    order = recorded(admin, store_product)
+    order = recorded(admin, store_product, status="shipping")
     assert act(admin, {"id": str(order.pk)}, "deliver").status_code == 200
     delete_store_order(order_id=order.pk, actor=admin_user(), idempotency_key=uuid4())
     (restock,) = moves(order, "restock")
@@ -234,21 +240,6 @@ def test_blockers_name_a_shown_order_first_and_flag_a_deleted_one(
     assert (reason["id"], reason["deleted"]) == (str(shown.pk), False)
 
 
-def test_delete_historical_order_only_hides_it(admin, store_product, payment_settings):
-    from tests.test_admin_store_order_creation import confirm, order_body
-
-    response = admin.post(
-        ORDERS, confirm(admin, order_body(store_product, kind="historical")), format="json"
-    )
-    assert response.status_code == 201, response.data
-    order = StoreOrder.objects.get(pk=response.data["data"]["id"])
-    assert delete(admin, order).status_code == 200
-    saved = StoreOrder.all_objects.get(pk=order.pk)
-    assert (saved.status, saved.is_historical) == ("delivered", True)
-    assert saved.deleted_at is not None
-    assert not StoreStockMovement.objects.exists()
-
-
 def test_order_with_credited_referral_points_cannot_be_deleted(admin, store_product, settings):
     from content.models import AdminCreationReceipt as Receipt
     from identity.models import AccountStatus, User
@@ -274,7 +265,8 @@ def test_order_with_credited_referral_points_cannot_be_deleted(admin, store_prod
         province_code_snapshot="66",
         ward_code_snapshot="22015",
         address_snapshot="Private",
-        status="pending_delivery",
+        status="shipping",
+        admin_initial_status="preparing",
         subtotal_vnd=300_000,
         shipping_fee_vnd=30_000,
         total_vnd=330_000,
@@ -284,6 +276,9 @@ def test_order_with_credited_referral_points_cannot_be_deleted(admin, store_prod
             key=uuid4(),
             request_fingerprint="b" * 64,
         ),
+        source="admin",
+        ordered_subtotal_vnd=300_000,
+        ordered_total_vnd=330_000,
     )
     StoreOrderLine.objects.create(
         order=order,
@@ -297,6 +292,10 @@ def test_order_with_credited_referral_points_cannot_be_deleted(admin, store_prod
         quantity=1,
         cash_quantity=1,
         cash_subtotal_vnd=300_000,
+        ordered_quantity=1,
+        ordered_quota_quantity=0,
+        ordered_cash_quantity=1,
+        ordered_cash_subtotal_vnd=300_000,
     )
     complete(order, actor)
     assert StoreReferralReward.objects.get(order=order).point_transaction_id
@@ -320,18 +319,18 @@ def test_reads_racing_a_deletion_answer_not_found(admin, store_product, payment_
     from commerce import store_views
 
     order = recorded(admin, store_product)
-    real = store_views.expire_order_if_needed
+    real = store_views.reconcile_csa_order
 
     def delete_meanwhile(order_id, **kwargs):
         result = real(order_id, **kwargs)
         StoreOrder.all_objects.filter(pk=order_id).update(deleted_at=timezone.now())
         return result
 
-    store_views.expire_order_if_needed = delete_meanwhile
+    store_views.reconcile_csa_order = delete_meanwhile
     try:
         response = admin.get(f"{ORDERS}/{order.pk}")
     finally:
-        store_views.expire_order_if_needed = real
+        store_views.reconcile_csa_order = real
     assert (response.status_code, error_code(response)) == (404, "store_order_not_found")
 
 
@@ -344,52 +343,24 @@ def test_admin_detail_of_a_deleted_order_answers_with_the_order_code(
     assert (response.status_code, error_code(response)) == (404, "store_order_not_found")
 
 
-def test_expiry_job_skips_an_order_deleted_after_listing(monkeypatch):
-    from commerce import store_orders
-
-    gone, kept = uuid4(), uuid4()
-    calls = []
-
-    def expire(order_id, **kwargs):
-        calls.append(order_id)
-        if order_id == gone:
-            raise StoreOrder.DoesNotExist
-        return None, True
-
-    class Rows:
-        def filter(self, **kwargs):
-            return self
-
-        def order_by(self, *args):
-            return self
-
-        def values_list(self, *args, **kwargs):
-            return [gone, kept]
-
-    monkeypatch.setattr(store_orders.StoreOrder, "objects", Rows())
-    monkeypatch.setattr(store_orders, "expire_order_if_needed", expire)
-    assert store_orders.expire_store_orders(limit=10) == 1
-    assert calls == [gone, kept]
-
-
 def test_shared_link_racing_a_deletion_is_not_found(admin, store_product, payment_settings):
     from commerce import store_views
     from tests.test_store_order_share import LOOKUP, share, use_share
 
     order = recorded(admin, store_product)
     token = share(admin, str(order.pk))
-    real = store_views.expire_order_if_needed
+    real = store_views.reconcile_csa_order
 
     def delete_meanwhile(order_id, **kwargs):
         result = real(order_id, **kwargs)
         StoreOrder.all_objects.filter(pk=order_id).update(deleted_at=timezone.now())
         return result
 
-    store_views.expire_order_if_needed = delete_meanwhile
+    store_views.reconcile_csa_order = delete_meanwhile
     try:
         response = use_share(LOOKUP, token)
     finally:
-        store_views.expire_order_if_needed = real
+        store_views.reconcile_csa_order = real
     assert (response.status_code, error_code(response)) == (404, "store_order_not_found")
 
 
@@ -415,38 +386,6 @@ def test_guest_lookup_cookie_of_a_deleted_order_is_not_found(
     assert delete(admin, order).status_code == 200
     response = client.get(current)
     assert (response.status_code, error_code(response)) == (404, "store_order_not_found")
-
-
-@pytest.mark.parametrize("raises", [False, True])
-def test_order_list_drops_an_overdue_order_deleted_while_reading(
-    admin, store_product, payment_settings, monkeypatch, raises
-):
-    from rest_framework.test import APIClient
-
-    from commerce import store_views
-
-    # Only an order still waiting for review has a deadline.
-    created = APIClient().post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    )
-    assert created.status_code == 201, created.data
-    StoreOrder.objects.filter(pk=created.data["data"]["id"]).update(
-        expires_at=timezone.now() - timedelta(minutes=1)
-    )
-    real = store_views.expire_order_if_needed
-
-    def delete_meanwhile(order_id, **kwargs):
-        if raises:
-            StoreOrder.all_objects.filter(pk=order_id).update(deleted_at=timezone.now())
-            raise StoreOrder.DoesNotExist
-        result = real(order_id, **kwargs)
-        StoreOrder.all_objects.filter(pk=order_id).update(deleted_at=timezone.now())
-        return result
-
-    monkeypatch.setattr(store_views, "expire_order_if_needed", delete_meanwhile)
-    response = admin.get(ORDERS)
-    assert response.status_code == 200, response.data
-    assert response.data["data"] == []
 
 
 def test_deleted_order_is_not_found_before_any_contract_check(

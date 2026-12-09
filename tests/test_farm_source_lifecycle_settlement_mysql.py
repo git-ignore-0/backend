@@ -10,11 +10,9 @@ from django.db import connection
 
 from commerce.models import Product, StoreOrder, StoreOrderStatus, StorePaymentStatus
 from commerce.store_orders import (
-    StoreOrderError,
     active_product_stock_totals,
     cancel_store_order,
     deliver_store_order,
-    restock_store_order,
 )
 from farms import services as lifecycle
 from farms.models import Farm, FarmProduct
@@ -24,7 +22,6 @@ from tests.farm_source_helpers import readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_lifecycle_locking import allocated_selection as allocated_selection
-from tests.test_farm_lifecycle_locking import cancel_native_order
 from tests.test_farm_source_lifecycle_mysql import (
     assert_source_state,
     batch_data,
@@ -156,61 +153,6 @@ def test_remove_and_store_cancellation_serialize_open_allocation(
         assert removing.result().pk == source.pk
     assert_source_state(source, removed=not remove_first, version=1 if remove_first else 2)
     assert source_events(source, "remove") == int(not remove_first)
-
-
-@pytest.mark.parametrize("source_first", [True, False], ids=["source-first", "restock-first"])
-@pytest.mark.parametrize("transition", ["remove", "readd"])
-def test_source_transition_and_manual_restock_keep_original_batch_scope(
-    context, allocated_selection, transition, source_first
-):
-    actor, product, *_ = context
-    cancelled = cancel_native_order(allocated_selection, actor)
-    allocation = cancelled.lines.get().stock_allocations.get()
-    original = allocation.batch
-    source = original.farm_product
-    if transition == "readd":
-        source = remove_source(**source_command(source, actor))
-
-    def change_source():
-        if transition == "readd":
-            return readd_source(**source_command(source, actor), idempotency_key=uuid.uuid4())
-        return remove_source(**source_command(source, actor))
-
-    changing, restocking = run_in_lock_order(
-        change_source,
-        lambda: restock_store_order(
-            order_id=cancelled.pk,
-            actor=actor,
-            idempotency_key=uuid.uuid4(),
-            allocations=[{"allocation_id": allocation.pk, "quantity": 2}],
-        ),
-        left_first=source_first,
-    )
-
-    if transition == "readd":
-        receipt, created = changing.result()
-        assert created is True
-        assert receipt.resource_id == source.pk
-        assert source.stock_batches.get().pk == original.pk
-        assert active_product_stock_totals([product.pk]).get(product.pk, 0) == 0
-        assert_source_state(source, removed=False, version=3, generation=2)
-    else:
-        assert changing.result().pk == source.pk
-        assert active_product_stock_totals([product.pk]).get(product.pk, 0) == 0
-        assert_source_state(source, removed=True, version=2)
-    accepted = transition == "remove" and not source_first
-    if accepted:
-        assert restocking.result().pk == cancelled.pk
-        assert allocation.movements.get(kind="restock").batch_id == original.pk
-    else:
-        with pytest.raises(StoreOrderError, match="^store_restock_invalid$") as error:
-            restocking.result()
-        expected = (
-            "batch_historical" if transition == "readd" and source_first else "offer_inactive"
-        )
-        assert error.value.context["reason"] == expected
-        assert not allocation.movements.filter(kind="restock").exists()
-    assert cancelled.actions.filter(action="restock").count() == int(accepted)
 
 
 @pytest.mark.parametrize(

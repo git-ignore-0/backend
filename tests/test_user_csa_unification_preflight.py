@@ -255,6 +255,9 @@ def _legacy_store_order(apps, owner):
         subtotal_vnd=0,
         shipping_fee_vnd=0,
         total_vnd=0,
+        source="customer",
+        ordered_subtotal_vnd=0,
+        ordered_total_vnd=0,
     )
 
 
@@ -333,6 +336,10 @@ def _legacy_quota_reservation(apps, member, order):
         quota_units=1,
         cash_quantity=0,
         cash_subtotal_vnd=0,
+        ordered_quantity=1,
+        ordered_quota_quantity=1,
+        ordered_cash_quantity=0,
+        ordered_cash_subtotal_vnd=0,
     )
     return apps.get_model("commerce", "StoreQuotaReservation").objects.create(
         line=line, cycle_quota=quota, units=1

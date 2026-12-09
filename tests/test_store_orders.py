@@ -6,7 +6,6 @@ from threading import Barrier
 
 import pytest
 from django.contrib.auth.models import Group
-from django.core.management import call_command
 from django.db import close_old_connections, connection
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -48,6 +47,11 @@ from memberships.models import (
 )
 from memberships.services import assign_membership, ensure_due_cycles
 from tests.csa_helpers import seed_legacy_csa_usage
+from tests.store_order_migrations import (
+    PAYMENT_AFTER_DELIVERY,
+    before_order_lifecycle,
+    migrate_to_latest,
+)
 
 PROVINCE = "66"
 WARD = "22015"
@@ -188,34 +192,6 @@ def guest_payload(product, *, quantity=2, idempotency_key=None, expected_availab
     }
 
 
-def historical_cancelled_snapshot(order_id, actor):
-    """A previously cancelled order whose batches await manual restock.
-
-    Today's cancellation reverses all retail stock. This fixture represents
-    historical rows; it must not call today's cancellation service.
-    """
-    from commerce.models import StoreOrderAction
-    from commerce.store_orders import request_fingerprint
-
-    order = StoreOrder.objects.get(pk=order_id)
-    assert order.status == StoreOrderStatus.PENDING_DELIVERY
-    order.status = StoreOrderStatus.CANCELLED
-    order.cancelled_at = timezone.now()
-    order.cancelled_by = actor
-    order.cancellation_reason = "Historical cancellation awaiting restock"
-    order.expires_at = None
-    order.save()
-    StoreOrderAction.objects.create(
-        order=order,
-        action="cancel",
-        idempotency_key=uuid.uuid4(),
-        actor=actor,
-        request_fingerprint=request_fingerprint({"reason": order.cancellation_reason}),
-        context={"reason": order.cancellation_reason},
-    )
-    return order
-
-
 @pytest.mark.django_db
 def test_guest_checkout_snapshots_price_shipping_and_reserves_stock(
     store_product, payment_settings, active_user
@@ -233,7 +209,6 @@ def test_guest_checkout_snapshots_price_shipping_and_reserves_stock(
     order = StoreOrder.objects.get(pk=data["id"])
     assert order.transfer_content is None
     assert order.payment_received_at is None
-    assert data["expires_at"] is not None
     assert data["server_time"] is not None
     order = StoreOrder.objects.get(pk=data["id"])
     assert order.lines.get().stock_reservations.get().quantity == 2
@@ -295,7 +270,6 @@ def test_create_checkout_idempotency_replays_without_extending_deadline(
     assert first.status_code == 201
     assert second.status_code == 200
     assert second.json()["data"]["id"] == first.json()["data"]["id"]
-    assert second.json()["data"]["expires_at"] == first.json()["data"]["expires_at"]
     assert second.json()["data"]["guest_access_token"] == first.json()["data"]["guest_access_token"]
     assert StoreOrder.objects.count() == 1
 
@@ -462,28 +436,6 @@ def test_zero_total_checkout_needs_no_payment_and_enters_pending_review(
 
 
 @pytest.mark.django_db
-def test_expired_order_read_releases_stock_and_blocks_late_cancel(store_product, payment_settings):
-    created = (
-        APIClient()
-        .post("/api/v1/public/store-checkouts", guest_payload(store_product), format="json")
-        .json()["data"]
-    )
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-
-    response = APIClient().post(
-        f"/api/v1/public/store-orders/{created['id']}/cancel",
-        {"access_token": created["guest_access_token"], "idempotency_key": str(uuid.uuid4())},
-        format="json",
-    )
-
-    assert response.status_code == 409
-    assert response.json()["errors"][0]["code"] == "store_order_expired"
-    order = StoreOrder.objects.get(pk=created["id"])
-    assert order.status == StoreOrderStatus.CANCELLED
-    assert not order.lines.get().stock_reservations.filter(released_at__isnull=True).exists()
-
-
-@pytest.mark.django_db
 def test_admin_approval_uses_fefo_and_is_replay_safe(
     active_user, access_token, store_product, payment_settings
 ):
@@ -512,32 +464,33 @@ def test_admin_approval_uses_fefo_and_is_replay_safe(
     admin = APIClient()
     admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
 
-    detail = admin.get(f"/api/v1/admin/store-orders/{created['id']}")
-    suggestion = detail.json()["data"]["allocation_suggestion"]
-    assert suggestion == [
-        {
-            "line_id": detail.json()["data"]["lines"][0]["id"],
-            "batch_id": str(first_batch.pk),
-            "quantity": 2,
-        },
-        {
-            "line_id": detail.json()["data"]["lines"][0]["id"],
-            "batch_id": str(second_batch.pk),
-            "quantity": 1,
-        },
+    url = f"/api/v1/admin/store-orders/{created['id']}"
+    assert admin.get(url).json()["data"]["allocation_suggestion"] == []
+    confirmed = admin.post(f"{url}/confirm", {"idempotency_key": str(uuid.uuid4())}, format="json")
+    assert confirmed.status_code == 200, confirmed.json()
+    detail = admin.get(url).json()["data"]
+    line_id = detail["lines"][0]["id"]
+    # The earliest-ending batch goes first.
+    assert detail["allocation_suggestion"] == [
+        {"line_id": line_id, "batch_id": str(first_batch.pk), "quantity": 2},
+        {"line_id": line_id, "batch_id": str(second_batch.pk), "quantity": 1},
     ]
-    payload = {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion}
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve", payload, format="json"
-    )
-    replay = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve", payload, format="json"
-    )
+    farm_id = str(first_batch.farm_product.farm_id)
+    payload = {
+        "idempotency_key": str(uuid.uuid4()),
+        "lines": [{"line_id": line_id, "quantity": 3, "farm_id": farm_id}],
+    }
+    prepared = admin.post(f"{url}/prepare", payload, format="json")
+    replay = admin.post(f"{url}/prepare", payload, format="json")
 
-    assert approved.status_code == 200, approved.json()
-    assert approved.json()["data"]["status"] == "pending_delivery"
-    for response in (approved, replay):
-        assert_admin_action_receipt(response, created["id"], "approve", payload["idempotency_key"])
+    assert prepared.status_code == 200, prepared.json()
+    assert prepared.json()["data"]["status"] == "pending_delivery"
+    for response in (prepared, replay):
+        assert_admin_action_receipt(response, created["id"], "prepare", payload["idempotency_key"])
+    assert set(StoreStockAllocation.objects.values_list("batch_id", "quantity")) == {
+        (first_batch.pk, 2),
+        (second_batch.pk, 1),
+    }
     assert StoreOrder.objects.get(pk=created["id"]).payment_status == StorePaymentStatus.UNCONFIRMED
 
 
@@ -620,14 +573,7 @@ def test_public_available_quantity_subtracts_live_reservation_and_approved_sale(
     access_token.save(update_fields=["scope"])
     admin = APIClient()
     admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    suggestion = admin.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
-        format="json",
-    )
+    approved = prepare_over_api(admin, created["id"])
     assert approved.status_code == 200, approved.json()
 
     after = APIClient().get("/api/v1/public/store-products?locale=vi")
@@ -732,14 +678,7 @@ def test_cancel_after_approval_reverses_quota_and_batch_ledger(
         },
         format="json",
     ).json()["data"]
-    suggestion = member.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    member.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
-        format="json",
-    )
+    prepare_over_api(member, created["id"])
     quota = MembershipCycleQuota.objects.get(cycle__membership__user=active_user)
     quota.refresh_from_db()
     assert quota.remaining_units == 0
@@ -787,24 +726,6 @@ def test_stock_batch_cannot_be_cancelled_while_product_reservation_depends_on_it
 
 
 @pytest.mark.django_db
-def test_expiry_command_is_repeatable(store_product, payment_settings, monkeypatch):
-    created = (
-        APIClient()
-        .post("/api/v1/public/store-checkouts", guest_payload(store_product), format="json")
-        .json()["data"]
-    )
-    deadline = StoreOrder.objects.get(pk=created["id"]).expires_at
-    monkeypatch.setattr(timezone, "now", lambda: deadline)
-
-    call_command("expire_store_orders", batch_size=50)
-    call_command("expire_store_orders", batch_size=50)
-
-    order = StoreOrder.objects.get(pk=created["id"])
-    assert order.status == StoreOrderStatus.CANCELLED
-    assert order.cancellation_reason == "delivery_date_expired"
-
-
-@pytest.mark.django_db
 def test_guest_can_cancel_while_waiting_for_goods(store_product, payment_settings):
     created = (
         APIClient()
@@ -836,17 +757,15 @@ def test_admin_can_mark_approved_order_delivered(
     )
     admin = APIClient()
     admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    suggestion = admin.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    approve_key = str(uuid.uuid4())
-    approve_body = {"idempotency_key": approve_key, "allocations": suggestion}
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        approve_body,
+    prepare_key = str(uuid.uuid4())
+    prepared = prepare_over_api(admin, created["id"], key=prepare_key)
+    assert_admin_action_receipt(prepared, created["id"], "prepare", prepare_key)
+    shipping = admin.post(
+        f"/api/v1/admin/store-orders/{created['id']}/start-delivery",
+        {"idempotency_key": str(uuid.uuid4())},
         format="json",
     )
-    assert_admin_action_receipt(approved, created["id"], "approve", approve_key)
+    assert shipping.status_code == 200, shipping.json()
     key = str(uuid.uuid4())
     delivered = admin.post(
         f"/api/v1/admin/store-orders/{created['id']}/deliver",
@@ -870,116 +789,11 @@ def test_admin_can_mark_approved_order_delivered(
     assert payment.status_code == 200, payment.json()
     assert payment.json()["data"]["status"] == "completed"
     assert payment.json()["data"]["payment_method"] == "cash"
-    later_approval_replay = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        approve_body,
-        format="json",
-    )
-    assert_admin_action_receipt(later_approval_replay, created["id"], "approve", approve_key)
-    assert later_approval_replay.json()["data"]["status"] == "completed"
+    later_replay = prepare_over_api(admin, created["id"], key=prepare_key)
+    assert_admin_action_receipt(later_replay, created["id"], "prepare", prepare_key)
+    assert later_replay.json()["data"]["status"] == "completed"
     assert StoreStockAllocation.objects.filter(line__order_id=created["id"]).count() == 1
     assert StoreStockMovement.objects.filter(line__order_id=created["id"], kind="sale").count() == 1
-
-
-@pytest.mark.django_db
-def test_expired_order_cannot_be_approved_and_releases_reservation(
-    active_user, access_token, store_product, payment_settings
-):
-    group, _ = Group.objects.get_or_create(name="website_admin")
-    active_user.groups.add(group)
-    access_token.scope = "profile email content:manage"
-    access_token.save(update_fields=["scope"])
-    created = (
-        APIClient()
-        .post("/api/v1/public/store-checkouts", guest_payload(store_product), format="json")
-        .json()["data"]
-    )
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-    admin = APIClient()
-    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    line = StoreOrder.objects.get(pk=created["id"]).lines.get()
-    batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-
-    response = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {
-            "idempotency_key": str(uuid.uuid4()),
-            "allocations": [{"line_id": str(line.pk), "batch_id": str(batch.pk), "quantity": 2}],
-        },
-        format="json",
-    )
-
-    assert response.status_code == 409
-    assert response.json()["errors"][0]["code"] == "store_order_expired"
-    assert "meta" not in response.json()
-    order = StoreOrder.objects.get(pk=created["id"])
-    assert order.status == StoreOrderStatus.CANCELLED
-    assert not line.stock_reservations.filter(released_at__isnull=True).exists()
-
-
-@pytest.mark.django_db
-def test_historical_cancelled_order_manual_restock_is_idempotent(
-    active_user, access_token, store_product, payment_settings
-):
-    group, _ = Group.objects.get_or_create(name="website_admin")
-    active_user.groups.add(group)
-    access_token.scope = "profile email content:manage"
-    access_token.save(update_fields=["scope"])
-    created = (
-        APIClient()
-        .post("/api/v1/public/store-checkouts", guest_payload(store_product), format="json")
-        .json()["data"]
-    )
-    admin = APIClient()
-    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    suggestion = admin.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
-        format="json",
-    ).json()["data"]
-    historical_cancelled_snapshot(created["id"], active_user)
-    assert (
-        APIClient()
-        .get("/api/v1/public/store-products?locale=vi")
-        .json()["data"][0]["available_quantity"]
-        == 8
-    )
-    key = str(uuid.uuid4())
-    payload = {
-        "idempotency_key": key,
-        "allocations": [{"allocation_id": approved["allocations"][0]["id"], "quantity": 1}],
-    }
-    first = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/restock", payload, format="json"
-    )
-    replay = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/restock", payload, format="json"
-    )
-    for response in (first, replay):
-        assert_admin_action_receipt(response, created["id"], "restock", key)
-    assert StoreStockMovement.objects.filter(kind="restock").count() == 1
-    second_key = str(uuid.uuid4())
-    second = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/restock",
-        {**payload, "idempotency_key": second_key},
-        format="json",
-    )
-    assert_admin_action_receipt(second, created["id"], "restock", second_key)
-    later_replay = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/restock", payload, format="json"
-    )
-    assert_admin_action_receipt(later_replay, created["id"], "restock", key)
-    assert later_replay.json()["data"]["allocations"][0]["restocked_quantity"] == 2
-    assert StoreStockMovement.objects.filter(kind="restock").count() == 2
-    assert (
-        APIClient()
-        .get("/api/v1/public/store-products?locale=vi")
-        .json()["data"][0]["available_quantity"]
-        == 10
-    )
 
 
 @pytest.mark.django_db
@@ -1034,9 +848,13 @@ def test_membership_expiry_preserves_held_quota_then_cancel_expires_it(
         format="json",
     )
     assert cancelled.status_code == 403
-    # Buyer cannot admin-cancel; expiry release is exercised directly by the worker.
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-    call_command("expire_store_orders")
+    # The buyer cancels the waiting order instead.
+    cancelled = client.post(
+        f"/api/v1/public/store-orders/{created['id']}/cancel",
+        {"idempotency_key": str(uuid.uuid4())},
+        format="json",
+    )
+    assert cancelled.status_code == 200, cancelled.json()
     quota.refresh_from_db()
     assert quota.remaining_units == 0
     assert quota.expired_units == 4
@@ -1123,30 +941,6 @@ def test_multiple_lines_share_quota_in_checkout_position_order(
 
 
 @pytest.mark.django_db
-def test_expired_reservation_is_not_effective_before_worker(store_product, payment_settings):
-    client = APIClient()
-    created = client.post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    ).json()["data"]
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-
-    catalog = client.get("/api/v1/public/store-products?locale=vi")
-    replacement = client.post(
-        "/api/v1/public/store-checkouts",
-        guest_payload(store_product, quantity=10, expected_available=10),
-        format="json",
-    )
-
-    assert catalog.json()["data"][0]["available_quantity"] == 10
-    assert replacement.status_code == 201, replacement.json()
-    call_command("expire_store_orders")
-    call_command("expire_store_orders")
-    original = StoreOrder.objects.get(pk=created["id"])
-    assert original.status == StoreOrderStatus.CANCELLED
-    assert original.lines.get().stock_reservations.get().release_reason == "delivery_date_expired"
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("inactive_level", ["direct", "parent", "grandparent"])
 def test_checkout_rejects_product_with_inactive_category_ancestor(
     inactive_level, store_product, payment_settings
@@ -1230,72 +1024,6 @@ def test_public_store_guest_access_does_not_accept_wrong_token(store_product, pa
 
 
 @pytest.mark.django_db
-def test_duplicate_approve_allocation_is_rejected_without_partial_writes(
-    active_user, access_token, store_product, payment_settings
-):
-    group, _ = Group.objects.get_or_create(name="website_admin")
-    active_user.groups.add(group)
-    access_token.scope = "profile email content:manage"
-    access_token.save(update_fields=["scope"])
-    guest = APIClient()
-    created = guest.post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    ).json()["data"]
-    admin = APIClient()
-    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    suggestion = admin.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ][0]
-    item = {**suggestion, "quantity": 1}
-
-    response = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": [item, item]},
-        format="json",
-    )
-
-    assert response.status_code == 400
-    assert StoreStockAllocation.objects.count() == 0
-    assert StoreStockMovement.objects.count() == 0
-    assert StoreOrder.objects.get(pk=created["id"]).status == StoreOrderStatus.PENDING_REVIEW
-
-
-@pytest.mark.django_db
-def test_historical_cancelled_order_duplicate_restock_is_rejected_without_partial_writes(
-    active_user, access_token, store_product, payment_settings
-):
-    group, _ = Group.objects.get_or_create(name="website_admin")
-    active_user.groups.add(group)
-    access_token.scope = "profile email content:manage"
-    access_token.save(update_fields=["scope"])
-    guest = APIClient()
-    created = guest.post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    ).json()["data"]
-    admin = APIClient()
-    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    suggestion = admin.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
-        format="json",
-    ).json()["data"]
-    historical_cancelled_snapshot(created["id"], active_user)
-    item = {"allocation_id": approved["allocations"][0]["id"], "quantity": 1}
-
-    response = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/restock",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": [item, item]},
-        format="json",
-    )
-
-    assert response.status_code == 400
-    assert StoreStockMovement.objects.filter(kind="restock").count() == 0
-
-
-@pytest.mark.django_db
 def test_admin_order_detail_exposes_all_source_candidates_and_restock_balance(
     active_user, access_token, store_product, payment_settings
 ):
@@ -1329,7 +1057,7 @@ def test_admin_order_detail_exposes_all_source_candidates_and_restock_balance(
 
     assert detail.status_code == 200
     inventory = detail.json()["data"]["source_inventory"]
-    assert inventory["refresh_required_before_approve"] is True
+    assert inventory["refresh_required_before_prepare"] is True
     assert inventory["product_reservations"] == [
         {
             "product_id": str(store_product.pk),
@@ -1352,40 +1080,6 @@ def test_admin_order_detail_exposes_all_source_candidates_and_restock_balance(
 
 
 @pytest.mark.django_db
-def test_expired_reservation_does_not_block_batch_cancellation(
-    active_user, access_token, store_product, payment_settings
-):
-    group, _ = Group.objects.get_or_create(name="website_admin")
-    active_user.groups.add(group)
-    access_token.scope = "profile email content:manage"
-    access_token.save(update_fields=["scope"])
-    batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-    batch.quantity_units = 2
-    batch.save(update_fields=["quantity_units", "updated_at"])
-    created = (
-        APIClient()
-        .post(
-            "/api/v1/public/store-checkouts",
-            guest_payload(store_product, quantity=2, expected_available=2),
-            format="json",
-        )
-        .json()["data"]
-    )
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-    admin = APIClient()
-    admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-
-    response = admin.post(
-        f"/api/v1/admin/farms/{batch.farm_product.farm_id}/products/{store_product.pk}/batches/{batch.pk}/cancel",
-        {"version": batch.version},
-        format="json",
-    )
-
-    assert response.status_code == 200, response.json()
-    assert response.json()["data"]["available_quantity"] == 0
-
-
-@pytest.mark.django_db
 def test_farm_inventory_tracks_sale_cancel_and_restock(
     active_user, access_token, store_product, payment_settings
 ):
@@ -1399,14 +1093,7 @@ def test_farm_inventory_tracks_sale_cancel_and_restock(
     ).json()["data"]
     admin = APIClient()
     admin.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    suggestion = admin.get(f"/api/v1/admin/store-orders/{created['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    approved = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
-        format="json",
-    ).json()["data"]
+    assert prepare_over_api(admin, created["id"]).status_code == 200
     farm_id = store_product.farm_offers.get().farm_id
 
     after_sale = admin.get(f"/api/v1/admin/farms/{farm_id}/products").json()["data"][0]
@@ -1420,16 +1107,6 @@ def test_farm_inventory_tracks_sale_cancel_and_restock(
     )
     after_cancel = admin.get(f"/api/v1/admin/farms/{farm_id}/products").json()["data"][0]
     assert after_cancel["available_quantity"] == 10
-    allocation = approved["allocations"][0]
-    repeated_restock = admin.post(
-        f"/api/v1/admin/store-orders/{created['id']}/restock",
-        {
-            "idempotency_key": str(uuid.uuid4()),
-            "allocations": [{"allocation_id": allocation["id"], "quantity": 2}],
-        },
-        format="json",
-    )
-    assert repeated_restock.status_code == 409, repeated_restock.json()
     assert StoreStockMovement.objects.filter(kind="restock").count() == 1
     after_restock = admin.get(f"/api/v1/admin/farms/{farm_id}/products").json()["data"][0]
     assert after_restock["net_sold_quantity"] == 0
@@ -1591,56 +1268,6 @@ def test_concurrent_store_checkouts_cannot_overreserve_quota(
     reason="Row-lock concurrency requires a database with SELECT FOR UPDATE",
 )
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_approve_and_expiry_have_one_cancelled_outcome(
-    active_user, store_product, payment_settings
-):
-    from commerce.store_orders import StoreOrderError, approve_store_order, expire_order_if_needed
-
-    guest = APIClient()
-    created = guest.post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    ).json()["data"]
-    order = StoreOrder.objects.get(pk=created["id"])
-    batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-    allocations = [{"line_id": order.lines.get().pk, "batch_id": batch.pk, "quantity": 2}]
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now())
-    barrier = Barrier(2)
-
-    def approve():
-        close_old_connections()
-        barrier.wait()
-        try:
-            approve_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=uuid.uuid4(),
-                allocations=allocations,
-            )
-        except StoreOrderError:
-            pass
-        finally:
-            close_old_connections()
-
-    def expire():
-        close_old_connections()
-        barrier.wait()
-        expire_order_if_needed(order.pk)
-        close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(lambda function: function(), [approve, expire]))
-
-    order.refresh_from_db()
-    assert order.status == StoreOrderStatus.CANCELLED
-    assert not StoreStockAllocation.objects.exists()
-    assert not StoreStockMovement.objects.exists()
-
-
-@pytest.mark.skipif(
-    not connection.features.has_select_for_update,
-    reason="Row-lock concurrency requires a database with SELECT FOR UPDATE",
-)
-@pytest.mark.django_db(transaction=True)
 def test_concurrent_checkout_and_batch_cancel_preserve_inventory(
     active_user, store_product, payment_settings
 ):
@@ -1697,7 +1324,6 @@ def test_concurrent_checkout_and_batch_cancel_preserve_inventory(
 def test_concurrent_approve_and_farm_deactivation_preserve_allocation(
     active_user, store_product, payment_settings
 ):
-    from commerce.store_orders import approve_store_order
     from farms.services import FarmConflict, update_farm
 
     guest = APIClient()
@@ -1713,7 +1339,7 @@ def test_concurrent_approve_and_farm_deactivation_preserve_allocation(
     def approve():
         close_old_connections()
         barrier.wait()
-        approve_store_order(
+        confirm_and_prepare(
             order_id=order.pk,
             actor=active_user,
             idempotency_key=uuid.uuid4(),
@@ -1997,28 +1623,6 @@ def test_checkout_spends_renewed_points_without_reusing_a_hold_from_the_old_plan
 
 
 @pytest.mark.django_db
-def test_quota_api_excludes_expired_hold_before_worker(
-    zero_shipping_fee, active_user, access_token, store_product
-):
-    attach_active_membership(active_user, store_product)
-    address = ShippingAddress.objects.get(user=active_user)
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    created = client.post(
-        "/api/v1/public/store-checkouts",
-        quota_checkout_payload(store_product, address, quantity=2),
-        format="json",
-    ).json()["data"]
-    StoreOrder.objects.filter(pk=created["id"]).update(expires_at=timezone.now())
-
-    quota = client.get("/api/v1/memberships/quota").json()["data"]["products"][0]
-
-    assert quota["remaining_units"] == 4
-    assert quota["reserved_units"] == 0
-    assert quota["available_units"] == 4
-
-
-@pytest.mark.django_db
 def test_quota_api_resume_includes_current_order_hold(
     zero_shipping_fee, active_user, access_token, store_product
 ):
@@ -2079,14 +1683,7 @@ def test_quota_api_release_and_consume_do_not_double_subtract(
         quota_checkout_payload(store_product, address, quantity=2),
         format="json",
     ).json()["data"]
-    suggestion = client.get(f"/api/v1/admin/store-orders/{approved_order['id']}").json()["data"][
-        "allocation_suggestion"
-    ]
-    approved = client.post(
-        f"/api/v1/admin/store-orders/{approved_order['id']}/approve",
-        {"idempotency_key": str(uuid.uuid4()), "allocations": suggestion},
-        format="json",
-    )
+    approved = prepare_over_api(client, approved_order["id"])
     assert approved.status_code == 200, approved.json()
     after_approve = client.get("/api/v1/memberships/quota").json()["data"]["products"][0]
     assert after_approve["used_units"] == 4
@@ -2165,7 +1762,9 @@ def test_quota_resume_order_is_owner_scoped(active_user, access_token, store_pro
         total_vnd=0,
         status=StoreOrderStatus.PENDING_REVIEW,
         payment_status=StorePaymentStatus.NOT_REQUIRED,
-        expires_at=timezone.now() + timedelta(hours=1),
+        source="customer",
+        ordered_subtotal_vnd=0,
+        ordered_total_vnd=0,
     )
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
@@ -2175,17 +1774,77 @@ def test_quota_resume_order_is_owner_scoped(active_user, access_token, store_pro
     assert response.status_code == 404
 
 
-def approve_review_order(data, actor):
-    from commerce.store_orders import approve_store_order, source_inventory
-
-    order = StoreOrder.objects.get(pk=data["id"])
-    allocations = [
-        {**item, "line_id": uuid.UUID(item["line_id"]), "batch_id": uuid.UUID(item["batch_id"])}
-        for item in source_inventory(order)["suggestion"]
+def full_prepare_lines(order, farm_id=None):
+    """Every line at its ordered quantity, from ``farm_id`` or the Farm holding its stock."""
+    return [
+        {
+            "line_id": line.pk,
+            "quantity": line.ordered_quantity,
+            "farm_id": farm_id
+            or line.stock_reservations.values_list("farm_id", flat=True).first()
+            or line.product.farm_offers.get().farm_id,
+        }
+        for line in order.lines.select_related("product")
     ]
-    return approve_store_order(
-        order_id=order.pk, actor=actor, idempotency_key=uuid.uuid4(), allocations=allocations
+
+
+def prepare_over_api(client, order_id, *, key=None):
+    """Confirm a waiting order if needed, then prepare it in full from its held Farm."""
+    url = f"/api/v1/admin/store-orders/{order_id}"
+    order = StoreOrder.objects.get(pk=order_id)
+    if order.status == "pending_review":
+        confirmed = client.post(
+            f"{url}/confirm", {"idempotency_key": str(uuid.uuid4())}, format="json"
+        )
+        if confirmed.status_code != 200:
+            return confirmed
+    lines = [
+        {**line, "line_id": str(line["line_id"]), "farm_id": str(line["farm_id"])}
+        for line in full_prepare_lines(order)
+    ]
+    body = {"idempotency_key": key or str(uuid.uuid4()), "lines": lines}
+    return client.post(f"{url}/prepare", body, format="json")
+
+
+def confirm_and_prepare(*, order_id, actor, idempotency_key, allocations=None, farm_id=None):
+    """Confirm a waiting order, then prepare it in full.
+
+    Each line comes from ``farm_id``, the Farms the ``allocations`` batches belong to, or else
+    the Farm holding it.
+    """
+    from commerce.store_orders import confirm_store_order, prepare_store_order
+    from farms.models import FarmProductStockBatch
+
+    order = StoreOrder.objects.get(pk=order_id)
+    if order.status == "pending_review":
+        confirm_store_order(
+            order_id=order_id,
+            actor=actor,
+            idempotency_key=uuid.uuid5(uuid.UUID(str(idempotency_key)), "confirm"),
+        )
+    if allocations is None:
+        lines = full_prepare_lines(order, farm_id)
+    else:
+        farms = dict(
+            FarmProductStockBatch.objects.filter(
+                pk__in=[item["batch_id"] for item in allocations]
+            ).values_list("pk", "farm_product__farm_id")
+        )
+        requested = {}
+        for item in allocations:
+            line = requested.setdefault(
+                item["line_id"], {"line_id": item["line_id"], "quantity": 0}
+            )
+            line["quantity"] += item["quantity"]
+            line["farm_id"] = farms.get(item["batch_id"], item["batch_id"])
+        lines = list(requested.values())
+    return prepare_store_order(
+        order_id=order_id, actor=actor, idempotency_key=idempotency_key, lines=lines
     )
+
+
+def approve_review_order(data, actor):
+    return confirm_and_prepare(order_id=data["id"], actor=actor, idempotency_key=uuid.uuid4())
 
 
 def create_review_quota_checkout(user, token, product, *, key=None):
@@ -2290,7 +1949,6 @@ def test_checkout_rechecks_key_after_waiting_for_inventory_lock(
     retry = client.post("/api/v1/public/store-checkouts", payload, format="json")
     assert retry.status_code == 200, retry.json()
     assert retry.json()["data"]["id"] == first.json()["data"]["id"]
-    assert retry.json()["data"]["expires_at"] == first.json()["data"]["expires_at"]
     assert StoreOrder.objects.count() == 1
     missed = False
     payload["guest"]["address"] = "Different delivery address"
@@ -2372,7 +2030,7 @@ def legacy_store_usage_history(
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
-        executor.migrate([("memberships", "0045_farm_stock_assignment")])
+        executor.migrate([("memberships", "0045_farm_stock_assignment"), PAYMENT_AFTER_DELIVERY])
         historical = (
             MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         )
@@ -2387,7 +2045,7 @@ def legacy_store_usage_history(
         )
         yield historical, member, quota, order, usage, latest
     finally:
-        MigrationExecutor(connection).migrate(latest)
+        migrate_to_latest(connection)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -2399,8 +2057,6 @@ def test_store_usage_migration_links_legacy_allocations_and_preserves_reversal(
     from types import SimpleNamespace
 
     from django.db.migrations.executor import MigrationExecutor
-
-    from commerce.store_orders import cancel_store_order
 
     historical, member, quota, order, usage, latest = legacy_store_usage_history
     if cancelled:
@@ -2461,13 +2117,10 @@ def test_store_usage_migration_links_legacy_allocations_and_preserves_reversal(
     usage.refresh_from_db()
     assert usage.store_order_id == order.pk
     assert usage.status == ("reversed" if cancelled else "applied")
-    MigrationExecutor(connection).migrate(latest)
-    if not cancelled:
-        cancel_store_order(
-            order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="cancel"
-        )
+    # Orders written before commerce 0025 never reach it (see store_order_migrations).
+    MigrationExecutor(connection).migrate(before_order_lifecycle(MigrationExecutor(connection)))
     current_quota = MembershipCycleQuota.objects.get(cycle__membership_id=member.pk)
-    assert current_quota.remaining_units == 4
+    assert current_quota.remaining_units == (4 if cancelled else 2)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -2546,7 +2199,6 @@ def test_concurrent_same_key_checkout_returns_one_order(store_product, payment_s
         responses = list(pool.map(lambda _index: checkout(), range(2)))
     assert sorted(status for status, _body in responses) == [200, 201]
     assert len({body["data"]["id"] for _status, body in responses}) == 1
-    assert len({body["data"]["expires_at"] for _status, body in responses}) == 1
     assert StoreOrder.objects.count() == 1
     assert StoreOrder.objects.get().lines.get().stock_reservations.get().quantity == 2
 
@@ -2596,7 +2248,7 @@ def test_farm_deactivation_rejects_sources_added_while_acquiring_locks(
 def test_rejected_approval_preserves_cancelled_order_audit_fields(
     active_user, store_product, payment_settings, monkeypatch
 ):
-    from commerce.store_orders import StoreOrderError, approve_store_order, expire_order_if_needed
+    from commerce.store_orders import StoreOrderError, cancel_store_order
 
     data = (
         APIClient()
@@ -2605,14 +2257,14 @@ def test_rejected_approval_preserves_cancelled_order_audit_fields(
     )
     order = StoreOrder.objects.get(pk=data["id"])
     batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
-    order, changed = expire_order_if_needed(order.pk)
-    assert changed
+    order = cancel_store_order(
+        order_id=order.pk, actor=active_user, idempotency_key=uuid.uuid4(), reason="Hết hàng"
+    )
     cancelled_at, updated_at = order.cancelled_at, order.updated_at
     monkeypatch.setattr(timezone, "now", lambda: cancelled_at + timedelta(hours=1))
     for _ in range(2):
         with pytest.raises(StoreOrderError):
-            approve_store_order(
+            confirm_and_prepare(
                 order_id=order.pk,
                 actor=active_user,
                 idempotency_key=uuid.uuid4(),
@@ -2682,86 +2334,6 @@ def test_admin_detail_allocation_query_count_is_constant(
         assert all(item["restocked_quantity"] == 0 for item in result["allocations"])
         counts.append(len(queries))
     assert counts[1] == counts[0], counts
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize(
-    "blocked",
-    [
-        None,
-        "batch_expired",
-        "batch_cancelled",
-        "offer_inactive",
-        "farm_inactive",
-        "fully_restocked",
-    ],
-)
-def test_historical_cancelled_order_restock_projection_matches_server_eligibility(
-    active_user, store_product, payment_settings, monkeypatch, blocked
-):
-    from commerce.store_orders import (
-        StoreOrderError,
-        approve_store_order,
-        restock_store_order,
-    )
-    from commerce.store_views import order_payload
-
-    client = APIClient()
-    result = client.post(
-        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
-    )
-    assert result.status_code == 201
-    data = result.json()["data"]
-    order = StoreOrder.objects.get(pk=data["id"])
-    batch = FarmProductStockBatch.objects.get(farm_product__product=store_product)
-    approve_store_order(
-        order_id=order.pk,
-        actor=active_user,
-        idempotency_key=uuid.uuid4(),
-        allocations=[{"line_id": order.lines.get().pk, "batch_id": batch.pk, "quantity": 2}],
-    )
-    order = historical_cancelled_snapshot(order.pk, active_user)
-    allocation = order.lines.get().stock_allocations.get()
-    if blocked == "batch_expired":
-        monkeypatch.setattr(
-            timezone, "localdate", lambda *args, **kwargs: batch.end_date + timedelta(days=1)
-        )
-    elif blocked == "batch_cancelled":
-        FarmProductStockBatch.objects.filter(pk=batch.pk).update(cancelled_at=timezone.now())
-    elif blocked == "offer_inactive":
-        FarmProduct.objects.filter(pk=batch.farm_product_id).update(
-            is_active=False, removed_at=timezone.now()
-        )
-    elif blocked == "farm_inactive":
-        Farm.objects.filter(pk=batch.farm_product.farm_id).update(is_active=False)
-    elif blocked == "fully_restocked":
-        restock_store_order(
-            order_id=order.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            allocations=[{"allocation_id": allocation.pk, "quantity": 2}],
-        )
-    row = order_payload(order, admin=True)["allocations"][0]
-    assert row["restock_eligible"] is (blocked is None)
-    assert row["restock_unavailable_reason"] == blocked
-    if blocked:
-        with pytest.raises(StoreOrderError, match="store_restock_invalid"):
-            restock_store_order(
-                order_id=order.pk,
-                actor=active_user,
-                idempotency_key=uuid.uuid4(),
-                allocations=[{"allocation_id": allocation.pk, "quantity": 1}],
-            )
-    else:
-        restock_store_order(
-            order_id=order.pk,
-            actor=active_user,
-            idempotency_key=uuid.uuid4(),
-            allocations=[{"allocation_id": allocation.pk, "quantity": 1}],
-        )
-        updated = order_payload(order, admin=True)["allocations"][0]
-        assert updated["restock_eligible"] is True
-        assert updated["restock_remaining_quantity"] == 1
 
 
 @pytest.mark.django_db
@@ -2839,27 +2411,13 @@ def test_approve_products_sharing_cycle_quota_aggregates_usage(
     )
 
     assert response.status_code == 201, response.json()
-    from commerce.store_orders import allocation_suggestion, approve_store_order
-
     order = StoreOrder.objects.get(pk=response.json()["data"]["id"])
-    allocations = [
-        {
-            "line_id": uuid.UUID(x["line_id"]),
-            "batch_id": uuid.UUID(x["batch_id"]),
-            "quantity": x["quantity"],
-        }
-        for x in allocation_suggestion(order)
-    ]
     from commerce.store_orders import cancel_store_order
     from memberships.models import MembershipCycleQuota, MembershipUsageOrder
 
     key = uuid.uuid4()
-    approve_store_order(
-        order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
-    )
-    approve_store_order(
-        order_id=order.pk, actor=active_user, idempotency_key=key, allocations=allocations
-    )
+    confirm_and_prepare(order_id=order.pk, actor=active_user, idempotency_key=key)
+    confirm_and_prepare(order_id=order.pk, actor=active_user, idempotency_key=key)
     order.refresh_from_db()
     assert order.status == "pending_delivery"
     assert MembershipCycleQuota.objects.get().remaining_units == 4 - (2 + second_cost)
@@ -2979,9 +2537,9 @@ def test_buy_again_batches_all_lines_in_original_order_and_respects_category_vis
     line.pk = None
     line.product = second
     line.position = 1
-    line.quantity = 5
-    line.cash_quantity = 5
-    line.cash_subtotal_vnd = line.unit_price_vnd_snapshot * 5
+    line.quantity = line.ordered_quantity = 5
+    line.cash_quantity = line.ordered_cash_quantity = 5
+    line.cash_subtotal_vnd = line.ordered_cash_subtotal_vnd = line.unit_price_vnd_snapshot * 5
     line.save()
     reservation_count = StoreStockReservation.objects.count()
     with CaptureQueriesContext(connection) as batch:
@@ -3163,100 +2721,6 @@ def test_guest_checkout_cannot_supply_saved_address_version(store_product, payme
     response = APIClient().post("/api/v1/public/store-checkouts", body, format="json")
     assert response.status_code == 400, response.json()
     assert response.json()["errors"][0]["code"] == "store_shipping_address_invalid"
-    assert not StoreOrder.objects.exists()
-
-
-@pytest.mark.django_db
-def test_voucher_preview_checkout_replay_and_cancel(
-    store_product, payment_settings, active_user, access_token
-):
-    from memberships.models import CouponUsage, CSACoupon
-
-    active_user.login_phone_number = "0901234567"
-    active_user.save(update_fields=["login_phone_number"])
-    ShippingAddress.objects.create(
-        user=active_user,
-        recipient_name="Voucher",
-        phone_number="+84901234567",
-        province_code=PROVINCE,
-        ward_code=WARD,
-        address="12 Nguyen Hue",
-    )
-    voucher = CSACoupon.objects.create(
-        code="STORE30",
-        application_scope="both",
-        discount_type="fixed",
-        discount_value=30_000,
-        usage_limit=1,
-        starts_at=timezone.now() - timedelta(days=1),
-        expires_at=timezone.now() + timedelta(days=1),
-    )
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    preview_input = {
-        "delivery_date": timezone.localdate(),
-        "coupon_code": voucher.code,
-        "lines": [{"product_id": str(store_product.pk), "quantity": 2, "use_quota": False}],
-    }
-    preview = client.post("/api/v1/store-voucher-preview", preview_input, format="json")
-    assert preview.status_code == 200, preview.data
-    quote = preview.json()["data"]
-    assert quote["subtotal_vnd"] == "90000"
-    assert quote["discount_amount_vnd"] == "30000"
-    assert quote["total_vnd"] == "90000"
-    assert not StoreOrder.objects.exists()
-    assert not CouponUsage.objects.exists()
-    voucher.refresh_from_db()
-    assert voucher.used_count == 0
-    body = {
-        "delivery_date": timezone.localdate(),
-        "idempotency_key": str(uuid.uuid4()),
-        "locale": "vi",
-        "coupon_code": voucher.code,
-        "expected_voucher_quote": quote["voucher_quote"],
-        "lines": quote["lines"],
-        "shipping_address_updated_at": quote["shipping_address_updated_at"],
-        "shipping_address_version": quote["shipping_address_version"],
-        "expected_shipping_fee_vnd": 30_000,
-        "expected_total_vnd": 90_000,
-    }
-    created = client.post("/api/v1/public/store-checkouts", body, format="json")
-    assert created.status_code == 201, created.data
-    order = StoreOrder.objects.get()
-    assert (order.subtotal_vnd, order.discount_amount_vnd, order.total_vnd) == (
-        90_000,
-        30_000,
-        90_000,
-    )
-    assert order.coupon_snapshot["code"] == "STORE30"
-    assert CouponUsage.objects.get().user == active_user
-    voucher.refresh_from_db()
-    assert voucher.used_count == 1
-    CSACoupon.objects.filter(pk=voucher.pk).update(expires_at=timezone.now() - timedelta(seconds=1))
-    replay = client.post("/api/v1/public/store-checkouts", body, format="json")
-    assert replay.status_code == 200, replay.data
-    assert replay.json()["data"]["id"] == str(order.pk)
-    from commerce.store_orders import cancel_pending_store_order
-
-    key = uuid.uuid4()
-    cancel_pending_store_order(
-        order_id=order.pk, user=active_user, guest_token="", idempotency_key=key
-    )
-    cancel_pending_store_order(
-        order_id=order.pk, user=active_user, guest_token="", idempotency_key=key
-    )
-    voucher.refresh_from_db()
-    assert voucher.used_count == 0
-    assert CouponUsage.objects.get().active_slot is None
-
-
-@pytest.mark.django_db
-def test_guest_voucher_is_rejected_without_order(store_product, payment_settings):
-    body = guest_payload(store_product)
-    body["coupon_code"] = "STORE30"
-    response = APIClient().post("/api/v1/public/store-checkouts", body, format="json")
-    assert response.status_code == 400
-    assert response.json()["errors"][0]["code"] == "coupon_authentication_required"
     assert not StoreOrder.objects.exists()
 
 
@@ -3446,7 +2910,7 @@ def test_discontinue_blocks_new_checkout_but_replays_and_approves_existing(
 
     approved = approve_review_order(data, active_user)
     hold.refresh_from_db()
-    assert approved.approved_at is not None
+    assert approved.prepared_at is not None
     assert hold.released_at is not None
     assert StoreStockMovement.objects.filter(kind="sale").count() == 1
 

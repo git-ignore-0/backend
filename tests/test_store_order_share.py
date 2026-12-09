@@ -14,7 +14,7 @@ from memberships import csa_rounds
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as select_csa_products
 from tests.test_store_orders import guest_payload
-from tests.test_store_workflow_api import act, approve
+from tests.test_store_workflow_api import act, prepare, ship
 from tests.test_store_workflow_api import admin as admin
 from tests.test_store_workflow_api import checkout as checkout
 from tests.test_store_workflow_api import payment_settings as payment_settings
@@ -156,7 +156,7 @@ def test_share_lookup_matches_phone_lookup(admin, checkout):
     assert not first.cookies
     assert not StoreGuestLookupSession.objects.exists()
 
-    assert approve(admin, checkout).status_code == 200
+    assert prepare(admin, checkout).status_code == 200
     current = use_share(LOOKUP, token).json()["data"]
     legacy = APIClient().post(
         "/api/v1/public/store-order-lookups",
@@ -202,7 +202,7 @@ def test_share_preserves_weight_contract_and_price_snapshot(
 def test_share_access_persists_after_real_admin_transitions(admin, checkout, monkeypatch, terminal):
     token = share(admin, checkout["id"])
     if terminal == "completed":
-        assert approve(admin, checkout).status_code == 200
+        assert ship(admin, checkout).status_code == 200
         assert act(admin, checkout, "deliver").status_code == 200
         assert act(admin, checkout, "record-payment", payment_method="cash").status_code == 200
     else:
@@ -218,7 +218,7 @@ def test_share_access_persists_after_real_admin_transitions(admin, checkout, mon
 def test_share_for_owned_order_never_assigns_bearer_privileges(
     admin, active_user, access_token, checkout
 ):
-    assert approve(admin, checkout).status_code == 200
+    assert prepare(admin, checkout).status_code == 200
     StoreOrder.objects.filter(pk=checkout["id"]).update(buyer_user=active_user)
     token = share(admin, checkout["id"])
     owner = APIClient()
@@ -241,17 +241,6 @@ def test_share_cannot_authorize_legacy_detail_or_mutations(admin, checkout):
     assert client.get(public, HTTP_X_STORE_ACCESS_TOKEN=token).json() == NOT_FOUND
     body = {"access_token": token, "idempotency_key": str(uuid4())}
     assert client.post(f"{public}/cancel", body, format="json").json() == NOT_FOUND
-
-
-def test_share_reconciles_deadline_before_read(admin, checkout, monkeypatch):
-    token = share(admin, checkout["id"])
-    deadline = StoreOrder.objects.get(pk=checkout["id"]).expires_at
-    monkeypatch.setattr(timezone, "now", lambda: deadline)
-    response = use_share(LOOKUP, token)
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["status"] == "cancelled"
-    assert data["cancellation_reason"] == "delivery_date_expired"
 
 
 def test_csa_share_reuses_public_projection_and_reselection_expiry(admin, context, monkeypatch):

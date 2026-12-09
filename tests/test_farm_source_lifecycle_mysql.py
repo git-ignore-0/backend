@@ -16,7 +16,7 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockReservation,
 )
-from commerce.store_orders import StoreOrderError, active_product_stock_totals, approve_store_order
+from commerce.store_orders import StoreOrderError, active_product_stock_totals
 from content.models import ContentAuditLog
 from farms import services as lifecycle
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
@@ -32,6 +32,7 @@ from tests.test_product_lifecycle_locking import (
 )
 from tests.test_product_lifecycle_locking import checkout_operation as checkout_operation
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
+from tests.test_store_orders import confirm_and_prepare
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -126,7 +127,7 @@ def test_remove_and_approval_protect_assigned_then_allocated_source(
 
     removing, approving = run_in_lock_order(
         lambda: remove_source(**source_command(source, active_user)),
-        lambda: approve_store_order(
+        lambda: confirm_and_prepare(
             order_id=order.pk,
             actor=active_user,
             idempotency_key=approval_key,
@@ -148,7 +149,7 @@ def test_remove_and_approval_protect_assigned_then_allocated_source(
     allocation = line.stock_allocations.get()
     assert (allocation.batch_id, allocation.quantity) == (batch.pk, 2)
     assert list(allocation.movements.values_list("kind", "quantity")) == [("sale", 2)]
-    assert order.actions.filter(action="approve", idempotency_key=approval_key).count() == 1
+    assert order.actions.filter(action="prepare", idempotency_key=approval_key).count() == 1
     assert_source_state(source, removed=False, version=1)
     assert source_events(source, "remove") == 0
 

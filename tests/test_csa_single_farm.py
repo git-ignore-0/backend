@@ -92,6 +92,8 @@ def test_csa_large_line_keeps_its_hold_with_complete_legacy_suggestion(context, 
     user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
     client.force_authenticate(user, token=SimpleNamespace(scope="profile email content:manage"))
     url = f"/api/v1/admin/store-orders/{selection.order_id}"
+    confirmed = client.post(f"{url}/confirm", {"idempotency_key": str(uuid4())}, format="json")
+    assert confirmed.status_code == 200, confirmed.json()
     response = client.get(url)
     assert response.status_code == 200
     data = response.json()["data"]
@@ -108,21 +110,14 @@ def test_csa_large_line_keeps_its_hold_with_complete_legacy_suggestion(context, 
     )
     assert data["allocation_suggestion"] == expected
 
-    service.reopen_selection(
-        selection_id=selection.pk,
-        actor=user,
-        deadline=service.delivery_start(round_) - timedelta(hours=1),
-        now=round_.closes_at,
-    )
-    response = client.get(url)
-    assert response.status_code == 200
-    data = response.json()["data"]
-    line = data["source_inventory"]["lines"][0]
-    assert line["suggested_farm_id"] is None
-    assert not any(option["eligible"] for option in line["farms"])
-    assert data["allocation_suggestion"] == []
-    candidates = data["source_inventory"]["candidates"]
-    assert [row["available_quantity"] for row in candidates] == [1_500_000_000] * batch_count
+    # A confirmed order keeps its selection.
+    with pytest.raises(service.CSARoundError, match="^csa_selection_locked$"):
+        service.reopen_selection(
+            selection_id=selection.pk,
+            actor=user,
+            deadline=service.delivery_start(round_) - timedelta(hours=1),
+            now=round_.closes_at,
+        )
 
 
 def test_assignment_prefers_existing_farm_switches_and_survives_quota_failure(context):
@@ -235,7 +230,6 @@ def test_csa_save_uses_only_stock_left_after_stranded_store_hold(
     round_.delivery_date = timezone.localdate(now) + timedelta(days=3)
     round_.save(update_fields=["closes_at", "delivery_date"])
     strand_supply(first, monkeypatch)
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
 
     quota = MembershipCycleQuota.objects.get(cycle__membership=member)
     before = quota.remaining_units
@@ -258,7 +252,8 @@ def test_csa_can_recover_its_verified_hold_without_increasing_quota(
     context, payment_settings, monkeypatch
 ):
     from commerce.inventory import inventory_capacity
-    from commerce.store_orders import approve_store_order, create_store_checkout
+    from commerce.store_orders import create_store_checkout
+    from tests.test_store_orders import confirm_and_prepare
 
     user, product, member, round_, now = context
     original = _initial_batch(product, now, units=10)
@@ -278,9 +273,6 @@ def test_csa_can_recover_its_verified_hold_without_increasing_quota(
     farm_a = supply(product, "Farm A", 4, farm_id=UUID(int=1))
     supply(product, "Farm B", 6, farm_id=UUID(int=2))
     strand_supply(original, monkeypatch)
-    StoreOrder.objects.filter(pk__in=[order.pk for order in others]).update(
-        expires_at=round_.closes_at + timedelta(hours=12)
-    )
 
     assert service.selection_stock_capacity([product.pk], None) == {product.pk: 0}
     with pytest.raises(service.CSARoundError, match="^csa_stock_insufficient$"):
@@ -309,11 +301,11 @@ def test_csa_can_recover_its_verified_hold_without_increasing_quota(
         "order_id": order.pk,
         "actor": user,
         "idempotency_key": uuid4(),
-        "sources": [{"line_id": order.lines.get().pk, "farm_id": farm_a.pk}],
+        "farm_id": farm_a.pk,
     }
-    assert approve_store_order(**command).pk == order.pk
-    assert approve_store_order(**command).pk == order.pk
-    assert order.actions.filter(action="approve").count() == 1
+    assert confirm_and_prepare(**command).pk == order.pk
+    assert confirm_and_prepare(**command).pk == order.pk
+    assert order.actions.filter(action="prepare").count() == 1
     assert not selection.stock_holds.exists()
     assert MembershipUsageOrder.objects.filter(csa_selection=selection).count() == 1
     assert not MembershipUsageOrder.objects.filter(store_order=order).exists()
@@ -351,7 +343,6 @@ def test_csa_replacement_preserves_protected_quantity_at_a_partially_deficient_f
     )
     supply(product, "Farm B", 2, farm_id=UUID(int=2))
     strand_supply(expiring, monkeypatch)
-    StoreOrder.objects.filter(pk=order.pk).update(expires_at=timezone.now() + timedelta(hours=12))
 
     before = inventory_capacity([product.pk], now=timezone.now())
     assert before.stranded_hold_counts == {product.pk: 2}

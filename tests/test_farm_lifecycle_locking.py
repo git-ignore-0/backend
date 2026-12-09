@@ -13,7 +13,6 @@ from commerce.models import (
     ShippingAddress,
     StoreOrder,
     StoreOrderStatus,
-    StoreStockAllocation,
     StoreStockMovement,
 )
 from commerce.serializers import StoreCheckoutSerializer
@@ -81,7 +80,7 @@ def assert_native_cancellation(selection, usage):
         StoreStockMovement.objects.filter(line__order=selection.order).values_list(
             "kind", "quantity"
         )
-    ) == [("sale", 2)]
+    ) == [("sale", 2), ("restock", 2)]
     quota = MembershipCycleQuota.objects.get(cycle__membership=selection.membership)
     assert quota.remaining_units == 4
 
@@ -111,38 +110,6 @@ def test_native_csa_cancellation_locks_membership_before_allocated_sources(
     assert_native_cancellation(allocated_selection, usage)
 
 
-def test_manual_restock_locks_product_before_sources_and_replays(
-    context, allocated_selection, monkeypatch
-):
-    user, product, _, _, _ = context
-    cancelled = cancel_native_order(allocated_selection, user)
-    allocation = cancelled.lines.get().stock_allocations.get()
-    batch = allocation.batch
-    locks = record_resource_locks(monkeypatch)
-    arguments = {
-        "order_id": cancelled.pk,
-        "actor": user,
-        "idempotency_key": uuid.uuid4(),
-        "allocations": [{"allocation_id": allocation.pk, "quantity": 2}],
-    }
-
-    store_orders.restock_store_order(**arguments)
-
-    assert [(model, ids) for model, ids, _ in locks[:5]] == [
-        (StoreOrder, [cancelled.pk]),
-        (Product, [product.pk]),
-        (FarmProduct, [batch.farm_product_id]),
-        (Farm, [batch.farm_product.farm_id]),
-        (FarmProductStockBatch, [batch.pk]),
-    ]
-    assert all(len(query.alias_map) == 1 for _, _, query in locks)
-    store_orders.restock_store_order(**arguments)
-    with pytest.raises(store_orders.StoreOrderError, match="store_restock_invalid"):
-        store_orders.restock_store_order(**{**arguments, "idempotency_key": uuid.uuid4()})
-    assert StoreStockMovement.objects.get(allocation=allocation, kind="restock").quantity == 2
-    assert cancelled.actions.filter(action="restock").count() == 1
-
-
 def second_product_at_same_farm(product):
     first_batch = FarmProductStockBatch.objects.get(farm_product__product=product)
     farm = first_batch.farm_product.farm
@@ -158,33 +125,6 @@ def second_product_at_same_farm(product):
         end_date=first_batch.end_date,
         quantity_units=10,
     )
-
-
-def test_manual_restock_rejects_mismatched_source_before_locking_it(
-    context, allocated_selection, monkeypatch
-):
-    user, product, _, _, _ = context
-    foreign_batch = second_product_at_same_farm(product)
-    cancelled = cancel_native_order(allocated_selection, user)
-    line = cancelled.lines.get()
-    original = line.stock_allocations.get()
-    mismatched = StoreStockAllocation.objects.create(line=line, batch=foreign_batch, quantity=1)
-    locks = record_resource_locks(monkeypatch)
-
-    with pytest.raises(store_orders.StoreOrderError, match="store_restock_invalid"):
-        store_orders.restock_store_order(
-            order_id=cancelled.pk,
-            actor=user,
-            idempotency_key=uuid.uuid4(),
-            allocations=[
-                {"allocation_id": original.pk, "quantity": 1},
-                {"allocation_id": mismatched.pk, "quantity": 1},
-            ],
-        )
-
-    assert not any(model in {FarmProduct, Farm, FarmProductStockBatch} for model, _, _ in locks)
-    assert not StoreStockMovement.objects.filter(line=line, kind="restock").exists()
-    assert not cancelled.actions.filter(action="restock").exists()
 
 
 @pytest.mark.django_db(transaction=True)
