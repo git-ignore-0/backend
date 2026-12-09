@@ -1,7 +1,7 @@
 import json
 from dataclasses import dataclass
 from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
-from time import sleep
+from time import monotonic, sleep
 
 from django.db import OperationalError, connection, transaction
 from django.utils.crypto import salted_hmac
@@ -264,8 +264,15 @@ def _write_shipping_address(*, user, data, expected_updated_at=_UNCONDITIONAL_WR
     return item
 
 
+# Retry budget in seconds, not attempts: a slow disk can hold the winner's commit longer
+# than a fixed handful of short sleeps, which turned a plain conflict into a 503.
+_ADDRESS_WRITE_RETRY_SECONDS = 5
+
+
 def _retry_address_write(write):
-    for attempt in range(5):
+    deadline = monotonic() + _ADDRESS_WRITE_RETRY_SECONDS
+    attempt = 0
+    while True:
         try:
             with transaction.atomic():
                 return write()
@@ -276,10 +283,11 @@ def _retry_address_write(write):
                 SQLITE_LOCKED,
             }:
                 raise
-            if attempt == 4:
+            attempt += 1
+            if monotonic() >= deadline:
                 raise ShippingAddressBusy from error
             # Retry after rollback so the next attempt observes the winner's address version.
-            sleep(0.025 * (attempt + 1))
+            sleep(min(0.025 * attempt, 0.25))
 
 
 def save_shipping_address(*, user, data):
