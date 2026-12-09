@@ -174,7 +174,7 @@ def test_customer_migration_backfills_only_membership_users_without_losing_histo
             unit_label_vi="kg",
             unit_label_en="kg",
         )
-        package = OldPackage.objects.create(name="CSA")
+        package = OldPackage.objects.create(name="CSA", quota_policy="rollover")
         option = OldOption.objects.create(
             package=package,
             duration_months=1,
@@ -191,6 +191,7 @@ def test_customer_migration_backfills_only_membership_users_without_losing_histo
                 monthly_price_vnd_snapshot=100000,
                 total_price_vnd_snapshot=100000,
                 duration_months_snapshot=1,
+                quota_policy_snapshot="rollover",
                 farmbrite_order_reference=reference,
                 farmbrite_order_reference_key=reference.lower(),
                 start_date=date(2026, 1, 1),

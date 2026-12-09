@@ -1184,6 +1184,7 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
             description="Live package price",
             upfront_price=Decimal("4500000"),
             duration_months=6,
+            quota_policy="rollover",
         )
         LegacyPackageItem.objects.create(package=package, product=product, quota_units=2)
         request = LegacyRequest.objects.create(
@@ -1198,6 +1199,7 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
             package_description_en_snapshot="Historical description",
             upfront_price_snapshot=Decimal("4614000"),
             duration_months_snapshot=6,
+            quota_policy_snapshot="rollover",
             phone_snapshot="0901234567",
             status="approved",
             open_slot=None,
@@ -1215,6 +1217,7 @@ def test_price_option_migration_preserves_historical_membership_price_and_usage(
             package_description_en_snapshot="Historical description",
             upfront_price_snapshot=Decimal("4614000"),
             duration_months_snapshot=6,
+            quota_policy_snapshot="rollover",
             start_date=date(2026, 1, 1),
             end_date=date(2026, 7, 1),
             status="active",
