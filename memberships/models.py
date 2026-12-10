@@ -194,6 +194,9 @@ TERMINAL_CSA_PURCHASE_REQUEST_STATUSES = [
     CSAPurchaseRequestStatus.REJECTED,
     CSAPurchaseRequestStatus.EXPIRED,
 ]
+CSA_PURCHASE_EXPIRY_ELAPSED = "request_expiry_elapsed"
+CSA_PURCHASE_CUSTOMER_CANCELLED = "customer_cancelled"
+CSA_PURCHASE_EXPIRED_REASONS = [CSA_PURCHASE_EXPIRY_ELAPSED, CSA_PURCHASE_CUSTOMER_CANCELLED]
 
 
 def generate_csa_purchase_request_code() -> str:
@@ -671,9 +674,6 @@ class CSAPurchaseRequest(models.Model):
     account_number_snapshot = models.CharField(max_length=19)
     account_name_snapshot = models.CharField(max_length=160)
     transfer_content = models.CharField(max_length=80, unique=True, editable=False)
-    quote_nonce = models.CharField(
-        max_length=64, unique=True, null=True, blank=True, editable=False
-    )
     payment_config_version = models.PositiveIntegerField()
     terms_version = models.CharField(max_length=64, null=True, blank=True, editable=False)
     terms_locale = models.CharField(
@@ -779,7 +779,6 @@ class CSAPurchaseRequest(models.Model):
         "account_number_snapshot",
         "account_name_snapshot",
         "transfer_content",
-        "quote_nonce",
         "payment_config_version",
         "terms_version",
         "terms_locale",
@@ -914,7 +913,7 @@ class CSAPurchaseRequest(models.Model):
                         status=CSAPurchaseRequestStatus.EXPIRED,
                         expires_at__isnull=False,
                         expired_at__isnull=False,
-                        expired_reason="request_expiry_elapsed",
+                        expired_reason__in=CSA_PURCHASE_EXPIRED_REASONS,
                         membership__isnull=True,
                         approved_at__isnull=True,
                         approved_by__isnull=True,
@@ -951,11 +950,7 @@ class CSAPurchaseRequest(models.Model):
             option = self.price_option
             if option.package_id != self.package_id:
                 errors["price_option"] = "Price option does not belong to the selected package."
-            if (
-                self._state.adding
-                and not self.quote_nonce
-                and (not self.package.is_active or not option.is_active)
-            ):
+            if self._state.adding and (not self.package.is_active or not option.is_active):
                 errors["price_option"] = "Package and price option must be active."
         terms_core = (
             self.terms_version,

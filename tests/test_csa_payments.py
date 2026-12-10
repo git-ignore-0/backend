@@ -49,9 +49,7 @@ from memberships.payments import (
 )
 from memberships.purchases import (
     approve_csa_purchase_request,
-    confirm_csa_payment_quote,
     confirm_csa_purchase_payment,
-    create_csa_payment_quote,
     create_csa_purchase_request,
     update_membership_payment_settings,
 )
@@ -64,6 +62,7 @@ from memberships.services import (
 )
 from memberships.tracker import tracker_contract_payload
 from tests.csa_helpers import create_csa_user
+from tests.csa_purchase_helpers import confirmed_purchase
 
 BANK = {"bin": "970436", "name": "Vietcombank"}
 
@@ -276,17 +275,7 @@ def test_existing_installment_coupon_request_approves_and_versions_snapshot(cata
     from tests.test_csa_purchase_admin_api import coupon_snapshot_user
 
     user = coupon_snapshot_user(identity)
-    quote_token, _quote = create_csa_payment_quote(
-        package_id=package.pk,
-        price_option_id=option.pk,
-        payment_plan_id=plan.pk,
-        coupon_code=coupon.code,
-        user=user,
-    )
-    item = confirm_csa_payment_quote(
-        quote_token=quote_token,
-        user=user,
-    )
+    item = confirmed_purchase(user, package, option, plan=plan, coupon_code=coupon.code)
     assert item.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
     assert [(payment.amount_due, payment.cycle_count) for payment in item.payments.all()] == [
         (Decimal("2400000"), 3),
@@ -398,17 +387,7 @@ def test_installment_coupon_snapshot_total_or_cycles_mismatch_blocks_approval(
     from tests.test_csa_purchase_admin_api import coupon_snapshot_user
 
     user = coupon_snapshot_user(identity)
-    quote_token, _quote = create_csa_payment_quote(
-        package_id=package.pk,
-        price_option_id=option.pk,
-        payment_plan_id=plan.pk,
-        coupon_code=coupon.code,
-        user=user,
-    )
-    item = confirm_csa_payment_quote(
-        quote_token=quote_token,
-        user=user,
-    )
+    item = confirmed_purchase(user, package, option, plan=plan, coupon_code=coupon.code)
     broken = copy.deepcopy(item.payment_installments_snapshot)
     if mismatch == "total":
         broken[1]["amount"] = "3000002"

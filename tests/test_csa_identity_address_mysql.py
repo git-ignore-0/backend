@@ -10,7 +10,7 @@ from django.utils import timezone
 from oauth2_provider.models import AccessToken
 
 from commerce.models import ShippingAddress
-from commerce.shipping import save_shipping_address, shipping_address_version
+from commerce.shipping import save_shipping_address
 from identity.models import AccountStatus, AuditLog, IdentityEvent, User
 from identity.services import transition_account
 from memberships.models import (
@@ -25,18 +25,15 @@ from memberships.models import (
 )
 from memberships.purchases import (
     AuthAccountInactive,
-    PaymentQuoteIdentityMismatch,
-    confirm_csa_payment_quote,
     confirm_csa_purchase_payment,
     create_csa_purchase_request,
 )
 from tests.csa_helpers import ensure_published_csa_terms
+from tests.csa_purchase_helpers import catalog as catalog
+from tests.csa_purchase_helpers import make_coupon
+from tests.csa_purchase_helpers import payment_settings as payment_settings
+from tests.csa_purchase_helpers import purchase_test_isolation as purchase_test_isolation
 from tests.csa_user_helpers import purchase_user as purchase_user
-from tests.test_csa_payment_quotes import catalog as catalog
-from tests.test_csa_payment_quotes import make_coupon
-from tests.test_csa_payment_quotes import payment_settings as payment_settings
-from tests.test_csa_payment_quotes import quote_test_isolation as quote_test_isolation
-from tests.test_voucher_lifecycle import csa_quote
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -123,7 +120,7 @@ def run_ordered_user_race(*, winner, operations):
         return {label: result for label, (_, result) in results.items()}
 
 
-@pytest.mark.parametrize("operation", ["create", "confirm_payment", "confirm_quote"])
+@pytest.mark.parametrize("operation", ["create", "confirm_payment"])
 @pytest.mark.parametrize("winner", ["suspend", "purchase"])
 def test_suspension_races_with_csa_purchase_under_real_user_lock(
     catalog, payment_settings, purchase_user, oauth_application, operation, winner
@@ -132,7 +129,6 @@ def test_suspension_races_with_csa_purchase_under_real_user_lock(
     user = purchase_user
     package, option = catalog
     coupon = make_coupon(value="100000")
-    quote_token = csa_quote(catalog, user, coupon) if operation == "confirm_quote" else None
     pending = (
         create_csa_purchase_request(package_id=package.pk, price_option_id=option.pk, user=user)
         if operation == "confirm_payment"
@@ -155,9 +151,7 @@ def test_suspension_races_with_csa_purchase_under_real_user_lock(
                 price_option_id=option.pk,
                 user=user,
             )
-        if operation == "confirm_payment":
-            return confirm_csa_purchase_payment(request_id=pending.pk, user=user)
-        return confirm_csa_payment_quote(quote_token=quote_token, user=user)
+        return confirm_csa_purchase_payment(request_id=pending.pk, user=user)
 
     def purchase():
         try:
@@ -193,8 +187,8 @@ def test_suspension_races_with_csa_purchase_under_real_user_lock(
             assert item.payments.get().status == CSAPurchasePaymentStatus.REPORTED
         assert not Membership.objects.exists() and not CSAContract.objects.exists()
         coupon.refresh_from_db()
-        assert coupon.used_count == (1 if operation == "confirm_quote" else 0)
-        assert CouponUsage.objects.filter(purchase_request=item).count() == coupon.used_count
+        assert coupon.used_count == 0
+        assert not CouponUsage.objects.filter(purchase_request=item).exists()
     committed = financial_history()
     with pytest.raises(AuthAccountInactive):
         mutate()
@@ -203,66 +197,44 @@ def test_suspension_races_with_csa_purchase_under_real_user_lock(
     assert user.status == AccountStatus.SUSPENDED and not user.is_active
 
 
-@pytest.mark.parametrize("winner", ["address", "confirm"])
-def test_canonical_address_write_races_with_quote_confirmation(
-    catalog, payment_settings, purchase_user, winner
-):
+@pytest.mark.parametrize("winner", ["address", "purchase"])
+def test_canonical_address_write_races_with_purchase_creation(catalog, purchase_user, winner):
+    ensure_published_csa_terms()
     user = purchase_user
+    package, option = catalog
     coupon = make_coupon(value="100000")
-    token = csa_quote(catalog, user, coupon)
     original = ShippingAddress.objects.get(user=user)
-    version_before = shipping_address_version(
-        original, recipient_name=user.name, phone_number=user.login_phone_number
-    )
     address_before = original.address
     new_address = {
         "province_code": original.province_code,
         "ward_code": original.ward_code,
         "address": "New canonical address",
     }
-    before = financial_history()
 
-    def confirm():
-        try:
-            item = confirm_csa_payment_quote(quote_token=token, user=user)
-        except PaymentQuoteIdentityMismatch as error:
-            return {"outcome": error.code}
-        return {"outcome": "committed", "id": item.pk, "history": financial_history()}
+    def purchase():
+        item = create_csa_purchase_request(
+            package_id=package.pk,
+            price_option_id=option.pk,
+            coupon_code=coupon.code,
+            user=user,
+        )
+        return {"id": item.pk, "history": financial_history()}
 
     results = run_ordered_user_race(
         winner=winner,
         operations={
             "address": lambda: save_shipping_address(user=user, data=new_address).pk,
-            "confirm": confirm,
+            "purchase": purchase,
         },
     )
-    current = ShippingAddress.objects.get(user=user)
-    assert current.address == new_address["address"]
-    assert (
-        shipping_address_version(
-            current, recipient_name=user.name, phone_number=user.login_phone_number
-        )
-        != version_before
+    assert ShippingAddress.objects.get(user=user).address == new_address["address"]
+    item = CSAPurchaseRequest.objects.get(pk=results["purchase"]["id"])
+    # The request snapshots whichever address held the User lock first.
+    assert item.address_snapshot == (
+        address_before if winner == "purchase" else new_address["address"]
     )
+    assert item.user_id == user.pk and item.status == "pending"
+    assert CSAPurchaseRequest.objects.count() == 1
+    assert CouponUsage.objects.get().purchase_request_id == item.pk
     coupon.refresh_from_db()
-    if winner == "address":
-        assert results["confirm"]["outcome"] == "csa_payment_quote_identity_mismatch"
-        assert financial_history() == before
-        assert coupon.used_count == 0
-        assert not CouponUsage.objects.exists()
-        with pytest.raises(PaymentQuoteIdentityMismatch):
-            confirm_csa_payment_quote(quote_token=token, user=user)
-    else:
-        assert results["confirm"]["outcome"] == "committed"
-        item = CSAPurchaseRequest.objects.get(pk=results["confirm"]["id"])
-        assert item.address_snapshot == address_before
-        assert item.user_id == user.pk and item.status == "payment_confirmed"
-        assert financial_history() == results["confirm"]["history"]
-        replay = confirm_csa_payment_quote(quote_token=token, user=user)
-        assert replay.pk == item.pk
-        assert financial_history() == results["confirm"]["history"]
-        assert CSAPurchaseRequest.objects.count() == CSAPurchasePayment.objects.count() == 1
-        assert CouponUsage.objects.get().purchase_request_id == item.pk
-        assert coupon.used_count == 1
-        assert item.payments.get().status == "reported"
-        assert ShippingAddress.objects.get(pk=current.pk).address == new_address["address"]
+    assert coupon.used_count == 1

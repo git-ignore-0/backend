@@ -40,8 +40,6 @@ from memberships.models import (
 from memberships.purchases import (
     PurchaseAdminWorkflowConflict,
     approve_csa_purchase_request,
-    confirm_csa_payment_quote,
-    create_csa_payment_quote,
     create_csa_purchase_request,
     mark_csa_purchase_request_refunded,
     reject_csa_purchase_request,
@@ -54,6 +52,7 @@ from memberships.services import (
     quota_availability_rows,
 )
 from memberships.views import csa_purchase_admin_queryset
+from tests.csa_purchase_helpers import confirmed_purchase
 from tests.csa_user_helpers import make_csa_user
 
 LIST_URL = "/api/v1/admin/csa-purchase-requests"
@@ -218,17 +217,7 @@ def confirmed_coupon_request(
         "address": "Địa chỉ snapshot",
     }
     user = coupon_snapshot_user(identity)
-    quote_token, _quote = create_csa_payment_quote(
-        package_id=package.pk,
-        price_option_id=option.pk,
-        payment_plan_id=payment_plan.pk if payment_plan is not None else None,
-        coupon_code=coupon.code,
-        user=user,
-    )
-    item = confirm_csa_payment_quote(
-        quote_token=quote_token,
-        user=user,
-    )
+    item = confirmed_purchase(user, package, option, plan=payment_plan, coupon_code=coupon.code)
     return item, coupon
 
 
@@ -479,7 +468,7 @@ def test_admin_csa_mutations_share_actor_lock_before_locking_purchase_request(
 
     from memberships import payments, purchases
     from memberships.models import CSAPurchaseRequest
-    from tests.test_csa_payment_quotes import make_plan
+    from tests.csa_purchase_helpers import make_plan
 
     actor = create_purchase_user()
     if operation in {"confirm_payment", "reject_payment"}:
@@ -674,16 +663,7 @@ def test_existing_full_payment_coupon_request_approves_from_immutable_snapshot(
         "address": "Địa chỉ snapshot",
     }
     user = coupon_snapshot_user(identity)
-    quote_token, _quote = create_csa_payment_quote(
-        package_id=package.pk,
-        price_option_id=option.pk,
-        coupon_code=coupon.code,
-        user=user,
-    )
-    item = confirm_csa_payment_quote(
-        quote_token=quote_token,
-        user=user,
-    )
+    item = confirmed_purchase(user, package, option, coupon_code=coupon.code)
     item.refresh_from_db()
     identity_snapshot = (
         item.name_snapshot,
@@ -1107,16 +1087,7 @@ def test_coupon_snapshot_mismatch_is_rejected_without_partial_approval(
         "address": "Địa chỉ snapshot",
     }
     user = coupon_snapshot_user(identity)
-    quote_token, _quote = create_csa_payment_quote(
-        package_id=package.pk,
-        price_option_id=option.pk,
-        coupon_code=coupon.code,
-        user=user,
-    )
-    item = confirm_csa_payment_quote(
-        quote_token=quote_token,
-        user=user,
-    )
+    item = confirmed_purchase(user, package, option, coupon_code=coupon.code)
     broken = {**item.coupon_snapshot, "discount_amount": "1"}
     type(item).objects.filter(pk=item.pk).update(coupon_snapshot=broken)
 

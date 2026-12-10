@@ -53,6 +53,7 @@ from memberships.coupons import (
 from memberships.csa_payloads import localized_snapshot
 from memberships.expiry import expire_open_csa_purchase_requests_for_user
 from memberships.models import (
+    OPEN_CSA_PURCHASE_REQUEST_STATUSES,
     CSAContract,
     CSACoupon,
     CSAPurchasePayment,
@@ -97,10 +98,6 @@ from memberships.permissions import HasMembershipSelfScopes, MembershipSelfScope
 from memberships.purchases import (
     AuthAccountInactive,
     CSAPurchaseError,
-    PaymentQuoteExpired,
-    PaymentQuoteIdentityMismatch,
-    PaymentQuoteTermsChanged,
-    PaymentQuoteUnavailable,
     PaymentSettingsUnavailable,
     PurchaseAdminNotFound,
     PurchaseAdminWorkflowConflict,
@@ -114,13 +111,11 @@ from memberships.purchases import (
     PurchaseStartDateInvalid,
     PurchaseTermsChanged,
     PurchaseTransitionConflict,
-    _quote_plan_snapshot,
+    _payment_plan_snapshot,
     approve_csa_purchase_request,
-    confirm_csa_payment_quote,
+    cancel_csa_purchase_request,
     confirm_csa_purchase_payment,
-    create_csa_payment_quote,
     create_csa_purchase_request,
-    csa_payment_quote_payload,
     mark_csa_purchase_request_refunded,
     preview_csa_voucher,
     reject_csa_purchase_request,
@@ -138,8 +133,6 @@ from memberships.serializers import (
     AdminPackageQuerySerializer,
     AdminPaymentPlanWriteSerializer,
     AdminProductQuerySerializer,
-    AuthenticatedCSAPaymentQuoteConfirmSerializer,
-    AuthenticatedCSAPaymentQuoteCreateSerializer,
     AuthenticatedCSAPurchaseRequestCreateSerializer,
     CSAContractVerificationSerializer,
     CSAPaymentConfirmSerializer,
@@ -156,6 +149,7 @@ from memberships.serializers import (
     MembershipPaymentSettingsWriteSerializer,
     MembershipRevokeSerializer,
     PackageWriteSerializer,
+    PageQuerySerializer,
     ProductWriteSerializer,
     PublicPackageQuerySerializer,
     QuotaQuerySerializer,
@@ -184,13 +178,12 @@ from memberships.terms import (
 )
 from memberships.throttles import (
     CSAContractVerificationThrottle,
-    CSAPaymentQuoteConfirmThrottle,
-    CSAPaymentQuoteCreateThrottle,
     CSAPurchaseConfirmThrottle,
     CSAPurchaseCreateThrottle,
     CSATrackerCredentialThrottle,
     CSATrackerIPThrottle,
     CSATrackerSessionThrottle,
+    CSAVoucherPreviewThrottle,
 )
 from memberships.tracker import (
     TRACKER_COOKIE_NAME,
@@ -205,6 +198,7 @@ from memberships.tracker import (
     tracker_contract,
     tracker_contract_payload,
     tracker_request_payload,
+    tracker_request_summary,
     tracker_session_ttl,
 )
 
@@ -246,8 +240,6 @@ def csa_purchase_error(error):
         (
             PurchaseConfirmationDenied,
             PurchaseAdminNotFound,
-            PaymentQuoteUnavailable,
-            PaymentQuoteIdentityMismatch,
             CSAPaymentUnavailable,
         ),
     ):
@@ -258,8 +250,6 @@ def csa_purchase_error(error):
             PurchaseAdminWorkflowConflict,
             PurchaseRequestConflict,
             PurchaseRequestExpired,
-            PaymentQuoteExpired,
-            PaymentQuoteTermsChanged,
             PurchaseTermsChanged,
             PurchasePackageUnavailable,
             PurchasePaymentPlanRequired,
@@ -387,9 +377,29 @@ def membership_payment_settings_payload(item=None):
     }
 
 
+def csa_purchase_payment_payload(item: CSAPurchaseRequest):
+    """Where and how to pay, from the bank snapshot stored on the request."""
+    return {
+        "transfer_content": item.transfer_content,
+        "bank_bin": item.bank_bin_snapshot,
+        "bank_name": item.bank_name_snapshot,
+        "account_number": item.account_number_snapshot,
+        "account_name": item.account_name_snapshot,
+        "qr_payload": {
+            **transfer_qr_payload(
+                bank_bin=item.bank_bin_snapshot,
+                account_number=item.account_number_snapshot,
+                account_name=item.account_name_snapshot,
+                amount=initial_payment_amount_snapshot(item) or "",
+                content=item.transfer_content,
+            ),
+            "format": "text",
+            "template": "compact2",
+        },
+    }
+
+
 def csa_purchase_payload(item: CSAPurchaseRequest):
-    amount = str(item.amount_snapshot)
-    initial_amount = initial_payment_amount_snapshot(item)
     data = {
         "id": str(item.pk),
         "request_code": item.request_code,
@@ -404,31 +414,16 @@ def csa_purchase_payload(item: CSAPurchaseRequest):
             "duration_months": item.duration_months_snapshot,
         },
         "payment_plan": payment_plan_snapshot_payload(item),
-        "amount": amount,
-        "initial_payment_amount": initial_amount,
+        "amount": str(item.amount_snapshot),
+        "initial_payment_amount": initial_payment_amount_snapshot(item),
         "currency": item.currency_snapshot,
-        "transfer_content": item.transfer_content,
-        "bank_bin": item.bank_bin_snapshot,
-        "bank_name": item.bank_name_snapshot,
-        "account_number": item.account_number_snapshot,
-        "account_name": item.account_name_snapshot,
         "terms_version": item.terms_version,
         "terms_locale": item.terms_locale,
         "terms_accepted_at": (
             item.terms_accepted_at.isoformat() if item.terms_accepted_at else None
         ),
         "expires_at": item.expires_at.isoformat() if item.expires_at else None,
-        "qr_payload": {
-            **transfer_qr_payload(
-                bank_bin=item.bank_bin_snapshot,
-                account_number=item.account_number_snapshot,
-                account_name=item.account_name_snapshot,
-                amount=initial_amount or "",
-                content=item.transfer_content,
-            ),
-            "format": "text",
-            "template": "compact2",
-        },
+        **csa_purchase_payment_payload(item),
     }
     if item.coupon_snapshot:
         coupon = item.coupon_snapshot
@@ -439,6 +434,34 @@ def csa_purchase_payload(item: CSAPurchaseRequest):
         }
         data["customer_payable_total"] = coupon["customer_payable_total"]
         data["contract_total_before_discount"] = coupon["contract_total_before_discount"]
+    return data
+
+
+def owner_purchase_request_extras(item: CSAPurchaseRequest):
+    """What only the owner sees on a request: its id, the actions open to them, how it ended."""
+    data = {
+        "id": str(item.pk),
+        "allowed_actions": (
+            ["confirm_payment", "cancel"] if item.status == CSAPurchaseRequestStatus.PENDING else []
+        ),
+    }
+    if item.status == CSAPurchaseRequestStatus.EXPIRED:
+        data["expired_reason"] = item.expired_reason
+    return data
+
+
+def owner_purchase_request_summary(item: CSAPurchaseRequest):
+    return {**tracker_request_summary(item), **owner_purchase_request_extras(item)}
+
+
+def owner_purchase_request_payload(item: CSAPurchaseRequest):
+    """The owner's detail: the tracker payload and, while the request is open, how to pay."""
+    data = {
+        **tracker_request_payload(item, owner_lookup=True),
+        **owner_purchase_request_extras(item),
+    }
+    if item.status in OPEN_CSA_PURCHASE_REQUEST_STATUSES:
+        data["payment"] = csa_purchase_payment_payload(item)
     return data
 
 
@@ -1043,9 +1066,23 @@ class PublicCSATermsView(APIView):
         return response
 
 
-class CSAVoucherPreviewView(APIView):
+class CSASelfScopeContractMixin:
+    """Answer a missing Self scope with the authenticated API's scope error."""
+
+    def handle_exception(self, exc):
+        response = super().handle_exception(exc)
+        if isinstance(exc, MembershipSelfScopeDenied):
+            response.data = {"errors": [{"code": "insufficient_scope"}]}
+            response["WWW-Authenticate"] = (
+                'Bearer error="insufficient_scope", scope="profile email"'
+            )
+            return no_store(response)
+        return response
+
+
+class CSAVoucherPreviewView(CSASelfScopeContractMixin, APIView):
     permission_classes = [HasMembershipSelfScopes]
-    throttle_classes = [CSAPaymentQuoteCreateThrottle]
+    throttle_classes = [CSAVoucherPreviewThrottle]
 
     def post(self, request):
         serializer = CSAVoucherPreviewSerializer(data=request.data)
@@ -1060,81 +1097,7 @@ class CSAVoucherPreviewView(APIView):
         return no_store(Response({"data": result}))
 
 
-class CSAPaymentQuoteAPIView(APIView):
-    permission_classes = [HasMembershipSelfScopes]
-
-    def handle_exception(self, exc):
-        response = super().handle_exception(exc)
-        if isinstance(exc, MembershipSelfScopeDenied):
-            response.data = {"errors": [{"code": "insufficient_scope"}]}
-            response["WWW-Authenticate"] = (
-                'Bearer error="insufficient_scope", scope="profile email"'
-            )
-            return no_store(response)
-        return response
-
-
-class PublicCSAPaymentQuoteView(CSAPaymentQuoteAPIView):
-    throttle_classes = [CSAPaymentQuoteCreateThrottle]
-
-    def post(self, request):
-        user = request.user
-        serializer = AuthenticatedCSAPaymentQuoteCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return csa_purchase_validation_error(
-                code=(
-                    "csa_purchase_terms_required"
-                    if "terms_accepted" in serializer.errors
-                    else "invalid_csa_purchase_request"
-                ),
-                fields=serializer.errors,
-            )
-        data = serializer.validated_data
-        try:
-            quote_token, quote = create_csa_payment_quote(
-                package_id=data["package_id"],
-                price_option_id=data["price_option_id"],
-                payment_plan_id=data.get("payment_plan_id"),
-                coupon_code=data.get("coupon_code"),
-                terms_locale=data["terms_locale"],
-                terms_version=data.get("terms_version"),
-                terms_hash=data.get("terms_hash"),
-                user=user,
-            )
-        except (CSAPurchaseError, CouponError) as error:
-            return csa_purchase_error(error)
-        return no_store(Response({"data": csa_payment_quote_payload(quote_token, quote)}))
-
-
-class PublicCSAPaymentQuoteConfirmView(CSAPaymentQuoteAPIView):
-    throttle_classes = [CSAPaymentQuoteConfirmThrottle]
-
-    def post(self, request):
-        user = request.user
-        serializer = AuthenticatedCSAPaymentQuoteConfirmSerializer(data=request.data)
-        if not serializer.is_valid():
-            return csa_purchase_validation_error(
-                code="invalid_csa_purchase_confirmation",
-                fields=serializer.errors,
-            )
-        try:
-            item = confirm_csa_payment_quote(
-                quote_token=serializer.validated_data["quote_token"],
-                user=user,
-            )
-        except (CSAPurchaseError, CouponError) as error:
-            return csa_purchase_error(error)
-        data = csa_purchase_payload(item)
-        data["recipient_phone"] = item.phone_e164
-        return no_store(
-            Response(
-                {"data": data},
-                status=status.HTTP_200_OK,
-            )
-        )
-
-
-class PublicCSAPurchaseRequestCreateView(APIView):
+class PublicCSAPurchaseRequestCreateView(CSASelfScopeContractMixin, APIView):
     permission_classes = [HasMembershipSelfScopes]
     throttle_classes = [CSAPurchaseCreateThrottle]
 
@@ -1155,6 +1118,7 @@ class PublicCSAPurchaseRequestCreateView(APIView):
             "package_id": data["package_id"],
             "price_option_id": data["price_option_id"],
             "payment_plan_id": data.get("payment_plan_id"),
+            "coupon_code": data.get("coupon_code"),
             "zalo_whatsapp": data.get("zalo_whatsapp"),
             "terms_locale": data["terms_locale"],
             "terms_version": data["terms_version"],
@@ -1164,7 +1128,7 @@ class PublicCSAPurchaseRequestCreateView(APIView):
         }
         try:
             item = create_csa_purchase_request(user=user, **purchase_data)
-        except CSAPurchaseError as error:
+        except (CSAPurchaseError, CouponError) as error:
             return csa_purchase_error(error)
         return no_store(
             Response(
@@ -1174,7 +1138,7 @@ class PublicCSAPurchaseRequestCreateView(APIView):
         )
 
 
-class PublicCSAPurchasePaymentConfirmView(APIView):
+class PublicCSAPurchasePaymentConfirmView(CSASelfScopeContractMixin, APIView):
     permission_classes = [HasMembershipSelfScopes]
     throttle_classes = [CSAPurchaseConfirmThrottle]
 
@@ -1196,7 +1160,7 @@ class PublicCSAPurchasePaymentConfirmView(APIView):
         return no_store(Response({"data": csa_purchase_payload(item)}))
 
 
-class SelfCSAPurchaseRequestView(APIView):
+class SelfCSAPurchaseRequestView(CSASelfScopeContractMixin, APIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request, request_code):
@@ -1211,7 +1175,36 @@ class SelfCSAPurchaseRequestView(APIView):
                     status=status.HTTP_404_NOT_FOUND,
                 )
             )
-        return no_store(Response({"data": tracker_request_payload(item, owner_lookup=True)}))
+        return no_store(Response({"data": owner_purchase_request_payload(item)}))
+
+
+class SelfCSAPurchaseRequestListView(CSASelfScopeContractMixin, APIView):
+    permission_classes = [HasMembershipSelfScopes]
+
+    def get(self, request):
+        query = PageQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        expire_open_csa_purchase_requests_for_user(user_id=request.user.pk)
+        items, meta = paginate(
+            CSAPurchaseRequest.objects.filter(user=request.user), query.validated_data["page"]
+        )
+        return no_store(
+            Response(
+                {"data": [owner_purchase_request_summary(item) for item in items], "meta": meta}
+            )
+        )
+
+
+class SelfCSAPurchaseRequestCancelView(CSASelfScopeContractMixin, APIView):
+    permission_classes = [HasMembershipSelfScopes]
+    throttle_classes = [CSAPurchaseConfirmThrottle]
+
+    def post(self, request, request_code):
+        try:
+            item = cancel_csa_purchase_request(request_code=request_code, user=request.user)
+        except CSAPurchaseError as error:
+            return csa_purchase_error(error)
+        return no_store(Response({"data": owner_purchase_request_summary(item)}))
 
 
 class PublicCSAContractTrackerLookupView(APIView):
@@ -2003,7 +1996,7 @@ class AdminCouponPreviewView(APIView):
             option = plan.price_option
             if not plan.is_active or not option.is_active or not option.package.is_active:
                 raise CouponError("coupon_not_applicable")
-            plan_data = _quote_plan_snapshot(option=option, payment_plan_id=plan.pk)
+            plan_data = _payment_plan_snapshot(option=option, payment_plan_id=plan.pk)
             snapshot = coupon_quote_snapshot(
                 coupon=coupon,
                 package_id=option.package_id,

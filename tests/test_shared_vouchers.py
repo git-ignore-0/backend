@@ -61,10 +61,10 @@ def test_store_only_rejects_csa_specific_conditions_in_model(voucher):
 
 
 def test_csa_guest_cannot_request_coupon(db):
-    from memberships.purchases import AuthAccountInactive, create_csa_payment_quote
+    from memberships.purchases import AuthAccountInactive, create_csa_purchase_request
 
     with pytest.raises(AuthAccountInactive):
-        create_csa_payment_quote(package_id=None, price_option_id=None, coupon_code="ANY")
+        create_csa_purchase_request(package_id=None, price_option_id=None, coupon_code="ANY")
 
 
 @pytest.mark.parametrize("scope", ["csa", "store", "both"])

@@ -12,18 +12,13 @@ class CSAPurchaseCreateThrottle(UserRateThrottle):
     rate = "5/minute"
 
 
-class CSAPurchaseConfirmThrottle(UserRateThrottle):
-    scope = "csa_purchase_confirm"
-    rate = "20/minute"
-
-
-class CSAPaymentQuoteCreateThrottle(UserRateThrottle):
-    scope = "csa_payment_quote_create"
+class CSAVoucherPreviewThrottle(UserRateThrottle):
+    scope = "csa_voucher_preview"
     rate = "10/minute"
 
 
-class CSAPaymentQuoteConfirmThrottle(UserRateThrottle):
-    scope = "csa_payment_quote_confirm"
+class CSAPurchaseConfirmThrottle(UserRateThrottle):
+    scope = "csa_purchase_confirm"
     rate = "20/minute"
 
 

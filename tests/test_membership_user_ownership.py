@@ -90,41 +90,6 @@ def test_assignment_preserves_canonical_identity_and_protects_owner(
 
 
 @pytest.mark.django_db
-def test_quote_cannot_create_request_when_deadline_passes_during_resource_wait(
-    active_user, monkeypatch, manual_payment_settings
-):
-    from datetime import timedelta
-
-    from django.utils import timezone
-
-    import memberships.purchases as purchases
-    from memberships.models import CSAPurchaseRequest
-    from tests.csa_helpers import prepare_csa_user
-
-    prepare_csa_user(active_user)
-    manual_payment_settings.direct_transfer_enabled = True
-    manual_payment_settings.save(update_fields=["direct_transfer_enabled"])
-    package, _, option = create_package()
-    current = timezone.now()
-    clock = [current]
-    monkeypatch.setattr(purchases.timezone, "now", lambda: clock[0])
-    token, _ = purchases.create_csa_payment_quote(
-        user=active_user, package_id=package.pk, price_option_id=option.pk
-    )
-    original = purchases._purchase_identity_from_locked_user
-
-    def identity_after_wait(*args, **kwargs):
-        identity = original(*args, **kwargs)
-        clock[0] = current + purchases.PAYMENT_QUOTE_TTL + timedelta(seconds=1)
-        return identity
-
-    monkeypatch.setattr(purchases, "_purchase_identity_from_locked_user", identity_after_wait)
-    with pytest.raises(purchases.PaymentQuoteExpired):
-        purchases.confirm_csa_payment_quote(user=active_user, quote_token=token)
-    assert not CSAPurchaseRequest.objects.exists()
-
-
-@pytest.mark.django_db
 def test_assignment_without_owner_fails_closed(active_user):
     package, _, option = create_package()
     with pytest.raises(MembershipUserRequired):

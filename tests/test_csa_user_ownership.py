@@ -1,14 +1,9 @@
 """CSA mutations bind to authenticated User ownership after U03."""
 
-import hashlib
-import hmac
-import json
 from datetime import timedelta
 
 import pytest
-from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
-from django.core import signing
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -23,20 +18,17 @@ from memberships.models import (
 )
 from memberships.purchases import (
     AuthAccountInactive,
-    PaymentQuoteUnavailable,
-    _load_payment_quote,
-    _quote_token,
-    confirm_csa_payment_quote,
     confirm_csa_purchase_payment,
-    create_csa_payment_quote,
     create_csa_purchase_request,
     update_membership_payment_settings,
 )
 from memberships.serializers import MembershipAssignSerializer
+from memberships.terms import get_current_csa_terms
+from tests.csa_helpers import ensure_published_csa_terms
 
-QUOTE_URLS = [
-    "/api/v1/public/csa-payment-quotes",
-    "/api/v1/public/csa-purchase-requests/confirm-transfer",
+PURCHASE_URLS = [
+    "/api/v1/public/csa-purchase-requests",
+    "/api/v1/public/csa-purchase-requests/00000000-0000-0000-0000-000000000001/confirm-payment",
 ]
 
 
@@ -48,7 +40,7 @@ def purchase_mutation_counts():
 
 
 @pytest.fixture
-def valid_user_quote(active_user, default_supported_shipping_area, monkeypatch):
+def valid_user_catalog(active_user, default_supported_shipping_area, monkeypatch):
     active_user.login_phone_number = "0912345678"
     active_user.save(update_fields=["login_phone_number"])
     ShippingAddress.objects.create(
@@ -63,28 +55,21 @@ def valid_user_quote(active_user, default_supported_shipping_area, monkeypatch):
         account_name="NATURAL FARMING VIETNAM",
         direct_transfer_enabled=True,
     )
-    package = MembershipPackage.objects.create(name="Legacy quote package")
+    package = MembershipPackage.objects.create(name="Ownership package")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
-    return create_csa_payment_quote(
-        user=active_user,
-        package_id=package.pk,
-        price_option_id=option.pk,
-    )
+    ensure_published_csa_terms()
+    return package, option
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("user", [None, AnonymousUser()])
-@pytest.mark.parametrize("operation", ["direct", "quote", "confirm_quote", "confirm_payment"])
+@pytest.mark.parametrize("operation", ["direct", "confirm_payment"])
 def test_purchase_services_require_authenticated_identity_before_any_lookup(user, operation):
     with pytest.raises(AuthAccountInactive):
         if operation == "direct":
             create_csa_purchase_request(user=user, package_id=None, price_option_id=None)
-        elif operation == "quote":
-            create_csa_payment_quote(user=user, package_id=None, price_option_id=None)
-        elif operation == "confirm_quote":
-            confirm_csa_payment_quote(user=user, quote_token="invalid")
         else:
             confirm_csa_purchase_payment(user=user, request_id=None)
 
@@ -93,8 +78,6 @@ def test_purchase_services_require_authenticated_identity_before_any_lookup(user
 @pytest.mark.parametrize(
     "url",
     [
-        "/api/v1/public/csa-payment-quotes",
-        "/api/v1/public/csa-purchase-requests/confirm-transfer",
         "/api/v1/public/csa-purchase-requests",
         "/api/v1/public/csa-purchase-requests/00000000-0000-0000-0000-000000000001/confirm-payment",
     ],
@@ -112,63 +95,9 @@ def test_assignment_rejects_obsolete_customer_identity():
 
 
 @pytest.mark.django_db
-def test_old_signed_guest_quote_is_rejected_even_for_authenticated_user(
-    active_user, access_token, valid_user_quote
-):
-    user_token, user_quote = valid_user_quote
-    now = timezone.now()
-    # The pre-U03 validator differs only in accepting kind=guest + a 64-char
-    # fingerprint. Use real catalog, bank, terms, nonce and deadline snapshots;
-    # the baseline guest fingerprint algorithm hashes these same contact fields.
-    assert _load_payment_quote(quote_token=user_token, now=now) == user_quote
-    legacy_identity = {
-        "name": active_user.name,
-        "phone": "+84912345678",
-        "province_code": "66",
-        "ward_code": "22015",
-        "address": "Số 12, ngõ 5",
-    }
-    canonical = json.dumps(
-        legacy_identity, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
-    fingerprint = hmac.new(
-        settings.SECRET_KEY.encode("utf-8"), canonical, hashlib.sha256
-    ).hexdigest()
-    assert fingerprint == user_quote["subject"]["fingerprint"]
-    quote = {
-        **user_quote,
-        "subject": {"kind": "guest", "fingerprint": fingerprint},
-    }
-    token = signing.dumps(quote, salt="memberships.csa-payment-quote.v1", compress=True)
-    assert (
-        signing.loads(token, salt="memberships.csa-payment-quote.v1", max_age=timedelta(minutes=5))
-        == quote
-    )
-    # Holding every other field fixed proves the retired subject is the rejection,
-    # rather than an empty or malformed selection/payment/terms snapshot.
-    assert (
-        _load_payment_quote(
-            quote_token=_quote_token({**quote, "subject": user_quote["subject"]}), now=now
-        )
-        == user_quote
-    )
-    before = purchase_mutation_counts()
-    with pytest.raises(PaymentQuoteUnavailable):
-        _load_payment_quote(quote_token=token, now=now)
-    with pytest.raises(PaymentQuoteUnavailable):
-        confirm_csa_payment_quote(user=active_user, quote_token=token)
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    response = client.post(QUOTE_URLS[1], {"quote_token": token}, format="json")
-    assert response.status_code == 404
-    assert response.json() == {"errors": [{"code": "csa_payment_quote_unavailable"}]}
-    assert purchase_mutation_counts() == before
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("scope", ["profile", "email", ""])
-@pytest.mark.parametrize("url", QUOTE_URLS)
-def test_quote_scope_errors_preserve_authenticated_api_contract(access_token, scope, url):
+@pytest.mark.parametrize("url", PURCHASE_URLS)
+def test_purchase_scope_errors_preserve_authenticated_api_contract(access_token, scope, url):
     access_token.scope = scope
     access_token.save(update_fields=["scope"])
     client = APIClient()
@@ -187,8 +116,8 @@ def test_quote_scope_errors_preserve_authenticated_api_contract(access_token, sc
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("credential", ["anonymous", "invalid", "revoked", "expired"])
-@pytest.mark.parametrize("url", QUOTE_URLS)
-def test_quote_invalid_credentials_cannot_mutate(access_token, credential, url):
+@pytest.mark.parametrize("url", PURCHASE_URLS)
+def test_purchase_invalid_credentials_cannot_mutate(access_token, credential, url):
     client = APIClient()
     if credential != "anonymous":
         token = access_token.token
@@ -209,39 +138,39 @@ def test_quote_invalid_credentials_cannot_mutate(access_token, credential, url):
 
 
 @pytest.mark.django_db
-def test_both_self_scopes_keep_successful_quote_and_confirmation_contract(
-    access_token, valid_user_quote
+def test_both_self_scopes_keep_successful_create_and_confirmation_contract(
+    access_token, valid_user_catalog
 ):
-    _, quote = valid_user_quote
+    package, option = valid_user_catalog
+    terms = get_current_csa_terms("vi")
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
     before = purchase_mutation_counts()
-    response = client.post(
-        QUOTE_URLS[0],
+    created = client.post(
+        PURCHASE_URLS[0],
         {
-            "package_id": quote["selection"]["package_id"],
-            "price_option_id": quote["selection"]["price_option_id"],
+            "package_id": str(package.pk),
+            "price_option_id": str(option.pk),
             "terms_accepted": True,
-            "terms_locale": quote["terms"]["locale"],
-            "terms_version": quote["terms"]["version"],
-            "terms_hash": quote["terms"]["hash"],
+            "terms_locale": terms["locale"],
+            "terms_version": terms["version"],
+            "terms_hash": terms["hash"],
         },
         format="json",
     )
-    assert response.status_code == 200
-    assert response["Cache-Control"] == "private, no-store"
-    assert "WWW-Authenticate" not in response
-    data = response.json()["data"]
-    assert data["payment"]["amount"] == quote["selection"]["plan"]["total_amount"]
-    assert data["terms"] == quote["terms"]
-    assert purchase_mutation_counts() == before
-    confirmed = client.post(QUOTE_URLS[1], {"quote_token": data["quote_token"]}, format="json")
-    assert confirmed.status_code == 200
+    assert created.status_code == 201, created.json()
+    assert created["Cache-Control"] == "private, no-store"
+    assert "WWW-Authenticate" not in created
+    purchase = CSAPurchaseRequest.objects.get(user=access_token.user)
+    assert created.json()["data"]["id"] == str(purchase.pk)
+    assert purchase_mutation_counts() == (before[0] + 1, before[1], before[2], before[3])
+    confirmed = client.post(
+        f"/api/v1/public/csa-purchase-requests/{purchase.pk}/confirm-payment", {}, format="json"
+    )
+    assert confirmed.status_code == 200, confirmed.json()
     assert confirmed["Cache-Control"] == "private, no-store"
     assert "WWW-Authenticate" not in confirmed
-    purchase = CSAPurchaseRequest.objects.get(user=access_token.user)
     assert confirmed.json()["data"]["id"] == str(purchase.pk)
-    assert confirmed.json()["data"]["recipient_phone"] == "+84912345678"
     assert purchase_mutation_counts() == (before[0] + 1, before[1] + 1, before[2], before[3])
 
 
@@ -250,8 +179,6 @@ def test_both_self_scopes_keep_successful_quote_and_confirmation_contract(
 @pytest.mark.parametrize(
     "url",
     [
-        "/api/v1/public/csa-payment-quotes",
-        "/api/v1/public/csa-purchase-requests/confirm-transfer",
         "/api/v1/public/csa-purchase-requests",
         "/api/v1/public/csa-purchase-requests/00000000-0000-0000-0000-000000000001/confirm-payment",
         "/api/v1/csa-voucher-preview",

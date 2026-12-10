@@ -197,30 +197,11 @@ class CSAVoucherPreviewSerializer(StrictSerializer):
     coupon_code = serializers.CharField(max_length=128, trim_whitespace=True)
 
 
-class AuthenticatedCSAPaymentQuoteCreateSerializer(StrictSerializer):
-    package_id = serializers.UUIDField()
-    price_option_id = serializers.UUIDField()
-    payment_plan_id = serializers.UUIDField(required=False)
-    coupon_code = serializers.CharField(
-        required=False, max_length=128, trim_whitespace=True, allow_blank=True
-    )
-    terms_accepted = TermsAcceptedField()
-    terms_locale = serializers.ChoiceField(
-        choices=MembershipContentLocale.choices,
-        default=MembershipContentLocale.VI,
-    )
-    terms_version = serializers.CharField(max_length=64)
-    terms_hash = serializers.RegexField(r"^[0-9a-f]{64}$")
-
-
-class AuthenticatedCSAPaymentQuoteConfirmSerializer(StrictSerializer):
-    quote_token = serializers.CharField(max_length=20000, trim_whitespace=True)
-
-
 class AuthenticatedCSAPurchaseRequestCreateSerializer(StrictSerializer):
     package_id = serializers.UUIDField()
     price_option_id = serializers.UUIDField()
     payment_plan_id = serializers.UUIDField(required=False)
+    coupon_code = serializers.CharField(required=False, max_length=128, trim_whitespace=True)
     zalo_whatsapp = serializers.CharField(
         max_length=64, allow_blank=True, allow_null=True, required=False, trim_whitespace=True
     )

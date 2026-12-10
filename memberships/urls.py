@@ -107,10 +107,11 @@ urlpatterns = [
     path("public/membership-packages", views.PublicPackageListView.as_view()),
     path("public/csa-terms", views.PublicCSATermsView.as_view()),
     path("csa-voucher-preview", views.CSAVoucherPreviewView.as_view()),
+    path("csa-purchase-requests", views.SelfCSAPurchaseRequestListView.as_view()),
     path("csa-purchase-requests/<str:request_code>", views.SelfCSAPurchaseRequestView.as_view()),
     path(
-        "public/csa-payment-quotes",
-        views.PublicCSAPaymentQuoteView.as_view(),
+        "csa-purchase-requests/<str:request_code>/cancel",
+        views.SelfCSAPurchaseRequestCancelView.as_view(),
     ),
     path(
         "public/csa-purchase-requests",
@@ -119,10 +120,6 @@ urlpatterns = [
     path(
         "public/csa-purchase-requests/<uuid:request_id>/confirm-payment",
         views.PublicCSAPurchasePaymentConfirmView.as_view(),
-    ),
-    path(
-        "public/csa-purchase-requests/confirm-transfer",
-        views.PublicCSAPaymentQuoteConfirmView.as_view(),
     ),
     path(
         "public/csa-contract-tracker/lookup",

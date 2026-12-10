@@ -6,6 +6,8 @@ from django.utils import timezone
 
 from identity.models import AuditLog
 from memberships.models import (
+    CSA_PURCHASE_CUSTOMER_CANCELLED,
+    CSA_PURCHASE_EXPIRY_ELAPSED,
     OPEN_CSA_PURCHASE_REQUEST_STATUSES,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
@@ -17,7 +19,7 @@ MIN_EXPIRY_SECONDS = 5 * 60
 MAX_EXPIRY_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_BATCH_SIZE = 100
 MAX_BATCH_SIZE = 1000
-EXPIRED_REASON = "request_expiry_elapsed"
+EXPIRED_REASON = CSA_PURCHASE_EXPIRY_ELAPSED
 
 
 def purchase_request_expiry_seconds() -> int:
@@ -31,16 +33,11 @@ def purchase_request_expires_at(*, now=None):
     return (now or timezone.now()) + timedelta(seconds=purchase_request_expiry_seconds())
 
 
-def _expire_locked_request(item: CSAPurchaseRequest, *, now) -> bool:
-    if (
-        item.status not in OPEN_CSA_PURCHASE_REQUEST_STATUSES
-        or item.expires_at is None
-        or item.expires_at > now
-    ):
-        return False
+def _close_locked_request(item: CSAPurchaseRequest, *, now, reason, outcome, actor=None) -> None:
+    """Close an open request as `expired`, free its slot and release its voucher."""
     item.status = CSAPurchaseRequestStatus.EXPIRED
     item.expired_at = now
-    item.expired_reason = EXPIRED_REASON
+    item.expired_reason = reason
     item.membership = None
     item.approved_at = None
     item.approved_by = None
@@ -61,20 +58,36 @@ def _expire_locked_request(item: CSAPurchaseRequest, *, now) -> bool:
             "updated_at",
         ]
     )
-    release_coupon(purchase_request=item, reason="expired")
+    release_coupon(purchase_request=item, reason=outcome)
     AuditLog.objects.create(
-        user=None,
-        action="csa_purchase_request.expired",
+        user=actor,
+        action=f"csa_purchase_request.{outcome}",
         context={
             "request_id": str(item.pk),
             "expired_at": item.expired_at.isoformat(),
             "expired_reason": item.expired_reason,
         },
     )
+
+
+def _expire_locked_request(item: CSAPurchaseRequest, *, now) -> bool:
+    if (
+        item.status not in OPEN_CSA_PURCHASE_REQUEST_STATUSES
+        or item.expires_at is None
+        or item.expires_at > now
+    ):
+        return False
+    _close_locked_request(item, now=now, reason=EXPIRED_REASON, outcome="expired")
     return True
 
 
-@transaction.atomic
+def cancel_locked_request(item: CSAPurchaseRequest, *, now, actor) -> None:
+    """The customer gives up a request that has not reported a payment yet."""
+    _close_locked_request(
+        item, now=now, reason=CSA_PURCHASE_CUSTOMER_CANCELLED, outcome="cancelled", actor=actor
+    )
+
+
 def expire_csa_purchase_request_if_due(*, request_id, now=None) -> bool:
     now = now or timezone.now()
     item = CSAPurchaseRequest.objects.select_for_update().filter(pk=request_id).first()

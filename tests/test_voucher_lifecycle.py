@@ -12,12 +12,8 @@ from commerce.store_orders import cancel_store_order, create_store_checkout
 from identity.models import AccountStatus, User
 from memberships.coupons import CouponError
 from memberships.models import CouponUsage, CSACoupon, CSAPurchaseRequest
-from memberships.purchases import (
-    confirm_csa_payment_quote,
-    create_csa_payment_quote,
-)
-from tests.csa_helpers import ensure_published_csa_terms
-from tests.test_csa_payment_quotes import catalog as catalog
+from tests.csa_purchase_helpers import catalog as catalog
+from tests.csa_purchase_helpers import open_purchase
 from tests.test_farm_lifecycle_locking import second_product_at_same_farm
 from tests.test_store_orders import PROVINCE, WARD
 from tests.test_store_orders import (
@@ -86,12 +82,9 @@ def checkout_body(quote):
     }
 
 
-def csa_quote(catalog, user, voucher):
-    ensure_published_csa_terms()
+def open_csa_purchase(catalog, user, voucher):
     package, option = catalog
-    return create_csa_payment_quote(
-        package_id=package.pk, price_option_id=option.pk, user=user, coupon_code=voucher.code
-    )[0]
+    return open_purchase(user, package, option, coupon_code=voucher.code)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -114,14 +107,14 @@ def test_mysql_last_voucher_use_across_csa_requests(context, catalog, active_use
         ward_code="22015",
         address="Second address",
     )
-    operations = [(user, csa_quote(catalog, user, voucher)) for user in (active_user, second)]
+    operations = [(user, catalog) for user in (active_user, second)]
     barrier = Barrier(2)
 
     def attempt(operation):
         close_old_connections()
         try:
             barrier.wait(timeout=10)
-            confirm_csa_payment_quote(quote_token=operation[1], user=operation[0])
+            open_csa_purchase(operation[1], operation[0], voucher)
             return "ok"
         except CouponError as error:
             return error.code
@@ -187,95 +180,16 @@ def test_store_checkout_locks_products_before_identity_and_identity_before_addre
     assert locked.index(Product) < locked.index(User) < locked.index(ShippingAddress)
 
 
-def test_csa_confirm_replay_locks_original_user_before_nonce_lookup(
-    context, catalog, active_user, monkeypatch
-):
-    from django.db.models.query import QuerySet
-
-    token = csa_quote(catalog, active_user, context[1])
-    winner = confirm_csa_payment_quote(quote_token=token, user=active_user)
-    saved_request = CSAPurchaseRequest.objects.filter(pk=winner.pk).values().get()
-    saved_payments = list(winner.payments.order_by("pk").values())
-    saved_usage = list(CouponUsage.objects.order_by("pk").values())
-    first = QuerySet.first
-    locked = []
-
-    def observe_replay_locks(queryset):
-        result = first(queryset)
-        if queryset.query.select_for_update and queryset.model in {User, CSAPurchaseRequest}:
-            locked.append((queryset.model, result.pk if result else None))
-        return result
-
-    # Observe real reads: U03 locks the User before checking the winning nonce.
-    # This asserts requested ordering, not SQLite row-lock behavior.
-    monkeypatch.setattr(QuerySet, "first", observe_replay_locks)
-    replay = confirm_csa_payment_quote(quote_token=token, user=active_user)
-    assert locked == [(User, active_user.pk), (CSAPurchaseRequest, winner.pk)]
-    assert replay.pk == winner.pk
-    assert CSAPurchaseRequest.objects.filter(pk=winner.pk).values().get() == saved_request
-    assert list(winner.payments.order_by("pk").values()) == saved_payments
-    assert list(CouponUsage.objects.order_by("pk").values()) == saved_usage
-    assert CSAPurchaseRequest.objects.count() == CouponUsage.objects.count() == 1
-    context[1].refresh_from_db()
-    assert context[1].used_count == 1
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
-def test_mysql_same_csa_quote_concurrent_confirms_replay_once(
-    context, catalog, active_user, monkeypatch
-):
-    from django.db.models.query import QuerySet
-
-    token = csa_quote(catalog, active_user, context[1])
-    barrier = Barrier(2)
-    state = local()
-    first = QuerySet.first
-
-    def synchronize_before_owner_lock(queryset):
-        if (
-            queryset.model is User
-            and queryset.query.select_for_update
-            and not getattr(state, "owner_lock_attempted", False)
-        ):
-            state.owner_lock_attempted = True
-            # Neither thread owns the User mutex while waiting at the barrier.
-            # The native SELECT FOR UPDATE below serializes the nonce lookup.
-            barrier.wait(timeout=10)
-        return first(queryset)
-
-    monkeypatch.setattr(QuerySet, "first", synchronize_before_owner_lock)
-
-    def confirm(_):
-        close_old_connections()
-        try:
-            item = confirm_csa_payment_quote(quote_token=token, user=active_user)
-            assert state.owner_lock_attempted
-            return item.pk
-        finally:
-            close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        ids = list(pool.map(confirm, range(2)))
-    assert len(set(ids)) == 1
-    assert CSAPurchaseRequest.objects.count() == CouponUsage.objects.count() == 1
-    context[1].refresh_from_db()
-    assert context[1].used_count == 1
-
-
 def test_csa_confirm_locks_expiring_and_new_vouchers_in_uuid_order(
     context, catalog, active_user, monkeypatch
 ):
     from django.db.models.query import QuerySet
 
     low, high = ordered_coupon_pair()
-    old = confirm_csa_payment_quote(
-        quote_token=csa_quote(catalog, active_user, high), user=active_user
-    )
+    old = open_csa_purchase(catalog, active_user, high)
     CSAPurchaseRequest.objects.filter(pk=old.pk).update(
         expires_at=timezone.now() - timedelta(seconds=1)
     )
-    token = csa_quote(catalog, active_user, low)
     locked = []
     fetch = QuerySet._fetch_all
 
@@ -285,7 +199,7 @@ def test_csa_confirm_locks_expiring_and_new_vouchers_in_uuid_order(
             locked.extend(row.pk for row in queryset._result_cache)
 
     monkeypatch.setattr(QuerySet, "_fetch_all", observe_locks)
-    item = confirm_csa_payment_quote(quote_token=token, user=active_user)
+    item = open_csa_purchase(catalog, active_user, low)
     # This verifies requested lock order, not actual SQLite row locking.
     assert list(dict.fromkeys(locked)) == [low.pk, high.pk]
     assert item.coupon_id == low.pk
@@ -308,9 +222,7 @@ def test_csa_bulk_expiry_locks_vouchers_in_uuid_order(
     )
 
     low, high = ordered_coupon_pair()
-    first = confirm_csa_payment_quote(
-        quote_token=csa_quote(catalog, active_user, high), user=active_user
-    )
+    first = open_csa_purchase(catalog, active_user, high)
     second_user = User.objects.create_user(
         email="second-voucher-holder@example.com",
         login_phone_number="0987654321",
@@ -325,9 +237,7 @@ def test_csa_bulk_expiry_locks_vouchers_in_uuid_order(
         ward_code="22015",
         address="Second address",
     )
-    second = confirm_csa_payment_quote(
-        quote_token=csa_quote(catalog, second_user, low), user=second_user
-    )
+    second = open_csa_purchase(catalog, second_user, low)
     now = timezone.now()
     CSAPurchaseRequest.objects.filter(pk=first.pk).update(expires_at=now - timedelta(seconds=2))
     CSAPurchaseRequest.objects.filter(pk=second.pk).update(expires_at=now - timedelta(seconds=1))
@@ -397,27 +307,23 @@ def test_mysql_concurrent_csa_confirms_swap_vouchers_while_expiring_old_requests
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
     second_catalog = (package, option)
-    first_old = confirm_csa_payment_quote(
-        quote_token=csa_quote(catalog, active_user, high), user=active_user
-    )
-    second_old = confirm_csa_payment_quote(
-        quote_token=csa_quote(second_catalog, second, low), user=second
-    )
+    first_old = open_csa_purchase(catalog, active_user, high)
+    second_old = open_csa_purchase(second_catalog, second, low)
     CSAPurchaseRequest.objects.filter(pk__in=[first_old.pk, second_old.pk]).update(
         expires_at=timezone.now() - timedelta(seconds=1)
     )
     operations = [
-        (active_user, csa_quote(catalog, active_user, low)),
-        (second, csa_quote(second_catalog, second, high)),
+        (active_user, catalog, low),
+        (second, second_catalog, high),
     ]
     barrier = Barrier(2)
 
     def confirm(operation):
         close_old_connections()
         try:
-            user, token = operation
+            user, user_catalog, voucher = operation
             barrier.wait(timeout=10)
-            item = confirm_csa_payment_quote(quote_token=token, user=user)
+            item = open_csa_purchase(user_catalog, user, voucher)
             return item.pk
         finally:
             close_old_connections()
