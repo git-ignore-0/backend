@@ -987,3 +987,29 @@ def test_user_note_is_unavailable_to_unauthorized_detail(client):
     response = client.get(f"{USERS}/{user.pk}")
     assert response.status_code in {401, 403}
     assert b"Private administrative information" not in response.content
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ({}, ["Binh", "Cuc", "An"]),
+        ({"sort": "created_asc"}, ["An", "Cuc", "Binh"]),
+        ({"sort": "name_asc"}, ["An", "Binh", "Cuc"]),
+        ({"sort": "name_desc", "include_csa": "true"}, ["Cuc", "Binh", "An"]),
+    ],
+)
+def test_admin_users_sort_before_pagination(cms, query, expected):
+    now = timezone.now()
+    for name, joined_days_ago in (("An", 3), ("Binh", 1), ("Cuc", 2)):
+        User.objects.create_user(
+            f"{name.lower()}@example.com",
+            name=name,
+            date_joined=now - timezone.timedelta(days=joined_days_ago),
+        )
+    response = cms.get(USERS, {"search": "@example.com", **query})
+    assert response.status_code == 200, response.json()
+    assert [row["name"] for row in response.json()["data"] if row["name"] in expected] == expected
+
+
+def test_admin_users_reject_unknown_sort(cms):
+    assert cms.get(USERS, {"sort": "email_asc"}).status_code == 400

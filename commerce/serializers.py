@@ -19,6 +19,7 @@ from commerce.models import (
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
+from config.sorting import sort_choices
 from members.administrative_units import province_exists, ward_choices
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
@@ -27,6 +28,18 @@ MAX_POSITIVE_INTEGER = 2_147_483_647
 MAX_POSITIVE_BIG_INTEGER = 9_223_372_036_854_775_807
 # Product list filters for the Admin order form: sellable now, or also discontinued.
 ADMIN_ORDER_KINDS = ("new", "historical")
+# Public column name -> field. "created" is when the order was placed, which Admins may backdate.
+ADMIN_STORE_ORDER_SORT_COLUMNS = {
+    "created": "placed_at",
+    "delivery_date": "delivery_date",
+    "total": "total_vnd",
+}
+# "name" is an annotation the product list adds in the requested language.
+ADMIN_PRODUCT_SORT_COLUMNS = {
+    "name": "localized_name",
+    "price": "retail_price_vnd",
+    "updated": "updated_at",
+}
 
 
 class StrictBooleanField(serializers.BooleanField):
@@ -263,6 +276,9 @@ class ProductQuerySerializer(StrictSerializer):
     status = serializers.ChoiceField(choices=ProductStatus.choices, required=False)
     csa_eligible = serializers.BooleanField(required=False)
     page = serializers.IntegerField(min_value=1, max_value=10000, required=False, default=1)
+    sort = serializers.ChoiceField(choices=sort_choices(ADMIN_PRODUCT_SORT_COLUMNS), required=False)
+    # Only decides which translation a sort by name reads.
+    locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     order_kind = serializers.ChoiceField(choices=ADMIN_ORDER_KINDS, required=False)
     product_ids = serializers.CharField(
         max_length=37 * STORE_CHECKOUT_MAX_LINES - 1, required=False
@@ -564,6 +580,9 @@ class StoreOrderQuerySerializer(StrictSerializer):
 class AdminStoreOrderQuerySerializer(StoreOrderQuerySerializer):
     user_id = serializers.UUIDField(required=False)
     source = serializers.ChoiceField(choices=StoreOrderSource.values, required=False)
+    sort = serializers.ChoiceField(
+        choices=sort_choices(ADMIN_STORE_ORDER_SORT_COLUMNS), default="created_desc"
+    )
     # Not delivered yet although the delivery date has passed.
     overdue = serializers.BooleanField(default=False)
 

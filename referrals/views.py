@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from commerce.models import StoreOrder
 from commerce.shipping import admin_shipping_address_payload, can_edit_admin_shipping_address
 from config.phones import phone_search
+from config.sorting import sort_ordering
 from content.permissions import IsWebsiteAdmin
 from content.serializers import media_payload
 from content.services import audit, store_reward_image
@@ -40,6 +41,7 @@ from referrals.models import (
     RewardTranslation,
 )
 from referrals.serializers import (
+    ADMIN_USER_SORT_COLUMNS,
     AdminPageQuerySerializer,
     AdminRedemptionQuerySerializer,
     AdminUserDetailQuerySerializer,
@@ -478,7 +480,9 @@ class AdminUserListView(AdminAccountPasswordAPIView):
             queryset = with_csa_representative(
                 queryset, as_of=as_of, csa_status=query.validated_data.get("csa_status")
             )
-        queryset = queryset.order_by("-date_joined", "-id")
+        queryset = queryset.order_by(
+            *sort_ordering(query.validated_data["sort"], ADMIN_USER_SORT_COLUMNS)
+        )
         items, meta = paginate(queryset, query.validated_data["page"], page_size=ADMIN_PAGE_SIZE)
         items = list(items)
         summaries = (

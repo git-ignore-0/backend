@@ -1045,3 +1045,60 @@ def test_recorded_order_keeps_the_real_creation_key(admin, buyer, store_product,
     data = create_recorded(admin, body)
     saved = StoreOrder.objects.get(pk=data["id"])
     assert str(saved.create_idempotency_key) == str(saved.admin_creation_receipt.key)
+
+
+def sortable_orders(admin, buyer, product):
+    """Three delivered orders whose order date, delivery date and total all rank differently."""
+    now = timezone.now().astimezone(VIETNAM)
+    ids = []
+    for quantity, placed_days_ago, delivery_in_days in ((2, 5, 1), (3, 7, None), (1, 3, 2)):
+        body = recorded_body(
+            product,
+            status="delivered",
+            quantity=quantity,
+            buyer=buyer,
+            placed_at=(now - timedelta(days=placed_days_ago)).isoformat(),
+        )
+        ids.append(create_recorded(admin, body)["id"])
+        delivery_date = delivery_in_days and now.date() + timedelta(days=delivery_in_days)
+        StoreOrder.objects.filter(pk=ids[-1]).update(delivery_date=delivery_date)
+    return ids
+
+
+def listed_ids(admin, **query):
+    response = admin.get(ORDERS, query)
+    assert response.status_code == 200, response.data
+    return [item["id"] for item in response.data["data"]]
+
+
+@pytest.mark.parametrize(
+    ("sort", "expected"),
+    [
+        ("created_desc", "cab"),
+        ("created_asc", "bac"),
+        ("total_desc", "bac"),
+        ("total_asc", "cab"),
+        # An order without a delivery date stays last in both directions.
+        ("delivery_date_asc", "acb"),
+        ("delivery_date_desc", "cab"),
+    ],
+)
+def test_admin_order_list_sorts_both_directions(
+    admin, buyer, store_product, payment_settings, sort, expected
+):
+    orders = dict(zip("abc", sortable_orders(admin, buyer, store_product), strict=True))
+    assert listed_ids(admin, sort=sort) == [orders[key] for key in expected]
+
+
+def test_admin_order_list_pages_ties_without_gaps(admin, buyer, store_product, payment_settings):
+    ids = sortable_orders(admin, buyer, store_product)
+    StoreOrder.objects.filter(pk__in=ids).update(delivery_date=None)
+    pages = [
+        listed_ids(admin, sort="delivery_date_desc", page_size=2, page=page) for page in (1, 2)
+    ]
+    # The tie breaker follows the direction of the sorted column.
+    assert pages[0] + pages[1] == sorted(ids, reverse=True)
+
+
+def test_admin_order_list_rejects_unknown_sort(admin):
+    assert admin.get(ORDERS, {"sort": "status_asc"}).status_code == 400

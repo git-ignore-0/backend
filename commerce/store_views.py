@@ -40,6 +40,7 @@ from commerce.public_catalog import (
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode, price_basis_quantity
 from commerce.serializers import (
+    ADMIN_STORE_ORDER_SORT_COLUMNS,
     AdminCreationQuerySerializer,
     AdminStoreOrderCreateSerializer,
     AdminStoreOrderFarmOptionsSerializer,
@@ -88,6 +89,7 @@ from commerce.store_orders import (
 )
 from commerce.store_proxy import trusted_store_client_ip
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone, phone_search
+from config.sorting import sort_ordering
 from content.creation_receipts import creation_receipt_meta, find_creation_receipt
 from content.permissions import IsWebsiteAdmin
 from memberships.csa_payloads import round_payload, selection_payload
@@ -619,15 +621,12 @@ class AdminStoreOrderListView(StoreAPIView):
                 | Q(recipient_name_snapshot__icontains=search)
                 | phone_search(search, "phone_e164_snapshot")
             )
-        # Sort by when the order was placed, which Admin-recorded orders may backdate.
         rows = rows.order_by(
-            {
-                "created_desc": "-placed_at",
-                "created_asc": "placed_at",
-                "delivery_date_asc": "delivery_date",
-                "total_desc": "-total_vnd",
-            }[query.validated_data["sort"]],
-            "id",
+            *sort_ordering(
+                query.validated_data["sort"],
+                ADMIN_STORE_ORDER_SORT_COLUMNS,
+                nullable={"delivery_date"},
+            )
         )
         page = query.validated_data["page"]
         page_size = query.validated_data["page_size"]

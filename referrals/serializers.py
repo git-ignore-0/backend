@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from config.sorting import sort_choices
 from content.models import MediaAsset
 from identity.models import AccountStatus
 from memberships.models import MembershipStatus
@@ -37,7 +38,14 @@ class AdminPageQuerySerializer(StrictSerializer):
         return super().to_internal_value(data)
 
 
+# Public column name -> field.
+ADMIN_USER_SORT_COLUMNS = {"name": "name", "created": "date_joined"}
+
+
 class AdminUserQuerySerializer(AdminPageQuerySerializer):
+    sort = serializers.ChoiceField(
+        choices=sort_choices(ADMIN_USER_SORT_COLUMNS), default="created_desc"
+    )
     search = serializers.CharField(max_length=254, allow_blank=True, default="")
     status = serializers.ChoiceField(choices=AccountStatus.choices, allow_blank=True, default="")
     has_csa_membership = serializers.ChoiceField(choices=("true", "false"), required=False)

@@ -461,6 +461,7 @@ class StoreOrder(models.Model):
         indexes = [
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
+            models.Index(fields=["placed_at", "id"], name="commerce_order_placed_idx"),
         ]
         constraints = [
             models.CheckConstraint(

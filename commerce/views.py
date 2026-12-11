@@ -33,6 +33,7 @@ from commerce.public_catalog import (
 )
 from commerce.sale_quantity import SaleMode, minimum_order_price_expression
 from commerce.serializers import (
+    ADMIN_PRODUCT_SORT_COLUMNS,
     AccountShippingAddressSerializer,
     AdminCreationQuerySerializer,
     AdminShippingAddressSerializer,
@@ -73,6 +74,7 @@ from commerce.shipping import (
     shipping_address_payload,
     shipping_settings_payload,
 )
+from config.sorting import sort_ordering
 from content.creation_receipts import (
     CreationIdempotencyConflict,
     create_with_receipt,
@@ -117,6 +119,16 @@ class PublicStoreCategoryListView(APIView):
                 }
             )
         )
+
+
+def localized_product_name(locale):
+    """The product name in `locale`, falling back to the other language."""
+    names = ProductTranslation.objects.filter(product_id=OuterRef("pk")).values("name")
+    return Coalesce(
+        Subquery(names.filter(locale=locale)[:1]),
+        Subquery(names.filter(locale="vi" if locale == "en" else "en")[:1]),
+        output_field=CharField(),
+    )
 
 
 @method_decorator(vary_on_headers(COMMERCE_CONTRACT_HEADER), name="dispatch")
@@ -176,20 +188,7 @@ class PublicStoreProductListView(APIView):
             "name": ("localized_name", "id"),
         }[sort]
         if sort == "name":
-            fallback_locale = "vi" if data["locale"] == "en" else "en"
-            requested_name = ProductTranslation.objects.filter(
-                product_id=OuterRef("pk"), locale=data["locale"]
-            ).values("name")[:1]
-            fallback_name = ProductTranslation.objects.filter(
-                product_id=OuterRef("pk"), locale=fallback_locale
-            ).values("name")[:1]
-            rows = rows.annotate(
-                localized_name=Coalesce(
-                    Subquery(requested_name),
-                    Subquery(fallback_name),
-                    output_field=CharField(),
-                )
-            )
+            rows = rows.annotate(localized_name=localized_product_name(data["locale"]))
         rows = rows.order_by(*ordering)
         page = data["page"]
         page_size = data["page_size"]
@@ -613,12 +612,17 @@ class AdminProductViewSet(viewsets.ViewSet):
             )
         if "csa_eligible" in data:
             rows = rows.filter(csa_quota_group__isnull=not data["csa_eligible"])
+        if sort := data.get("sort"):
+            if sort.startswith("name_"):
+                rows = rows.annotate(localized_name=localized_product_name(data["locale"]))
+            rows = rows.order_by(*sort_ordering(sort, ADMIN_PRODUCT_SORT_COLUMNS))
         page = data["page"]
         page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
         if order_kind == "new" and contract_version == 2:
             items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
         else:
-            total = rows.count()
+            # Counting ids keeps the per-row name lookup of a sort by name out of the query.
+            total = rows.values("pk").count()
             items = rows[(page - 1) * page_size : page * page_size]
         return no_store(
             Response(

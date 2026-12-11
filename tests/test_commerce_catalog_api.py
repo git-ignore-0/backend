@@ -1,4 +1,5 @@
 import io
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
@@ -9,6 +10,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
 
@@ -17,6 +19,7 @@ from commerce.models import (
     Category,
     Product,
     ProductStatus,
+    ProductTranslation,
 )
 from content.models import MediaAsset
 from memberships.models import MembershipPackage
@@ -1378,3 +1381,81 @@ def test_product_stale_write_and_delete_do_not_override_updated_snapshot(admin_a
         assert response.status_code == 409
         assert response.json()["errors"][0]["code"] == "version_conflict"
     assert admin_api.get(url).json()["data"]["retail_price_vnd"] == "39000"
+
+
+def sortable_products():
+    """Three products whose price, update time and names all rank differently."""
+    root = Category.objects.create(slug="sort-root", is_active=True)
+    now = timezone.now()
+    products = {}
+    for key, price, updated_days_ago, names in (
+        ("a", 2000, 3, {"vi": "Cam", "en": "Orange"}),
+        # No English name: sorting in English falls back to the Vietnamese one.
+        ("b", 3000, 2, {"vi": "Mit"}),
+        ("c", 1000, 1, {"vi": "Buoi", "en": "Pomelo"}),
+    ):
+        product = Product.objects.create(
+            category=root,
+            sku=f"sort-{key}",
+            slug=f"sort-{key}",
+            unit_size=1,
+            unit_label_vi="kg",
+            unit_label_en="kg",
+            retail_price_vnd=price,
+        )
+        ProductTranslation.objects.bulk_create(
+            [
+                ProductTranslation(product=product, locale=locale, name=name)
+                for locale, name in names.items()
+            ]
+        )
+        Product.objects.filter(pk=product.pk).update(
+            updated_at=now - timedelta(days=updated_days_ago)
+        )
+        products[product.sku] = key
+    return products
+
+
+def listed_keys(admin_api, products, **query):
+    response = admin_api.get("/api/v1/admin/store-products", query)
+    assert response.status_code == 200, response.json()
+    return "".join(products[item["sku"]] for item in response.json()["data"])
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ({}, "cba"),
+        ({"sort": "updated_desc"}, "cba"),
+        ({"sort": "updated_asc"}, "abc"),
+        ({"sort": "price_asc"}, "cab"),
+        ({"sort": "price_desc"}, "bac"),
+        ({"sort": "name_asc"}, "cab"),
+        ({"sort": "name_desc", "locale": "vi"}, "bac"),
+        ({"sort": "name_asc", "locale": "en"}, "bac"),
+    ],
+)
+def test_admin_product_list_sorts(admin_api, query, expected):
+    assert listed_keys(admin_api, sortable_products(), **query) == expected
+
+
+def test_admin_product_list_sort_with_search_has_no_duplicates(admin_api):
+    products = sortable_products()
+    # The SKU matches, and the translation join would repeat each product once per locale.
+    assert listed_keys(admin_api, products, sort="name_asc", search="sort-") == "cab"
+
+
+def test_admin_product_list_count_skips_the_name_lookup(admin_api):
+    sortable_products()
+    with CaptureQueriesContext(connection) as queries:
+        response = admin_api.get(
+            "/api/v1/admin/store-products", {"sort": "name_asc", "search": "sort-"}
+        )
+    assert response.json()["meta"]["total"] == 3
+    counts = [query["sql"] for query in queries if "COUNT(*)" in query["sql"]]
+    assert len(counts) == 1 and "localized_name" not in counts[0]
+
+
+@pytest.mark.parametrize("query", [{"sort": "sku_asc"}, {"locale": "fr"}])
+def test_admin_product_list_rejects_unknown_sort(admin_api, query):
+    assert admin_api.get("/api/v1/admin/store-products", query).status_code == 400
