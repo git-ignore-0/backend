@@ -191,7 +191,7 @@ def test_admin_fields_rejected_at_public_checkout_boundary(store_product, paymen
         ({"lines": [{"quantity": 1.0}]}, 400, "lines"),
         ({"lines": [{"quantity": "2"}]}, 400, "lines"),
         ({"lines": [{"quantity": 1000}]}, 400, "lines"),
-        ({"lines": [{"use_quota": False}]}, 400, "lines"),
+        ({"lines": [{"use_quota": "maybe"}]}, 400, "lines"),
         ({"voucher": "token"}, 400, "voucher"),
         ({"status": "delivered"}, 400, "status"),
         ({"buyer_user_id": None}, 400, "buyer_user_id"),

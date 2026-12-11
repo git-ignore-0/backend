@@ -422,21 +422,23 @@ class StoreOrderMoneyField(serializers.IntegerField):
         return super().to_internal_value(data)
 
 
-class AdminStoreOrderLineSerializer(StoreSaleLineSerializer):
+class AdminStoreOrderFarmLineSerializer(StoreSaleLineSerializer):
     quantity = StoreOrderQuantityField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
+    # Sent only by clients that show CSA points; the response then reports them for the line.
+    use_quota = serializers.BooleanField(required=False)
+
+
+class AdminStoreOrderLineSerializer(AdminStoreOrderFarmLineSerializer):
     unit_price_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
     farm_id = serializers.UUIDField(required=False)
 
 
-class AdminStoreOrderFarmLineSerializer(StoreSaleLineSerializer):
-    quantity = StoreOrderQuantityField(min_value=1, max_value=STORE_CHECKOUT_MAX_QUANTITY)
-
-
 class AdminStoreOrderFarmOptionsSerializer(StrictSerializer):
-    """The Products and quantities of an order still being drafted, nothing else."""
+    """The Products and quantities of an order still being drafted, and whose points it may use."""
 
+    buyer_user_id = serializers.UUIDField(required=False)
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     lines = AdminStoreOrderFarmLineSerializer(
         many=True, allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
@@ -470,10 +472,11 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
         if delivered:
             if "delivered_at" not in attrs:
                 raise serializers.ValidationError({"delivered_at": "This field is required."})
-            if any("farm_id" in line for line in attrs["lines"]):
-                raise serializers.ValidationError(
-                    {"lines": "farm_id is not allowed for delivered orders."}
-                )
+            for field in ("farm_id", "use_quota"):
+                if any(field in line for line in attrs["lines"]):
+                    raise serializers.ValidationError(
+                        {"lines": f"{field} is not allowed for delivered orders."}
+                    )
             # The delivery date is the day of delivery, so it cannot disagree with it.
             delivered_day = attrs["delivered_at"].astimezone(VIETNAM).date()
             if attrs.setdefault("delivery_date", delivered_day) != delivered_day:

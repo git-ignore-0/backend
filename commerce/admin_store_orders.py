@@ -19,6 +19,7 @@ from commerce.models import (
     StoreOrderSource,
     StoreOrderStatus,
     StorePaymentStatus,
+    StoreQuotaReservation,
     StoreStockReservation,
 )
 from commerce.public_catalog import _public_product_filter
@@ -33,6 +34,7 @@ from commerce.store_orders import (
     _store_address_version,
     _store_line_snapshots,
     _store_products,
+    allocate_quota,
     delivered_status,
     request_fingerprint,
     validate_store_sale_line,
@@ -45,6 +47,7 @@ from content.creation_receipts import (
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct
 from identity.models import User
+from memberships.services import quota_availability_rows
 
 CREATION_ACTION = AdminCreationReceipt.Action.STORE_ORDER
 
@@ -138,6 +141,19 @@ def _recorded_farm_rows(inventory, product, item, farm_names):
     return rows, str(suggested) if suggested is not None else None
 
 
+def _member_quota_groups(membership, products, *, as_of):
+    """Quota groups of these Products that the buyer's package grants, spent or not."""
+    if membership is None:
+        return set()
+    group_ids = {product.csa_quota_group_id for product in products.values()} - {None}
+    if not group_ids:
+        return set()
+    rows = quota_availability_rows(
+        membership, product_ids=group_ids, as_of=as_of, project_missing=True
+    )
+    return {row.product_snapshot.product_id for row, *_ in rows}
+
+
 def _recorded_quote(*, user, payload, products, lock=False):
     delivered = _recorded_delivered(payload)
     address, area, saved_address = _address_for_checkout(
@@ -149,9 +165,11 @@ def _recorded_quote(*, user, payload, products, lock=False):
     )
     inventory = None
     farm_names = {}
+    membership = None
+    membership_day = timezone.localdate()
     if not delivered:
         # Keep the frozen-membership restriction and the Membership -> Farm lock order.
-        _active_membership_for_user(user, lock=lock, as_of=timezone.localdate())
+        membership = _active_membership_for_user(user, lock=lock, as_of=membership_day)
         if lock:
             offers = list(
                 FarmProduct.objects.select_for_update()
@@ -170,8 +188,17 @@ def _recorded_quote(*, user, payload, products, lock=False):
                 pk__in={farm for farms in inventory.farms_by_product.values() for farm in farms}
             ).values_list("pk", name_field)
         )
+    # Quota rows are locked last, after the Farms.
+    allocations = allocate_quota(
+        membership, payload["lines"], products, lock=lock, as_of=membership_day
+    )
+    quota_groups = (
+        _member_quota_groups(membership, products, as_of=membership_day)
+        if any("use_quota" in item for item in payload["lines"])
+        else set()
+    )
     line_values = []
-    for item in payload["lines"]:
+    for item, (quota_quantity, reservations) in zip(payload["lines"], allocations, strict=True):
         product = products[item["product_id"]]
         validate_store_sale_line(item, product, delivered=delivered)
         suggested_price = (
@@ -189,9 +216,16 @@ def _recorded_quote(*, user, payload, products, lock=False):
                 "product": product,
                 "unit_price": unit_price,
                 "suggested_price": suggested_price,
+                "quota_eligible": product.csa_quota_group_id in quota_groups,
+                "quota_quantity": quota_quantity,
+                "quota_units": quota_quantity * product.csa_quota_cost,
+                "cash_quantity": item["quantity"] - quota_quantity,
+                "reservations": reservations,
                 "subtotal": None
                 if unit_price is None
-                else line_subtotal_vnd(product.sale_mode, item["quantity"], unit_price),
+                else line_subtotal_vnd(
+                    product.sale_mode, item["quantity"] - quota_quantity, unit_price
+                ),
                 "farms": farms,
                 "suggested_farm_id": suggested_farm_id,
             }
@@ -203,6 +237,10 @@ def _recorded_quote(*, user, payload, products, lock=False):
     total = None if subtotal is None or shipping_fee is None else subtotal + shipping_fee
     if any(value is not None and value > MAX_STORE_ORDER_AMOUNT_VND for value in (subtotal, total)):
         raise StoreOrderError("store_order_amount_out_of_range")
+    if any(item.get("use_quota") for item in payload["lines"]) and (
+        membership_day != timezone.localdate()
+    ):
+        raise StoreOrderError("store_requote_required", context={"reason": "quota_changed"})
     # All locks have been taken; decide the dates against the clock now.
     _check_recorded_dates(payload, now=timezone.now())
     return {
@@ -246,6 +284,10 @@ def _recorded_preview(quote, payload, *, core=False):
                 unit_size=str(snapshot["unit_size_snapshot"]),
                 unit_label=snapshot["unit_label_snapshot"],
             )
+        if "use_quota" in item:
+            line.update(quota_quantity=row["quota_quantity"], quota_units=float(row["quota_units"]))
+            if not core:
+                line["quota_eligible"] = row["quota_eligible"]
         if not core:
             line.update(
                 farm_id=str(item["farm_id"]) if "farm_id" in item else None,
@@ -289,10 +331,45 @@ def _confirmation(actor, intent, preview):
     ).hexdigest()
 
 
+def _draft_quota(payload, products):
+    """Points for the lines that ask about them; what cannot be paid in points is just cash."""
+    if not any("use_quota" in item for item in payload["lines"]):
+        return {}
+    today = timezone.localdate()
+    buyer = _buyer(payload)
+    try:
+        membership = _active_membership_for_user(buyer, as_of=today)
+    except StoreOrderError as error:
+        if error.code != "store_membership_frozen":
+            raise
+        membership = None  # Only the points are unavailable here; the quote still refuses.
+    groups = _member_quota_groups(membership, products, as_of=today)
+    requested = [
+        {
+            **item,
+            "use_quota": item.get("use_quota", False)
+            and products[item["product_id"]].csa_quota_group_id in groups,
+        }
+        for item in payload["lines"]
+    ]
+    allocations = allocate_quota(membership, requested, products, lock=False, as_of=today)
+    fields = {}
+    for item, (quota_quantity, _) in zip(payload["lines"], allocations, strict=True):
+        if "use_quota" in item:
+            product = products[item["product_id"]]
+            fields[item["product_id"]] = {
+                "quota_eligible": product.csa_quota_group_id in groups,
+                "quota_quantity": quota_quantity,
+                "quota_units": float(quota_quantity * product.csa_quota_cost),
+            }
+    return fields
+
+
 def admin_store_order_farm_options(*, payload):
     """Farms whose batches selling today can fill each line, before the rest of the order.
 
     Stock does not depend on the buyer or the delivery date: Core sells from today's batches.
+    Only the CSA points, reported for lines sending ``use_quota``, depend on the buyer.
     """
     products = _store_products(
         payload["lines"],
@@ -301,7 +378,8 @@ def admin_store_order_farm_options(*, payload):
         include_unavailable_ids=True,
     )
     for item in payload["lines"]:
-        validate_store_sale_line(item, products[item["product_id"]])
+        validate_store_sale_line({**item, "use_quota": False}, products[item["product_id"]])
+    quota = _draft_quota(payload, products)
     inventory = inventory_capacity(products, now=timezone.now())
     name_field = "name_vi" if payload["locale"] == "vi" else "name_en"
     farm_names = dict(
@@ -319,6 +397,7 @@ def admin_store_order_farm_options(*, payload):
                 "product_id": str(item["product_id"]),
                 "farms": farms,
                 "suggested_farm_id": suggested_farm_id,
+                **quota.get(item["product_id"], {}),
             }
         )
     return {"lines": lines}
@@ -339,6 +418,18 @@ def _confirm_quote(preview, *, actor, intent, confirmation):
         raise StoreOrderError("store_requote_required", context={"reason": "confirmation_changed"})
 
 
+def _line_quota_fields(row):
+    """A line that asked for points keeps its group and cost, as a checkout line does."""
+    if not row["item"].get("use_quota"):
+        return {}
+    product = row["product"]
+    return {
+        "quota_group_id": product.csa_quota_group_id,
+        "quota_cost_snapshot": product.csa_quota_cost,
+        "quota_units": row["quota_units"],
+    }
+
+
 def _create_recorded_lines(order, payload, quote):
     return StoreOrderLine.objects.bulk_create(
         [
@@ -349,11 +440,13 @@ def _create_recorded_lines(order, payload, quote):
                 **_store_line_snapshots(row["product"], payload["locale"]),
                 unit_price_vnd_snapshot=row["unit_price"],
                 quantity=row["item"]["quantity"],
-                cash_quantity=row["item"]["quantity"],
+                **_line_quota_fields(row),
+                quota_quantity=row["quota_quantity"],
+                cash_quantity=row["cash_quantity"],
                 cash_subtotal_vnd=row["subtotal"],
                 ordered_quantity=row["item"]["quantity"],
-                ordered_quota_quantity=0,
-                ordered_cash_quantity=row["item"]["quantity"],
+                ordered_quota_quantity=row["quota_quantity"],
+                ordered_cash_quantity=row["cash_quantity"],
                 ordered_cash_subtotal_vnd=row["subtotal"],
             )
             for position, row in enumerate(quote["line_values"])
@@ -408,6 +501,13 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
     inventory = inventory_capacity(products, now=timezone.now())
     for row in quote["line_values"]:
         _check_recorded_farm(inventory, row["product"], row["item"])
+    StoreQuotaReservation.objects.bulk_create(
+        [
+            StoreQuotaReservation(line=line, cycle_quota=quota, units=units)
+            for line, row in zip(lines, quote["line_values"], strict=True)
+            for quota, units in row["reservations"]
+        ]
+    )
     StoreStockReservation.objects.bulk_create(
         [
             StoreStockReservation(

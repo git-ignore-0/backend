@@ -578,6 +578,53 @@ def _store_products(requested, *, eligible, lock, include_unavailable_ids=False)
     return products
 
 
+def allocate_quota(membership, requested, products, *, lock, as_of):
+    """Points each requested line spends: (units paid in points, [(cycle quota, points)]).
+
+    Lines of one quota group share its balance from the top. A line without
+    ``use_quota`` spends nothing.
+    """
+    group_ids = {
+        products[item["product_id"]].csa_quota_group_id
+        for item in requested
+        if item.get("use_quota") and products[item["product_id"]].csa_quota_group_id
+    }
+    if lock and membership and group_ids:
+        ensure_due_cycles(membership, as_of=as_of)
+    quota_rows = (
+        _available_quota_rows(membership, group_ids, lock=lock, as_of=as_of) if membership else []
+    )
+    quota_by_group = defaultdict(list)
+    for quota, available in quota_rows:
+        quota_by_group[quota.product_snapshot.product_id].append([quota, available])
+
+    allocations = []
+    for item in requested:
+        product = products[item["product_id"]]
+        quota_quantity = 0
+        reservations = []
+        if item.get("use_quota"):
+            if membership is None or product.csa_quota_group_id is None:
+                raise StoreOrderError(
+                    "store_quota_unavailable", context={"product_id": str(product.pk)}
+                )
+            needed_per_item = product.csa_quota_cost
+            available_units = sum(row[1] for row in quota_by_group[product.csa_quota_group_id])
+            quota_quantity = min(item["quantity"], int(available_units // needed_per_item))
+            units_needed = quota_quantity * needed_per_item
+            for quota_row in quota_by_group[product.csa_quota_group_id]:
+                quota, available = quota_row
+                take = min(available, units_needed)
+                if take:
+                    reservations.append((quota, take))
+                    quota_row[1] -= take
+                    units_needed -= take
+                if not units_needed:
+                    break
+        allocations.append((quota_quantity, reservations))
+    return allocations
+
+
 def calculate_store_quote(*, user, payload, lock=False, check_expected=False):
     """Single authoritative cash/quota/shipping calculator; read-only when lock=False."""
     delivery_date = payload.get("delivery_date")
@@ -650,46 +697,14 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False):
     inventory = inventory_capacity(products, now=stock_at)
     _check_checkout_stock(requested, products, inventory, check_expected)
 
-    group_ids = {
-        products[item["product_id"]].csa_quota_group_id
-        for item in requested
-        if item["use_quota"] and products[item["product_id"]].csa_quota_group_id
-    }
-    if lock and membership and group_ids:
-        ensure_due_cycles(membership, as_of=membership_day)
-    quota_rows = (
-        _available_quota_rows(membership, group_ids, lock=lock, as_of=membership_day)
-        if membership
-        else []
-    )
-    quota_by_group = defaultdict(list)
-    for quota, available in quota_rows:
-        quota_by_group[quota.product_snapshot.product_id].append([quota, available])
+    allocations = allocate_quota(membership, requested, products, lock=lock, as_of=membership_day)
 
     line_values = []
     subtotal = 0
-    for position, item in enumerate(requested):
+    for position, (item, (quota_quantity, reservations)) in enumerate(
+        zip(requested, allocations, strict=True)
+    ):
         product = products[item["product_id"]]
-        quota_quantity = 0
-        reservations = []
-        if item["use_quota"]:
-            if membership is None or product.csa_quota_group_id is None:
-                raise StoreOrderError(
-                    "store_quota_unavailable", context={"product_id": str(product.pk)}
-                )
-            needed_per_item = product.csa_quota_cost
-            available_units = sum(row[1] for row in quota_by_group[product.csa_quota_group_id])
-            quota_quantity = min(item["quantity"], int(available_units // needed_per_item))
-            units_needed = quota_quantity * needed_per_item
-            for quota_row in quota_by_group[product.csa_quota_group_id]:
-                quota, available = quota_row
-                take = min(available, units_needed)
-                if take:
-                    reservations.append((quota, take))
-                    quota_row[1] -= take
-                    units_needed -= take
-                if not units_needed:
-                    break
         cash_quantity = item["quantity"] - quota_quantity
         if check_expected and item["expected_quota_quantity"] != quota_quantity:
             raise StoreOrderError(
