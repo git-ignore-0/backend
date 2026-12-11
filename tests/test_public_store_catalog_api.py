@@ -206,6 +206,7 @@ def test_public_store_list_returns_localized_card_contract():
         "sku": "TOMATO",
         "name": "VI tomato",
         "alternate_name": "EN tomato",
+        "subtitle": "",
         "short_description": "Mô tả ngắn",
         "retail_price_vnd": 45_000,
         "available_quantity": 0,

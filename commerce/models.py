@@ -226,6 +226,7 @@ class ProductTranslation(models.Model):
     product = models.ForeignKey(Product, related_name="translations", on_delete=models.CASCADE)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     name = models.CharField(max_length=200)
+    subtitle = models.CharField(max_length=150, blank=True, default="", db_default="")
     short_description = models.CharField(max_length=800, blank=True)
     description = models.TextField(blank=True)
     description_document = models.JSONField(null=True, blank=True)

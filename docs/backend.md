@@ -42,4 +42,12 @@ CMS saves drafts and publishes through the API. Django checks versions where con
 
 The [admin order detail endpoint](../commerce/store_views.py) includes `buyer_user_id` (`null` for guests). CMS requests `?prefill=1` on that endpoint to load a duplicate's source data without reconciling the source order's CSA reservations.
 
+## Product subtitles
+
+Commerce products have an optional plain-text `ProductTranslation.subtitle` for each language (`vi`, `en`), separate from `short_description`. The write serializer trims surrounding whitespace and accepts at most 150 Unicode code points. Omit the key to preserve the existing subtitle of a submitted translation; send `""` to clear it. `null` is invalid. The existing translation-array replacement semantics remain unchanged.
+
+Admin product list/detail responses include `translations[].subtitle`; public Store list/detail responses include a root `subtitle` from the same translation selected for `name`, for Commerce contracts 1 and 2. An empty subtitle does not fall back independently to another language. Category and quota-group payloads are unchanged. See the [subtitle contract tests](../tests/test_product_subtitles.py).
+
+Migration `0027_producttranslation_subtitle` gives existing rows an empty subtitle and retains a database default so older workers can still insert translations. The request serializer deliberately has no default for this field: old creation-receipt fingerprints and partial updates must retain their original meaning. Subtitle edits use the existing product version and catalog/detail revalidation flow. Deploy the migration and Backend before consumers; code rollback can retain the column, while reversing the schema migration removes subtitle data. Follow the workspace Backend deployment runbook for the release procedure.
+
 For idempotent writes, test the initial request, a retry with the same key, and a conflicting payload. Test on MySQL when changing row locks, lock ordering, or migration rollback. The Backend runbook in the workspace repository defines the release procedure and requirements.

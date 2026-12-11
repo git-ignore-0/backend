@@ -396,6 +396,7 @@ def _translations(item, *, include_document=True):
             **(
                 {
                     "short_description": translation.short_description,
+                    "subtitle": translation.subtitle,
                     **(
                         {"description_document": translation.description_document}
                         if include_document

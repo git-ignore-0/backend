@@ -172,6 +172,7 @@ class CategoryQuerySerializer(StrictSerializer):
 
 
 class ProductTranslationSerializer(TranslationSerializer):
+    subtitle = serializers.CharField(max_length=150, allow_blank=True, required=False)
     description = serializers.CharField(allow_blank=True, required=False, trim_whitespace=False)
     description_document = serializers.JSONField(allow_null=True, required=False)
     short_description = serializers.CharField(

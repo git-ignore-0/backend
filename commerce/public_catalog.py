@@ -243,6 +243,7 @@ def public_product_payload(product, request, locale, *, detail=False, contract_v
         "sku": product.sku,
         "name": translation.name,
         "alternate_name": alternate.name if alternate else None,
+        "subtitle": translation.subtitle,
         "short_description": translation.short_description,
         "retail_price_vnd": product.retail_price_vnd,
         **(
