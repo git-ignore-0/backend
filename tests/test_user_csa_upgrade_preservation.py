@@ -274,7 +274,13 @@ def test_actual_pre_u03_upgrade_preserves_cross_domain_ledgers(
             expected = before[label]
             if label == "identity.User":
                 expected = [
-                    {**row, "note": note if row["id"] == owner.pk else ""} for row in expected
+                    {
+                        **row,
+                        "note": note if row["id"] == owner.pk else "",
+                        "sales_rep": "",
+                        "customer_support": "",
+                    }
+                    for row in expected
                 ]
             elif label == "memberships.Membership":
                 expected = [

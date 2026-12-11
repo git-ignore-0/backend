@@ -15,12 +15,14 @@ from identity.admin_services import (
     change_account_state,
     create_account,
     reset_account_password,
+    update_account_internal_texts,
 )
-from identity.models import User
+from identity.models import INTERNAL_TEXT_FIELDS, User
 from identity.passwords import AccountPasswordReporterFilter
 from identity.serializers import (
     AccountActionSerializer,
     AccountCreateSerializer,
+    AccountInternalTextSerializer,
     AccountPasswordSerializer,
     AccountSummarySerializer,
 )
@@ -68,6 +70,8 @@ def create_admin_user(request):
         password=fields["password1"],
         locale=fields.get("locale"),
         note=fields.get("note", ""),
+        sales_rep=fields.get("sales_rep", ""),
+        customer_support=fields.get("customer_support", ""),
     )
     return Response({"data": AccountSummarySerializer(user).data}, status=status.HTTP_201_CREATED)
 
@@ -80,6 +84,20 @@ class AdminAccountStateView(AdminAccountAPIView):
         serializer.is_valid(raise_exception=True)
         user = change_account_state(actor=request.user, user_id=user_id, action=self.action)
         return Response({"data": AccountSummarySerializer(user).data})
+
+
+class AdminAccountInternalTextView(AdminAccountAPIView):
+    def put(self, request, user_id):
+        serializer = AccountInternalTextSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        fields = serializer.validated_data
+        user = update_account_internal_texts(
+            actor=request.user,
+            user_id=user_id,
+            texts={name: fields[name] for name in INTERNAL_TEXT_FIELDS},
+            expected={name: fields[f"expected_{name}"] for name in INTERNAL_TEXT_FIELDS},
+        )
+        return Response({"data": {name: getattr(user, name) for name in INTERNAL_TEXT_FIELDS}})
 
 
 class AdminAccountResetPasswordView(AdminAccountPasswordAPIView):

@@ -4,7 +4,7 @@ from django.core.exceptions import ValidationError
 from rest_framework import serializers
 from rest_framework.settings import api_settings
 
-from identity.models import User
+from identity.models import INTERNAL_TEXT_FIELDS, User
 from identity.phones import normalize_login_phone
 
 
@@ -32,17 +32,36 @@ class AccountPasswordSerializer(AccountActionSerializer):
         return attrs
 
 
+def _internal_text_field(name, *, required=False):
+    return serializers.CharField(
+        max_length=User._meta.get_field(name).max_length,
+        required=required,
+        allow_blank=True,
+        trim_whitespace=False,
+    )
+
+
+class AccountInternalTextSerializer(AccountActionSerializer):
+    """The new texts plus the `expected_*` values the draft started from."""
+
+    def get_fields(self):
+        fields = {}
+        for name in INTERNAL_TEXT_FIELDS:
+            fields[name] = _internal_text_field(name, required=True)
+            fields[f"expected_{name}"] = serializers.CharField(
+                allow_blank=True, trim_whitespace=False
+            )
+        return fields
+
+
 class AccountCreateSerializer(AccountPasswordSerializer):
     name = serializers.CharField(max_length=User._meta.get_field("name").max_length)
     login_phone_number = serializers.CharField(trim_whitespace=False)
     email = serializers.CharField(required=False, allow_null=True, allow_blank=True)
     locale = serializers.ChoiceField(choices=("vi", "en"), required=False)
-    note = serializers.CharField(
-        max_length=User._meta.get_field("note").max_length,
-        required=False,
-        allow_blank=True,
-        trim_whitespace=False,
-    )
+    note = _internal_text_field("note")
+    sales_rep = _internal_text_field("sales_rep")
+    customer_support = _internal_text_field("customer_support")
 
     def validate_login_phone_number(self, value):
         try:

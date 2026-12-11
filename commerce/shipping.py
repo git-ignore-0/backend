@@ -10,10 +10,10 @@ from commerce.models import ShippingAddress, ShippingArea, ShippingProvinceRule
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from identity.admin_services import (
     AccountConflict,
-    is_protected_account_target,
+    can_edit_account_details,
     lock_admin_accounts,
 )
-from identity.models import AccountStatus, User
+from identity.models import User
 from members.administrative_units import province_choices, ward_choices
 
 
@@ -223,13 +223,6 @@ def admin_shipping_address_payload(item):
     return payload
 
 
-def can_edit_admin_shipping_address(user, *, actor):
-    return user.status not in {
-        AccountStatus.DELETION_REQUESTED,
-        AccountStatus.ANONYMIZED,
-    } and not is_protected_account_target(user, actor=actor)
-
-
 def _shipping_contact_from_account(user):
     try:
         phone = normalize_vietnam_phone(user.login_phone_number or "")
@@ -302,7 +295,7 @@ def save_shipping_address(*, user, data):
 def save_admin_shipping_address(*, actor, user_id, data, expected_updated_at):
     def write():
         current_actor, user = lock_admin_accounts(actor=actor, user_id=user_id, shared_actor=True)
-        if not can_edit_admin_shipping_address(user, actor=current_actor):
+        if not can_edit_account_details(user, actor=current_actor):
             raise AccountConflict("account_target_protected")
         return _write_shipping_address(
             user=user, data=data, expected_updated_at=expected_updated_at

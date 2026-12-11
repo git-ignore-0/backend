@@ -346,22 +346,25 @@ def test_administrative_wards_endpoint_rejects_unknown_province(client):
 
 
 @pytest.mark.django_db
-def test_public_profile_cannot_read_or_change_internal_user_note(client, active_user, access_token):
-    active_user.note = "Internal administrator note"
-    active_user.save(update_fields=["note"])
+@pytest.mark.parametrize("field", ["note", "sales_rep", "customer_support"])
+def test_public_profile_cannot_read_or_change_internal_user_text(
+    client, active_user, access_token, field
+):
+    setattr(active_user, field, "Internal administrator note")
+    active_user.save(update_fields=[field])
     client.force_login(active_user)
     page = client.get("/account")
     assert b"Internal administrator note" not in page.content
-    assert "note" not in page.context["profile_form"].fields
+    assert field not in page.context["profile_form"].fields
     response = client.post(
         "/account",
-        {"name": "Updated name", "date_of_birth": "1990-06-15", "note": "Public overwrite"},
+        {"name": "Updated name", "date_of_birth": "1990-06-15", field: "Public overwrite"},
     )
     assert response.status_code == 302
     active_user.refresh_from_db()
     assert active_user.name == "Updated name"
-    assert active_user.note == "Internal administrator note"
+    assert getattr(active_user, field) == "Internal administrator note"
     me = client.get("/api/v1/me", HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
     assert me.status_code == 200
-    assert "note" not in me.json()["data"]
+    assert field not in me.json()["data"]
     assert b"Internal administrator note" not in me.content

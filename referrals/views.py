@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from commerce.models import StoreOrder
-from commerce.shipping import admin_shipping_address_payload, can_edit_admin_shipping_address
+from commerce.shipping import admin_shipping_address_payload
 from config.phones import phone_search
 from config.sorting import sort_ordering
 from content.permissions import IsWebsiteAdmin
@@ -26,10 +26,11 @@ from identity.admin_api import (
 )
 from identity.admin_services import (
     admin_account_actions,
+    can_edit_account_details,
     is_protected_account_target,
     lock_admin_accounts,
 )
-from identity.models import AccountStatus, User
+from identity.models import INTERNAL_TEXT_FIELDS, AccountStatus, User
 from memberships.models import Membership
 from memberships.summaries import csa_summaries_for, with_csa_representative
 from referrals.models import (
@@ -447,7 +448,7 @@ class AdminUserListView(AdminAccountPasswordAPIView):
         search = query.validated_data["search"].strip()
         queryset = (
             User.objects.select_related("member_profile")
-            .defer("note")
+            .defer(*INTERNAL_TEXT_FIELDS)
             .annotate(
                 points_balance=point_balance_expression(relation="point_transactions"),
                 has_csa_membership=Exists(Membership.objects.filter(user_id=OuterRef("pk"))),
@@ -523,7 +524,7 @@ def admin_user_payload(user, *, actor, csa_summary) -> dict:
     account = ensure_referral_account(user)
     source = Referral.objects.select_related("referrer").filter(referee=user).first()
     email_verified = user.email_verified
-    can_edit_address = can_edit_admin_shipping_address(user, actor=actor)
+    can_edit_details = can_edit_account_details(user, actor=actor)
     shipping_address = (
         getattr(user, "shipping_address", None)
         if user.status not in {AccountStatus.DELETION_REQUESTED, AccountStatus.ANONYMIZED}
@@ -538,8 +539,9 @@ def admin_user_payload(user, *, actor, csa_summary) -> dict:
         "phone": user.login_phone_number or user_phone(user),
         **admin_user_csa_fields(user),
         "account_actions": admin_account_actions(user, actor=actor, email_verified=email_verified),
-        "note": user.note,
-        "can_edit_shipping_address": can_edit_address,
+        **{field: getattr(user, field) for field in INTERNAL_TEXT_FIELDS},
+        "can_edit_shipping_address": can_edit_details,
+        "can_edit_internal_texts": can_edit_details,
         "shipping_address": admin_shipping_address_payload(shipping_address)
         if shipping_address
         else None,

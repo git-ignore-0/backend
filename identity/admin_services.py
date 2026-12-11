@@ -71,13 +71,29 @@ def _validate_password(password, user):
         raise ValidationError({"password1": error.messages}) from error
 
 
-def create_account(*, actor, name, login_phone_number, password, email=None, locale=None, note=""):
-    note = User._meta.get_field("note").clean(note, None)
+def _clean_internal_texts(texts):
+    return {field: User._meta.get_field(field).clean(value, None) for field, value in texts.items()}
+
+
+def create_account(
+    *,
+    actor,
+    name,
+    login_phone_number,
+    password,
+    email=None,
+    locale=None,
+    note="",
+    sales_rep="",
+    customer_support="",
+):
     fields = {
         "name": name,
         "login_phone_number": login_phone_number,
         "email": email,
-        "note": note,
+        **_clean_internal_texts(
+            {"note": note, "sales_rep": sales_rep, "customer_support": customer_support}
+        ),
     }
     if locale is not None:
         fields["locale"] = locale
@@ -124,6 +140,32 @@ def is_protected_account_target(user, *, actor):
 def _has_custom_django_permissions(user):
     # Inactive users can still hold grants even when Django reports no effective permissions.
     return user.user_permissions.exists() or user.groups.filter(permissions__isnull=False).exists()
+
+
+def can_edit_account_details(user, *, actor):
+    return user.status not in {
+        AccountStatus.DELETION_REQUESTED,
+        AccountStatus.ANONYMIZED,
+    } and not is_protected_account_target(user, actor=actor)
+
+
+@transaction.atomic
+def update_account_internal_texts(*, actor, user_id, texts, expected):
+    current_actor, user = lock_admin_accounts(actor=actor, user_id=user_id)
+    if not can_edit_account_details(user, actor=current_actor):
+        raise AccountConflict("account_target_protected")
+    texts = _clean_internal_texts(texts)
+    current = {field: getattr(user, field) for field in texts}
+    # A retry of a saved request succeeds; any other difference means the draft is stale.
+    if current == texts:
+        return user
+    if current != expected:
+        raise AccountConflict("internal_texts_changed")
+    for field, value in texts.items():
+        setattr(user, field, value)
+    user.save(update_fields=[*texts, "updated_at"])
+    _audit(user, "user.internal_texts_updated", current_actor)
+    return user
 
 
 STATE_ACTIONS = {

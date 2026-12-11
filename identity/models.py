@@ -17,6 +17,10 @@ class AccountStatus(models.TextChoices):
     ANONYMIZED = "anonymized", "Anonymized"
 
 
+# Free text only administrators can read.
+INTERNAL_TEXT_FIELDS = ("note", "sales_rep", "customer_support")
+
+
 class User(AbstractBaseUser, PermissionsMixin):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     email = models.EmailField(unique=True, max_length=254, null=True, blank=True)
@@ -24,6 +28,9 @@ class User(AbstractBaseUser, PermissionsMixin):
     login_phone_number = models.CharField(max_length=16, unique=True, null=True, blank=True)
     name = models.CharField(max_length=150)
     note = models.CharField(max_length=1000, blank=True, default="")
+    # db_default keeps inserts from the previous release working during a rollout.
+    sales_rep = models.CharField(max_length=1000, blank=True, default="", db_default="")
+    customer_support = models.CharField(max_length=1000, blank=True, default="", db_default="")
     status = models.CharField(
         max_length=32,
         choices=AccountStatus.choices,

@@ -9,6 +9,7 @@ from memberships.models import Membership, MembershipPackage, MembershipPackageP
 
 pytestmark = pytest.mark.django_db
 USERS = "/api/v1/admin/users"
+INTERNAL_TEXT_FIELDS = ("note", "sales_rep", "customer_support")
 PASSWORD = "  Secure-Harvest-42!  "
 
 
@@ -932,46 +933,60 @@ def test_legacy_suspended_credentials_are_revoked_before_reactivation(
     assert list(AuditLog.objects.filter(user=user).order_by("pk").values()) == before_repeat_audits
 
 
-@pytest.mark.parametrize("note", ["", "Internal delivery instructions", "x" * 1000])
-def test_admin_create_note_is_private_to_authorized_detail(cms, active_user, note):
-    response = cms.post(USERS, payload(note=note), format="json")
+@pytest.mark.parametrize("field", INTERNAL_TEXT_FIELDS)
+@pytest.mark.parametrize(
+    "value", ["", "  Internal delivery instructions\nSecond line  ", "x" * 1000]
+)
+def test_admin_create_internal_text_is_private_to_authorized_detail(cms, active_user, field, value):
+    response = cms.post(USERS, payload(**{field: value}), format="json")
     assert response.status_code == 201
     user = User.objects.get(pk=response.json()["data"]["id"])
-    assert user.note == note
-    assert "note" not in response.json()["data"]
-    assert cms.get(f"{USERS}/{user.pk}").json()["data"]["note"] == note
+    assert getattr(user, field) == value
+    assert field not in response.json()["data"]
+    assert cms.get(f"{USERS}/{user.pk}").json()["data"][field] == value
     row = next(row for row in cms.get(USERS).json()["data"] if row["id"] == str(user.pk))
-    assert "note" not in row
+    assert field not in row
     audit = AuditLog.objects.get(user=user, action="user.created")
     assert audit.context == {"actor_user_id": str(active_user.pk)}
     suspended = cms.post(f"{USERS}/{user.pk}/suspend", {}, format="json")
-    assert suspended.status_code == 200 and "note" not in suspended.json()["data"]
+    assert suspended.status_code == 200 and field not in suspended.json()["data"]
 
 
-def test_admin_create_without_note_uses_empty_default(cms):
+def test_admin_create_stores_each_internal_text_separately(cms):
+    texts = {field: f"Value of {field}" for field in INTERNAL_TEXT_FIELDS}
+    response = cms.post(USERS, payload(**texts), format="json")
+    assert response.status_code == 201
+    data = cms.get(f"{USERS}/{response.json()['data']['id']}").json()["data"]
+    assert {field: data[field] for field in INTERNAL_TEXT_FIELDS} == texts
+
+
+def test_admin_create_without_internal_texts_uses_empty_default(cms):
     response = cms.post(USERS, payload(), format="json")
     assert response.status_code == 201
-    assert User.objects.get(pk=response.json()["data"]["id"]).note == ""
+    user = User.objects.get(pk=response.json()["data"]["id"])
+    assert [getattr(user, field) for field in INTERNAL_TEXT_FIELDS] == ["", "", ""]
 
 
-@pytest.mark.parametrize("note", ["x" * 1001, None, 123])
-def test_admin_create_invalid_note_cannot_leave_partial_user(cms, note):
+@pytest.mark.parametrize("field", INTERNAL_TEXT_FIELDS)
+@pytest.mark.parametrize("value", ["x" * 1001, None, 123])
+def test_admin_create_invalid_internal_text_cannot_leave_partial_user(cms, field, value):
     before = User.objects.count()
-    response = cms.post(USERS, payload(note=note), format="json")
+    response = cms.post(USERS, payload(**{field: value}), format="json")
     assert response.status_code == 400
     assert User.objects.count() == before
 
 
+@pytest.mark.parametrize("field", INTERNAL_TEXT_FIELDS)
 @pytest.mark.parametrize("action", ["suspend", "reactivate", "reset-password"])
-def test_account_actions_reject_unexpected_note(cms, action):
+def test_account_actions_reject_unexpected_internal_text(cms, action, field):
     user = target()
-    fields = {"note": "Do not update"}
+    fields = {field: "Do not update"}
     if action == "reset-password":
         fields.update(password1=PASSWORD, password2=PASSWORD)
     response = cms.post(f"{USERS}/{user.pk}/{action}", fields, format="json")
     assert response.status_code == 400
     user.refresh_from_db()
-    assert user.note == ""
+    assert getattr(user, field) == ""
 
 
 def test_admin_create_preserves_existing_browser_session(cms, active_user):
@@ -982,11 +997,129 @@ def test_admin_create_preserves_existing_browser_session(cms, active_user):
     assert cms.session["_auth_user_id"] != response.json()["data"]["id"]
 
 
-def test_user_note_is_unavailable_to_unauthorized_detail(client):
-    user = target(note="Private administrative information")
+@pytest.mark.parametrize("field", INTERNAL_TEXT_FIELDS)
+def test_internal_text_is_unavailable_to_unauthorized_detail(client, field):
+    user = target(**{field: "Private administrative information"})
     response = client.get(f"{USERS}/{user.pk}")
     assert response.status_code in {401, 403}
     assert b"Private administrative information" not in response.content
+
+
+def internal_text_update(user, **changes):
+    current = {field: getattr(user, field) for field in INTERNAL_TEXT_FIELDS}
+    return {
+        **current,
+        **changes,
+        **{f"expected_{field}": value for field, value in current.items()},
+    }
+
+
+def stored_internal_texts(user):
+    user.refresh_from_db()
+    return {field: getattr(user, field) for field in INTERNAL_TEXT_FIELDS}
+
+
+@pytest.mark.parametrize("status", ["active", "suspended"])
+def test_admin_updates_internal_texts(cms, active_user, status):
+    user = target(status, note="Old note", sales_rep="Old rep")
+    texts = {"note": "", "sales_rep": "  New rep\nHanoi ", "customer_support": "x" * 1000}
+    events = IdentityEvent.objects.filter(user=user).count()
+    response = cms.put(
+        f"{USERS}/{user.pk}/internal-texts", internal_text_update(user, **texts), format="json"
+    )
+    assert response.status_code == 200
+    assert response.json() == {"data": texts}
+    assert response["Cache-Control"] == "private, no-store"
+    assert stored_internal_texts(user) == texts
+    detail = cms.get(f"{USERS}/{user.pk}").json()["data"]
+    assert {field: detail[field] for field in INTERNAL_TEXT_FIELDS} == texts
+    assert detail["can_edit_internal_texts"] is True
+    audit = AuditLog.objects.get(user=user, action="user.internal_texts_updated")
+    assert audit.context == {"actor_user_id": str(active_user.pk)}
+    assert IdentityEvent.objects.filter(user=user).count() == events
+
+
+def test_admin_internal_text_update_replays_without_a_second_write(cms):
+    user = target()
+    body = internal_text_update(user, sales_rep="Lan")
+    for _ in range(2):
+        response = cms.put(f"{USERS}/{user.pk}/internal-texts", body, format="json")
+        assert response.status_code == 200
+    assert AuditLog.objects.filter(user=user, action="user.internal_texts_updated").count() == 1
+
+
+def test_admin_internal_text_update_rejects_a_stale_draft(cms):
+    user = target()
+    stale = internal_text_update(user, note="Mine")
+    User.objects.filter(pk=user.pk).update(sales_rep="Someone else")
+    response = cms.put(f"{USERS}/{user.pk}/internal-texts", stale, format="json")
+    assert response.status_code == 409
+    assert response.json() == {"errors": [{"code": "internal_texts_changed"}]}
+    assert stored_internal_texts(user) == {
+        "note": "",
+        "sales_rep": "Someone else",
+        "customer_support": "",
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"note": "x" * 1001},
+        {"sales_rep": None},
+        {"customer_support": 123},
+        {"name": "Other"},
+        {"expected_note": None},
+    ],
+)
+def test_admin_internal_text_update_rejects_invalid_input(cms, change):
+    user = target()
+    body = {**internal_text_update(user, note="Valid"), **change}
+    response = cms.put(f"{USERS}/{user.pk}/internal-texts", body, format="json")
+    assert response.status_code == 400
+    assert stored_internal_texts(user) == dict.fromkeys(INTERNAL_TEXT_FIELDS, "")
+
+
+@pytest.mark.parametrize("missing", ["note", "expected_sales_rep"])
+def test_admin_internal_text_update_requires_every_field(cms, missing):
+    user = target()
+    body = internal_text_update(user, note="Valid")
+    del body[missing]
+    response = cms.put(f"{USERS}/{user.pk}/internal-texts", body, format="json")
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("kind", ["self", "staff", "admin", "anonymized", "deletion_requested"])
+def test_admin_internal_texts_are_read_only_for_protected_accounts(cms, active_user, kind):
+    if kind == "self":
+        user = active_user
+    elif kind == "admin":
+        user = target()
+        user.groups.add(Group.objects.get(name="website_admin"))
+    elif kind == "staff":
+        user = target(is_staff=True)
+    else:
+        user = target(kind)
+    assert cms.get(f"{USERS}/{user.pk}").json()["data"]["can_edit_internal_texts"] is False
+    response = cms.put(
+        f"{USERS}/{user.pk}/internal-texts",
+        internal_text_update(user, note="Changed"),
+        format="json",
+    )
+    assert response.status_code == 409
+    assert response.json() == {"errors": [{"code": "account_target_protected"}]}
+    assert stored_internal_texts(user)["note"] == ""
+
+
+def test_admin_internal_text_update_requires_authorization(client):
+    user = target()
+    response = client.put(
+        f"{USERS}/{user.pk}/internal-texts",
+        internal_text_update(user, note="Changed"),
+        content_type="application/json",
+    )
+    assert response.status_code in {401, 403}
+    assert stored_internal_texts(user)["note"] == ""
 
 
 @pytest.mark.parametrize(
