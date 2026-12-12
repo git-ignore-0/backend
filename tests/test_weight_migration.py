@@ -36,6 +36,10 @@ LEGACY = ("commerce", "0018_admin_store_order_creation")
 EXPANDED = ("commerce", "0019_product_sale_mode")
 FARMS_BEFORE_SNAPSHOTS = ("farms", "0009_farmer_supply_requests")
 FARMS_WITH_SNAPSHOTS = ("farms", "0010_stock_batch_unit_snapshots")
+# memberships 0053 requires commerce 0029, beyond both sale-mode test schemas.
+BEFORE_STORE_VOUCHERS = ("memberships", "0052_remove_csa_purchase_quote_nonce")
+LEGACY_TARGETS = [BEFORE_STORE_VOUCHERS, FARMS_BEFORE_SNAPSHOTS, LEGACY]
+EXPANDED_TARGETS = [BEFORE_STORE_VOUCHERS, FARMS_BEFORE_SNAPSHOTS, EXPANDED]
 CHECKOUT = "/api/v1/public/store-checkouts"
 CONTRACT_V2 = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
 
@@ -108,13 +112,10 @@ def test_sale_mode_migration_preserves_legacy_catalog_csa_and_supply_identity(
 
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
-    other_targets = [target for target in latest if target[0] not in {"commerce", "farms"}]
-    prior = [*other_targets, FARMS_BEFORE_SNAPSHOTS, LEGACY]
-    migration = [*other_targets, FARMS_BEFORE_SNAPSHOTS, EXPANDED]
     try:
-        executor.migrate(prior)
-        old_apps = executor.loader.project_state(prior).apps
+        old_apps = executor.migrate(LEGACY_TARGETS).apps
         fields = historical_fields(old_apps)
+        assert {"sale_mode", "min_order_quantity"}.isdisjoint(fields[("commerce", "Product")])
         before = ledger(old_apps, fields)
         assert before[("commerce", "Product")][0]["unit_size"] == Decimal("1.000")
         assert before[("farms", "FarmProductStockBatch")][0]["quantity_units"] == 8
@@ -122,10 +123,9 @@ def test_sale_mode_migration_preserves_legacy_catalog_csa_and_supply_identity(
 
         executor = MigrationExecutor(connection)
         old_history = set(executor.loader.applied_migrations)
-        executor.migrate(migration)
+        upgraded_apps = executor.migrate(EXPANDED_TARGETS).apps
         executor = MigrationExecutor(connection)
-        assert set(executor.loader.applied_migrations) - old_history == {EXPANDED}
-        upgraded_apps = executor.loader.project_state(migration).apps
+        assert set(executor.loader.applied_migrations) == old_history | {EXPANDED}
         assert ledger(upgraded_apps, fields) == before
         assert set(Product.objects.values_list("sale_mode", "min_order_quantity")) == {
             ("unit", None)
@@ -133,11 +133,11 @@ def test_sale_mode_migration_preserves_legacy_catalog_csa_and_supply_identity(
 
         # Validate old writers against the expanded schema before rolling back.
         verify_legacy_orm_writes_new_schema(old_apps, product.pk)
-        executor.migrate(prior)
+        restored_apps = executor.migrate(LEGACY_TARGETS).apps
         executor = MigrationExecutor(connection)
         assert set(executor.loader.applied_migrations) == old_history
-        assert ledger(executor.loader.project_state(prior).apps, fields) == before
-        executor.migrate(migration)
+        assert ledger(restored_apps, fields) == before
+        upgraded_apps = executor.migrate(EXPANDED_TARGETS).apps
         assert ledger(upgraded_apps, fields) == before
     finally:
         MigrationExecutor(connection).migrate(latest)
@@ -189,12 +189,9 @@ def test_sale_mode_migration_blocks_rollback_with_weight_data(payment_settings, 
         assert not Product.objects.filter(sale_mode="weight").exists()
 
     executor = MigrationExecutor(connection)
-    latest = executor.loader.graph.leaf_nodes()
-    prior = [target for target in latest if target[0] not in {"commerce", "farms"}]
-    prior += [FARMS_BEFORE_SNAPSHOTS, LEGACY]
     try:
         with pytest.raises(RuntimeError, match="WEIGHT data"):
-            executor.migrate(prior)
+            executor.migrate(LEGACY_TARGETS)
         if weight_record == "product":
             assert Product.objects.get(pk=store_product.pk).sale_mode == "weight"
         else:
