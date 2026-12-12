@@ -26,7 +26,9 @@ from commerce.store_orders import (
     _address_for_checkout,
     _lock_checkout_identity,
     _reference_code,
-    _translation,
+    _store_line_snapshots,
+    invoice_line_translations,
+    prefetch_invoice_names,
 )
 from farms.models import Farm, FarmProduct
 from identity.locks import lock_user_for_shared_read
@@ -342,6 +344,15 @@ def configure_companion_delivery(*, round_id, actor, version=None, **values):
         ]
     )
     return row
+
+
+def selection_line_payload(product_id, quantity, snapshot):
+    """Keep invoice translations out of selection responses and saved events."""
+    return {
+        "product_id": str(product_id),
+        "quantity": quantity,
+        **{k: v for k, v in snapshot.items() if k not in {"names", "unit_labels"}},
+    }
 
 
 def _event(selection, action, actor=None, **context):
@@ -670,12 +681,14 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
         else:
             group_id = product.csa_quota_group_id
             cost = product.csa_quota_cost
-            translation = _translation(product, locale)
+            fields = _store_line_snapshots(product, locale)
             snapshot = {
-                "sku": product.sku,
-                "name": translation.name,
-                "unit_size": str(product.unit_size),
-                "unit_label": product.unit_label_vi if locale == "vi" else product.unit_label_en,
+                "sku": fields["sku_snapshot"],
+                "name": fields["name_snapshot"],
+                "names": fields["names_snapshot"],
+                "unit_size": str(fields["unit_size_snapshot"]),
+                "unit_label": fields["unit_label_snapshot"],
+                "unit_labels": fields["unit_labels_snapshot"],
                 "quota_group_id": str(group_id),
                 "quota_cost": str(cost),
                 "unit_price_vnd": product.retail_price_vnd,
@@ -777,7 +790,7 @@ def save_selection(*, round_id, user, lines, locale="vi", now=None, expected_rev
         "saved",
         user,
         revision=selection.revision,
-        lines=[{"product_id": str(p.pk), "quantity": q, **snapshot} for p, q, snapshot in draft],
+        lines=[selection_line_payload(p.pk, q, snapshot) for p, q, snapshot in draft],
     )
     return selection
 
@@ -916,16 +929,19 @@ def _write_order(selection):
         order.locale = selection.locale
         order.save(update_fields=["locale", "updated_at"])
         order.lines.all().delete()
+    prefetch_invoice_names([line for line in lines if line.snapshot.get("names") is None])
     for position, line in enumerate(lines):
         s = line.snapshot
-        StoreOrderLine.objects.create(
+        order_line = StoreOrderLine(
             order=order,
-            product_id=line.product_id,
+            product=line.product,
             position=position,
             sku_snapshot=s["sku"],
             name_snapshot=s["name"],
-            unit_size_snapshot=s["unit_size"],
+            names_snapshot=s.get("names"),
+            unit_size_snapshot=Decimal(s["unit_size"]),
             unit_label_snapshot=s["unit_label"],
+            unit_labels_snapshot=s.get("unit_labels"),
             unit_price_vnd_snapshot=s["unit_price_vnd"],
             sale_mode_snapshot=SaleMode.UNIT,
             quantity=line.quantity,
@@ -940,6 +956,12 @@ def _write_order(selection):
             ordered_cash_quantity=0,
             ordered_cash_subtotal_vnd=0,
         )
+        # Older selections had one language. Freeze available translations at order creation.
+        if order_line.names_snapshot is None or order_line.unit_labels_snapshot is None:
+            translations = invoice_line_translations(order_line, order)
+            order_line.names_snapshot = translations["names"]
+            order_line.unit_labels_snapshot = translations["unit_labels"]
+        order_line.save(force_insert=True)
 
 
 @transaction.atomic

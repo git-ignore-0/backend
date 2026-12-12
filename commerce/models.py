@@ -616,11 +616,14 @@ class StoreOrderLine(models.Model):
     position = models.PositiveSmallIntegerField()
     sku_snapshot = models.CharField(max_length=80)
     name_snapshot = models.CharField(max_length=200)
+    # NULL identifies legacy lines that only captured the order language.
+    names_snapshot = models.JSONField(null=True, editable=False)
     sale_mode_snapshot = models.CharField(
         max_length=6, choices=SaleMode.choices, default=SaleMode.UNIT, db_default="unit"
     )
     unit_size_snapshot = models.DecimalField(max_digits=10, decimal_places=3)
     unit_label_snapshot = models.CharField(max_length=40)
+    unit_labels_snapshot = models.JSONField(null=True, editable=False)
     unit_price_vnd_snapshot = models.PositiveBigIntegerField()
     # Current quantities: as ordered until prepared, then as prepared (never more).
     quantity = models.PositiveIntegerField()

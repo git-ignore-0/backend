@@ -22,9 +22,11 @@ from commerce.models import (
     StoreStockReservation,
 )
 from commerce.store_orders import StoreOrderError
+from commerce.store_views import order_payload
 from farms.models import FarmProductStockBatch
 from identity.models import AccountStatus, User
 from memberships import csa_rounds as service
+from memberships.csa_payloads import selection_payload
 from memberships.models import (
     CSAQuotaHold,
     CSASelection,
@@ -787,6 +789,84 @@ def test_csa_catalog_uses_actual_hold_and_legacy_snapshot(context, target):
     assert client.get(path).json()["data"] == []
     with pytest.raises(service.CSARoundError, match="csa_product_unavailable"):
         save(context)
+
+
+def test_invoice_keeps_translations_private_to_order_detail(context):
+    _, product, _, round_, _ = context
+    product.unit_label_vi, product.unit_label_en = "túi", "bag"
+    product.save(update_fields=["unit_label_vi", "unit_label_en"])
+    selection = save(context)
+    public_line = selection_payload(selection)["lines"][0]
+    assert "names" not in public_line and "unit_labels" not in public_line
+    assert selection.events.get(action="saved").context["lines"] == [public_line]
+    product.translations.filter(locale="en").update(name="New tomato")
+    Product.objects.filter(pk=product.pk).update(unit_label_en="box")
+    service.process_round(round_.pk, now=round_.closes_at)
+    selection.refresh_from_db()
+    line = selection.order.lines.get()
+    assert line.names_snapshot == {"vi": "Cà chua", "en": "Tomato"}
+    assert line.unit_labels_snapshot == {"vi": "túi", "en": "bag"}
+
+
+@pytest.mark.parametrize(("first", "last"), [("vi", "en"), ("en", "vi")])
+def test_legacy_csa_line_keeps_original_language_when_selection_locale_changes(
+    context, first, last
+):
+    _, product, _, round_, _ = context
+    product.unit_label_vi, product.unit_label_en = "túi", "bag"
+    product.save(update_fields=["unit_label_vi", "unit_label_en"])
+    selection = save(context, locale=first)
+    held = selection.lines.get()
+    held.snapshot.pop("names")
+    held.snapshot.pop("unit_labels", None)
+    held.save(update_fields=["snapshot"])
+    selection = save(context, locale=last, expected_revision=selection.revision)
+    service.process_round(round_.pk, now=round_.closes_at)
+    selection.refresh_from_db()
+    line = order_payload(selection.order, admin=True)["lines"][0]
+    assert line["name"] == held.snapshot["name"]
+    assert line["names"] == {"vi": "Cà chua", "en": "Tomato"}
+    assert line["unit_labels"] == {"vi": "túi", "en": "bag"}
+
+    # A later rename must not put the old name in the opposite language.
+    product.translations.filter(locale=first).update(name="Renamed")
+    renamed = order_payload(selection.order, admin=True)["lines"][0]
+    assert renamed["names"] == line["names"]
+
+    # Orders written before bilingual snapshots also need a safe read path.
+    selection.order.lines.update(names_snapshot=None, unit_labels_snapshot=None)
+    legacy = order_payload(selection.order, admin=True)["lines"][0]
+    assert legacy["names"] == line["names"]
+    Product.objects.filter(pk=product.pk).update(unit_label_vi="kg", unit_label_en="kg")
+    ambiguous = order_payload(selection.order, admin=True)["lines"][0]
+    assert ambiguous["names"] == {}
+    assert ambiguous["name"] == held.snapshot["name"]
+    assert ambiguous["unit_labels"] == {}
+
+
+@pytest.mark.parametrize("locale", ["vi", "en"])
+@pytest.mark.parametrize("legacy", ["selection", "order"])
+def test_legacy_csa_invoice_preserves_renamed_product_with_shared_unit(context, locale, legacy):
+    _, product, _, round_, _ = context
+    selection = save(context, locale=locale)
+    held = selection.lines.get()
+    original = held.snapshot["name"]
+    assert product.unit_label_vi == product.unit_label_en == "kg"
+    if legacy == "selection":
+        held.snapshot.pop("names")
+        held.snapshot.pop("unit_labels")
+        held.save(update_fields=["snapshot"])
+        product.translations.filter(locale=locale).update(name="Renamed")
+
+    service.process_round(round_.pk, now=round_.closes_at)
+    selection.refresh_from_db()
+    if legacy == "order":
+        selection.order.lines.update(names_snapshot=None, unit_labels_snapshot=None)
+        product.translations.filter(locale=locale).update(name="Renamed")
+
+    line = order_payload(selection.order, admin=True)["lines"][0]
+    assert line["name"] == original
+    assert line["names"] == {}
 
 
 def test_held_selection_keeps_terms_after_resale_and_cannot_recreate_hold_after_reopen(context):

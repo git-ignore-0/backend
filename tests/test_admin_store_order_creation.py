@@ -846,6 +846,17 @@ def test_insufficient_farm_stock_rolls_back_everything(admin, store_product, pay
         assert not model.objects.exists(), model
 
 
+@pytest.mark.parametrize("status", ["preparing", "delivered"])
+def test_recorded_invoice_translations(admin, store_product, payment_settings, status):
+    store_product.unit_label_vi = "túi"
+    store_product.unit_label_en = "bag"
+    store_product.save(update_fields=["unit_label_vi", "unit_label_en"])
+    created = create_recorded(admin, recorded_body(store_product, status=status))
+    line = created["lines"][0]
+    assert line["names"] == {"vi": "Cà chua", "en": "Tomato"}
+    assert line["unit_labels"] == {"vi": "túi", "en": "bag"}
+
+
 def test_delivered_does_not_change_stock(admin, store_product, payment_settings):
     before = list(FarmProductStockBatch.objects.values_list("pk", "quantity_units"))
     body = recorded_body(store_product, status="delivered", quantity=3)

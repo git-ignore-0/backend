@@ -227,6 +227,37 @@ def test_guest_checkout_snapshots_price_shipping_and_reserves_stock(
 
 
 @pytest.mark.django_db
+def test_invoice_names_keep_checkout_translations_and_support_legacy_lines(
+    store_product, payment_settings
+):
+    from commerce.store_views import order_payload
+
+    store_product.unit_label_vi, store_product.unit_label_en = "túi", "bag"
+    store_product.save(update_fields=["unit_label_vi", "unit_label_en"])
+    response = APIClient().post(
+        "/api/v1/public/store-checkouts", guest_payload(store_product), format="json"
+    )
+    assert response.status_code == 201
+    data = response.json()["data"]
+    assert {"names", "unit_labels"}.isdisjoint(data["lines"][0])
+    order = StoreOrder.objects.get(pk=data["id"])
+    store_product.translations.filter(locale="vi").update(name="Tên mới")
+    store_product.translations.filter(locale="en").update(name="New tomato")
+    Product.objects.filter(pk=store_product.pk).update(unit_label_en="sack")
+    line = order_payload(order, admin=True)["lines"][0]
+    assert line["names"] == {"vi": "Cà chua", "en": "Tomato"}
+    assert line["unit_labels"] == {"vi": "túi", "en": "bag"}
+
+    order.lines.update(names_snapshot=None, unit_labels_snapshot=None)
+    line = order_payload(order, admin=True)["lines"][0]
+    assert line["names"] == {"vi": "Cà chua", "en": "New tomato"}
+    assert line["unit_labels"] == {"vi": "túi", "en": "sack"}
+    Product.objects.filter(pk=store_product.pk).update(unit_size=2)
+    line = order_payload(order, admin=True)["lines"][0]
+    assert line["unit_labels"].get("en", line["unit_label"]) == "túi"
+
+
+@pytest.mark.django_db
 def test_order_images_use_current_primary_image_without_changing_order_snapshot(
     store_product, payment_settings
 ):

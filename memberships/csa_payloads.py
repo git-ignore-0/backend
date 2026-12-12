@@ -41,7 +41,7 @@ def selection_payload(row, *, admin=False):
         "order_id": str(row.order_id) if row.order_id else None,
         "reopen_until": row.reopen_until.isoformat() if row.reopen_until else None,
         "lines": [
-            {"product_id": str(line.product_id), "quantity": line.quantity, **line.snapshot}
+            domain.selection_line_payload(line.product_id, line.quantity, line.snapshot)
             for line in row.lines.all()
         ],
         "server_time": timezone.now().isoformat(),

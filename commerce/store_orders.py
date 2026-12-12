@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
-from django.db.models import F, Q, Sum
+from django.db.models import F, Prefetch, Q, Sum, prefetch_related_objects
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.views.decorators.debug import sensitive_variables
@@ -26,6 +26,7 @@ from commerce.models import (
     STORE_LEGACY_ALLOCATION_MAX_QUANTITY,
     CatalogTreeLock,
     Product,
+    ProductTranslation,
     ShippingAddress,
     StoreOrder,
     StoreOrderAction,
@@ -306,11 +307,6 @@ def _active_membership_for_user(user, *, lock=False, as_of=None):
         {MembershipStatus.ACTIVE} if lock else {MembershipStatus.ACTIVE, MembershipStatus.SCHEDULED}
     )
     return membership if membership.status in eligible_statuses else None
-
-
-def _translation(product, locale):
-    translations = {item.locale: item for item in product.translations.all()}
-    return translations.get(locale) or translations.get("vi") or translations.get("en")
 
 
 def active_product_stock_totals(
@@ -861,14 +857,64 @@ def create_store_checkout(*, user, payload):
     return _create_store_checkout(user=user, payload=payload, key=key, fingerprint=fingerprint)
 
 
+def _product_names(product):
+    return {item.locale: item.name for item in product.translations.all() if item.name}
+
+
+def _product_unit_labels(product):
+    return {"vi": product.unit_label_vi, "en": product.unit_label_en}
+
+
+def prefetch_invoice_names(lines):
+    prefetch_related_objects(
+        lines,
+        Prefetch(
+            "product__translations",
+            queryset=ProductTranslation.objects.only("product_id", "locale", "name"),
+        ),
+    )
+
+
+def invoice_line_translations(line, order):
+    names = line.names_snapshot
+    labels = line.unit_labels_snapshot
+    if labels is None:
+        product = line.product
+        labels = _product_unit_labels(product)
+        if (
+            product.sale_mode != line.sale_mode_snapshot
+            or product.unit_size != line.unit_size_snapshot
+            or line.unit_label_snapshot not in labels.values()
+        ):
+            # The catalog no longer describes this pack. Use the saved label in both languages.
+            labels = {}
+    if names is None:
+        names = _product_names(line.product)
+        if order.source != StoreOrderSource.CSA_ROUND:
+            names[order.locale] = line.name_snapshot
+        elif line.name_snapshot not in names.values():
+            # A retained CSA line can predate the selection's last language change.
+            # Only assign a renamed product to a language when its pack identifies it.
+            matches = [lang for lang, label in labels.items() if label == line.unit_label_snapshot]
+            if len(matches) == 1:
+                names[matches[0]] = line.name_snapshot
+            else:
+                # Without a reliable language, print the saved name in either locale.
+                names = {}
+    return {"names": names, "unit_labels": labels}
+
+
 def _store_line_snapshots(product, locale):
-    translation = _translation(product, locale)
+    names = _product_names(product)
+    labels = _product_unit_labels(product)
     return {
         "sku_snapshot": product.sku,
-        "name_snapshot": translation.name if translation else product.sku,
+        "name_snapshot": names.get(locale) or names.get("vi") or names.get("en") or product.sku,
+        "names_snapshot": names,
         "sale_mode_snapshot": product.sale_mode,
         "unit_size_snapshot": product.unit_size,
-        "unit_label_snapshot": product.unit_label_vi if locale == "vi" else product.unit_label_en,
+        "unit_label_snapshot": labels[locale],
+        "unit_labels_snapshot": labels,
     }
 
 

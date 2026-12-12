@@ -78,7 +78,9 @@ from commerce.store_orders import (
     edit_store_order_note,
     get_or_create_store_order_share_token,
     get_shared_store_order,
+    invoice_line_translations,
     order_overdue,
+    prefetch_invoice_names,
     prepare_store_order,
     preview_store_quote,
     reconcile_csa_order,
@@ -158,7 +160,7 @@ def public_store_scope_error(request):
     return response
 
 
-def _line_payload(line, request=None, *, version=1):
+def _line_payload(line, request=None, *, version=1, invoice_order=None):
     return {
         "id": str(line.pk),
         "product_id": str(line.product_id),
@@ -169,6 +171,7 @@ def _line_payload(line, request=None, *, version=1):
         ),
         "sku": line.sku_snapshot,
         "name": line.name_snapshot,
+        **(invoice_line_translations(line, invoice_order) if invoice_order else {}),
         "unit_size": str(line.unit_size_snapshot),
         "unit_label": line.unit_label_snapshot,
         "unit_price_vnd": str(line.unit_price_vnd_snapshot),
@@ -224,6 +227,8 @@ def order_payload(
         )
     version = commerce_contract(request)
     require_order_contract(order, version, lines=lines)
+    if admin:
+        prefetch_invoice_names([line for line in lines if line.names_snapshot is None])
     result = {
         "id": str(order.pk),
         "can_buy_again": _can_buy_again(order, viewer),
@@ -235,7 +240,10 @@ def order_payload(
         "payment_status": order.payment_status,
         "payment_qr": store_order_payment_qr(order) if with_payment else None,
         "locale": order.locale,
-        "lines": [_line_payload(line, request, version=version) for line in lines],
+        "lines": [
+            _line_payload(line, request, version=version, invoice_order=order if admin else None)
+            for line in lines
+        ],
         "shipping_address": {
             "recipient_name": order.recipient_name_snapshot,
             "phone_number": order.phone_e164_snapshot,
