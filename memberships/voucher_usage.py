@@ -8,7 +8,7 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
-from memberships.coupons import check_coupon_customer
+from memberships.coupons import CouponError, check_coupon_customer
 from memberships.models import CouponUsage, CSACoupon
 
 
@@ -25,17 +25,26 @@ def lock_coupons(coupon_ids):
     )
 
 
+def _source(purchase_request, store_order):
+    """The single thing a use belongs to, as ``(CouponUsage field, object, its owner id)``."""
+    if (purchase_request is None) == (store_order is None):
+        raise ValueError("A voucher use has exactly one source")
+    if store_order is None:
+        return "purchase_request", purchase_request, purchase_request.user_id
+    return "store_order", store_order, store_order.buyer_user_id
+
+
 @transaction.atomic
-def consume_coupon(*, coupon, user, purchase_request):
+def consume_coupon(*, coupon, user, purchase_request=None, store_order=None):
+    """Always verify the owner and remaining uses against the locked row."""
+    field, source, owner_id = _source(purchase_request, store_order)
     coupon = CSACoupon.objects.select_for_update().get(pk=coupon.pk)
     check_coupon_customer(coupon=coupon, user=user)
     if coupon.used_count >= coupon.usage_limit:
-        from memberships.coupons import CouponError
-
         raise CouponError("coupon_usage_exhausted")
-    if purchase_request.coupon_id != coupon.pk or purchase_request.user_id != user.pk:
+    if source.coupon_id != coupon.pk or owner_id != user.pk:
         raise ValueError("Voucher source and owner must match")
-    usage = CouponUsage.objects.create(coupon=coupon, user=user, purchase_request=purchase_request)
+    usage = CouponUsage.objects.create(coupon=coupon, user=user, **{field: source})
     # Only the locked counter changes. Live CSA catalog references are irrelevant
     # to this consumption; DB constraints still enforce the count bounds.
     CSACoupon.objects.filter(pk=coupon.pk).update(
@@ -45,8 +54,9 @@ def consume_coupon(*, coupon, user, purchase_request):
 
 
 @transaction.atomic
-def release_coupon(*, purchase_request, reason):
-    usage = CouponUsage.objects.filter(purchase_request=purchase_request).first()
+def release_coupon(*, purchase_request=None, store_order=None, reason):
+    field, source, _owner_id = _source(purchase_request, store_order)
+    usage = CouponUsage.objects.filter(**{field: source}).first()
     if usage is None:
         return False
     coupon = CSACoupon.objects.select_for_update().get(pk=usage.coupon_id)

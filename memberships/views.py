@@ -1912,9 +1912,6 @@ class AdminCouponListView(APIView):
         serializer = AdminCouponWriteSerializer(data=request.data)
         if not serializer.is_valid():
             return _coupon_input_error(serializer.errors)
-        # Store orders take no voucher any more; only older Store vouchers stay readable.
-        if serializer.validated_data.get("application_scope", "csa") != "csa":
-            return _coupon_input_error({"application_scope": ["csa_only"]})
         try:
             coupon = save_admin_coupon(data=serializer.validated_data)
         except CouponError as error:

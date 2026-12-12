@@ -94,6 +94,7 @@ from content.creation_receipts import creation_receipt_meta, find_creation_recei
 from content.permissions import IsWebsiteAdmin
 from memberships.csa_payloads import round_payload, selection_payload
 from memberships.permissions import HasMembershipSelfScopes
+from memberships.throttles import StoreVoucherThrottle
 
 
 def no_store(response):
@@ -242,6 +243,9 @@ def order_payload(
         },
         "subtotal_vnd": str(order.subtotal_vnd),
         "ordered_subtotal_vnd": str(order.ordered_subtotal_vnd),
+        "coupon": order.coupon_snapshot,
+        "discount_amount_vnd": str(order.discount_amount_vnd),
+        "ordered_discount_amount_vnd": str(order.ordered_discount_amount_vnd),
         "shipping_fee_vnd": str(order.shipping_fee_vnd),
         "delivery_date": order.delivery_date.isoformat() if order.delivery_date else None,
         "is_overdue": order_overdue(order, today=timezone.now().astimezone(VIETNAM).date()),
@@ -425,6 +429,7 @@ class PublicStoreDeliveryDatesView(StoreAPIView):
 
 class PublicStoreQuoteView(StoreAPIView):
     permission_classes = [AllowAny]
+    throttle_classes = [StoreVoucherThrottle]
 
     def post(self, request):
         if error_response := public_store_scope_error(request):
@@ -442,6 +447,7 @@ class PublicStoreQuoteView(StoreAPIView):
 
 class PublicStoreCheckoutView(StoreAPIView):
     permission_classes = [AllowAny]
+    throttle_classes = [StoreVoucherThrottle]
 
     def post(self, request):
         if error_response := public_store_scope_error(request):

@@ -386,8 +386,16 @@ class StoreQuoteLineSerializer(StoreSaleLineSerializer):
     use_quota = serializers.BooleanField()
 
 
+class StoreCouponCodeField(serializers.CharField):
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
 class StoreQuoteSerializer(StrictSerializer):
     delivery_date = serializers.DateField()
+    coupon_code = StoreCouponCodeField(required=False, max_length=64)
     guest = StoreGuestAddressSerializer(required=False)
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     lines = StoreQuoteLineSerializer(
@@ -397,6 +405,7 @@ class StoreQuoteSerializer(StrictSerializer):
 
 class StoreCheckoutSerializer(StrictSerializer):
     delivery_date = serializers.DateField()
+    coupon_code = StoreCouponCodeField(required=False, max_length=64)
     idempotency_key = serializers.UUIDField()
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     lines = StoreCheckoutLineSerializer(

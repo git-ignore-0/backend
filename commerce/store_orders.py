@@ -69,6 +69,7 @@ from farms.stock import (
 from identity.locks import lock_user_for_shared_read
 from identity.models import User
 from members.administrative_units import province_exists, ward_choices
+from memberships.coupons import CouponError, store_coupon_quote, store_discount_vnd
 from memberships.models import (
     Membership,
     MembershipCycleQuota,
@@ -88,6 +89,7 @@ from memberships.services import (
     return_quota_units,
     sync_membership_status,
 )
+from memberships.voucher_usage import consume_coupon, release_coupon
 from referrals.store_rewards import (
     evaluate_store_referral_reward,
     lock_store_referral_referrer,
@@ -733,7 +735,19 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False):
     ).get(delivery_date)
     free_shipping = benefit is not None
     shipping_fee = 0 if free_shipping else area.shipping_fee_vnd
-    total = subtotal + shipping_fee
+    # The code row is locked last, after every catalog, identity, quota and stock row.
+    coupon, coupon_snapshot, discount = None, None, 0
+    if payload.get("coupon_code") is not None:
+        try:
+            coupon, coupon_snapshot, discount = store_coupon_quote(
+                code=payload["coupon_code"],
+                user=user,
+                subtotal_vnd=subtotal,
+                lock=lock,
+            )
+        except CouponError as error:
+            raise StoreOrderError(error.code) from error
+    total = subtotal - discount + shipping_fee
     if total > MAX_STORE_ORDER_AMOUNT_VND:
         raise StoreOrderError("store_order_amount_out_of_range")
     if check_expected:
@@ -758,6 +772,9 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False):
         "subtotal": subtotal,
         "shipping_fee": shipping_fee,
         "total": total,
+        "coupon": coupon,
+        "coupon_snapshot": coupon_snapshot,
+        "discount": discount,
         "free_shipping": free_shipping,
         "delivery_date": delivery_date,
         "normal_shipping_fee": area.shipping_fee_vnd,
@@ -771,6 +788,8 @@ def preview_store_quote(*, user, payload):
         "delivery_date": quote["delivery_date"].isoformat(),
         "shipping_discount_reason": "csa_companion_delivery" if quote["free_shipping"] else None,
         "subtotal_vnd": str(quote["subtotal"]),
+        "coupon": quote["coupon_snapshot"],
+        "discount_amount_vnd": str(quote["discount"]),
         "shipping_fee_vnd": str(quote["shipping_fee"]),
         "total_vnd": str(quote["total"]),
         "shipping_address_updated_at": quote["address_updated_at"].isoformat()
@@ -905,7 +924,11 @@ def _create_store_checkout(*, user, payload, key, fingerprint):
         subtotal_vnd=subtotal,
         shipping_fee_vnd=shipping_fee,
         total_vnd=total,
+        coupon=quote["coupon"],
+        coupon_snapshot=quote["coupon_snapshot"],
+        discount_amount_vnd=quote["discount"],
         ordered_subtotal_vnd=subtotal,
+        ordered_discount_amount_vnd=quote["discount"],
         ordered_total_vnd=total,
         delivery_date=quote["delivery_date"],
         shipping_benefit_snapshot=benefit,
@@ -948,6 +971,11 @@ def _create_store_checkout(*, user, payload, key, fingerprint):
                 for quota, units in reservations
             ]
         )
+    if quote["coupon"]:
+        try:
+            consume_coupon(coupon=quote["coupon"], user=user, store_order=order)
+        except CouponError as error:
+            raise StoreOrderError(error.code) from error
     return order, guest_token, True
 
 
@@ -1552,7 +1580,11 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
         _consume_reserved_quota(order, actor, order_lines.values())
     _release_reservations(order, "prepared")
     order.subtotal_vnd = sum(line.cash_subtotal_vnd for line in order_lines.values())
-    order.total_vnd = order.subtotal_vnd + order.shipping_fee_vnd
+    if order.coupon_snapshot:
+        order.discount_amount_vnd = store_discount_vnd(
+            order.coupon_snapshot, subtotal_vnd=order.subtotal_vnd
+        )
+    order.total_vnd = order.subtotal_vnd - order.discount_amount_vnd + order.shipping_fee_vnd
     if not order.total_vnd:
         order.payment_status = StorePaymentStatus.NOT_REQUIRED
     order.status = StoreOrderStatus.PENDING_DELIVERY
@@ -1561,6 +1593,7 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
     order.save(
         update_fields=[
             "subtotal_vnd",
+            "discount_amount_vnd",
             "total_vnd",
             "payment_status",
             "status",
@@ -1718,12 +1751,18 @@ def _restore_committed_stock(order, actor, *, cause=StoreStockMovementCause.NONE
             )
 
 
-def _cancel_resources(order, actor, reason, *, cause=StoreStockMovementCause.NONE):
+def _cancel_resources(
+    order, actor, reason, *, reservation_reason=None, cause=StoreStockMovementCause.NONE
+):
     """Give back what the order holds: stock taken goes back to its own batches."""
     _restore_committed_stock(order, actor, cause=cause)
     if order.prepared_at is not None:
         _reverse_store_quota(order, actor, reason)
-    _release_reservations(order, reason)
+    # Keep the full Admin note on the order and quota reversal. Stock holds a short code.
+    _release_reservations(order, reservation_reason or reason)
+    # Lock the coupon last, after stock and quota.
+    if order.coupon_id is not None:
+        release_coupon(store_order=order, reason="order_cancelled")
 
 
 @transaction.atomic
@@ -1752,7 +1791,7 @@ def cancel_store_order(
     csa = CSASelection.objects.filter(order=order).first()
     if csa:
         _cancel_locked(csa, actor, reason)
-    _cancel_resources(order, actor, reason)
+    _cancel_resources(order, actor, reason, reservation_reason="admin_cancelled")
     _mark_cancelled(order, actor, reason, refunded=refunded)
     _record_action(
         order,

@@ -1986,13 +1986,25 @@ class MembershipUsageReversal(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class StoreVoucherWindow(models.Model):
+    """At most one minute of voucher request times per buyer, shared across workers."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, primary_key=True, related_name="+", on_delete=models.CASCADE
+    )
+    timestamps = models.JSONField(default=list)
+
+
 class CouponUsage(models.Model):
-    """One CSA purchase per consumption; NULL slot permits reuse after release on MySQL."""
+    """One CSA purchase or Store order per use; NULL slot permits reuse after release on MySQL."""
 
     coupon = models.ForeignKey(CSACoupon, related_name="usages", on_delete=models.PROTECT)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT)
     purchase_request = models.OneToOneField(
         CSAPurchaseRequest, null=True, blank=True, on_delete=models.PROTECT
+    )
+    store_order = models.OneToOneField(
+        "commerce.StoreOrder", null=True, blank=True, on_delete=models.PROTECT
     )
     active_slot = models.BooleanField(null=True, default=True, editable=False)
     legacy_duplicate = models.BooleanField(default=False, editable=False)
@@ -2006,7 +2018,9 @@ class CouponUsage(models.Model):
                 fields=["coupon", "user", "active_slot"], name="coupon_user_active_unique"
             ),
             models.CheckConstraint(
-                condition=Q(purchase_request__isnull=False), name="coupon_usage_purchase_request"
+                condition=Q(purchase_request__isnull=False, store_order__isnull=True)
+                | Q(purchase_request__isnull=True, store_order__isnull=False),
+                name="coupon_usage_one_source",
             ),
             models.CheckConstraint(
                 condition=(

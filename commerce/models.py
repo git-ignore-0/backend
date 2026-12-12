@@ -3,6 +3,7 @@ import uuid
 from django.conf import settings
 from django.db import models
 from django.db.models import F, Q
+from django.db.models.lookups import Exact
 from django.utils import timezone
 
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
@@ -382,6 +383,19 @@ class StoreOrder(models.Model):
     # Amounts when the order was placed, kept to show "ordered -> prepared".
     ordered_subtotal_vnd = models.PositiveBigIntegerField(editable=False)
     ordered_total_vnd = models.PositiveBigIntegerField(editable=False)
+    # A discount code on the cash goods; its terms are kept to recompute at preparation.
+    coupon = models.ForeignKey(
+        "memberships.CSACoupon",
+        null=True,
+        blank=True,
+        related_name="store_orders",
+        on_delete=models.PROTECT,
+    )
+    coupon_snapshot = models.JSONField(null=True, blank=True, editable=False)
+    discount_amount_vnd = models.PositiveBigIntegerField(db_default=0, default=0)
+    ordered_discount_amount_vnd = models.PositiveBigIntegerField(
+        db_default=0, default=0, editable=False
+    )
     delivery_date = models.DateField(null=True, blank=True)
     shipping_benefit_snapshot = models.JSONField(null=True, blank=True, editable=False)
     shipping_discount_reason = models.CharField(max_length=80, blank=True)
@@ -544,17 +558,45 @@ class StoreOrder(models.Model):
                 condition=Q(payment_status__in=StorePaymentStatus.values),
                 name="commerce_store_payment_status_valid",
             ),
+            # Written as additions: MySQL fails an unsigned subtraction that goes negative.
             models.CheckConstraint(
-                condition=Q(total_vnd=models.F("subtotal_vnd") + models.F("shipping_fee_vnd")),
+                condition=Exact(
+                    models.F("total_vnd") + models.F("discount_amount_vnd"),
+                    models.F("subtotal_vnd") + models.F("shipping_fee_vnd"),
+                ),
                 name="commerce_store_order_total_exact",
             ),
             models.CheckConstraint(
                 condition=Q(
-                    ordered_total_vnd=models.F("ordered_subtotal_vnd")
-                    + models.F("shipping_fee_vnd"),
+                    Exact(
+                        models.F("ordered_total_vnd") + models.F("ordered_discount_amount_vnd"),
+                        models.F("ordered_subtotal_vnd") + models.F("shipping_fee_vnd"),
+                    ),
                     subtotal_vnd__lte=models.F("ordered_subtotal_vnd"),
                 ),
                 name="store_order_ordered_total_exact",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    discount_amount_vnd__lte=models.F("subtotal_vnd"),
+                    ordered_discount_amount_vnd__lte=models.F("ordered_subtotal_vnd"),
+                ),
+                name="store_discount_within_subtotal",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    coupon__isnull=True,
+                    coupon_snapshot__isnull=True,
+                    discount_amount_vnd=0,
+                    ordered_discount_amount_vnd=0,
+                )
+                | Q(
+                    coupon__isnull=False,
+                    coupon_snapshot__isnull=False,
+                    buyer_user__isnull=False,
+                    source=StoreOrderSource.CUSTOMER,
+                ),
+                name="store_coupon_snapshot_complete",
             ),
         ]
 

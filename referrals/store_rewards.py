@@ -80,8 +80,9 @@ def evaluate_store_referral_reward(*, order_id):
     users = list(User.objects.filter(pk__in=[referral.referrer_id, referral.referee_id]))
     if any(not user.is_active or user.status != AccountStatus.ACTIVE for user in users):
         reason = "inactive_account"
-    elif order.subtotal_vnd < 300_000:
-        # subtotal_vnd is the sum of cash_subtotal_vnd line snapshots, excluding CSA and ship.
+    elif order.ordered_subtotal_vnd < 300_000:
+        # The cash goods as ordered, excluding CSA and ship: neither a discount code nor a
+        # shortage at preparation takes the reward away.
         reason = "cash_below_threshold"
     elif awards.filter(milestone=50).exists():
         reason = "milestones_complete"

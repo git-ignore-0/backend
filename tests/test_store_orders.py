@@ -106,15 +106,20 @@ def payment_settings(monkeypatch):
     )
 
 
-def make_store_product(*, sale_mode="unit", min_order_quantity=None, price=45_000, quantity=10):
+def make_store_product(
+    *, sale_mode="unit", min_order_quantity=None, price=45_000, quantity=10, slug="tomato"
+):
     CatalogTreeLock.objects.get_or_create(pk=1)
-    category = Category.objects.create(slug="vegetables", is_active=True)
-    CategoryTranslation.objects.bulk_create(
-        [
-            CategoryTranslation(category=category, locale="vi", name="Rau"),
-            CategoryTranslation(category=category, locale="en", name="Vegetables"),
-        ]
+    category, created = Category.objects.get_or_create(
+        slug="vegetables", defaults={"is_active": True}
     )
+    if created:
+        CategoryTranslation.objects.bulk_create(
+            [
+                CategoryTranslation(category=category, locale="vi", name="Rau"),
+                CategoryTranslation(category=category, locale="en", name="Vegetables"),
+            ]
+        )
     image = MediaAsset.objects.create(
         file="products/tomato.webp",
         variants=[],
@@ -124,8 +129,8 @@ def make_store_product(*, sale_mode="unit", min_order_quantity=None, price=45_00
     )
     product = Product.objects.create(
         category=category,
-        sku="TOMATO",
-        slug="tomato",
+        sku=slug.upper(),
+        slug=slug,
         sale_mode=sale_mode,
         min_order_quantity=min_order_quantity,
         unit_size=Decimal("1.000"),

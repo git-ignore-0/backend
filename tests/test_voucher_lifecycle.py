@@ -89,7 +89,9 @@ def open_csa_purchase(catalog, user, voucher):
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
-def test_mysql_last_voucher_use_across_csa_requests(context, catalog, active_user):
+def test_mysql_last_voucher_use_across_csa_requests(
+    context, catalog, active_user, csa_terms_documents
+):
     _, voucher, payload = context
     CSACoupon.objects.filter(pk=voucher.pk).update(usage_limit=1)
     voucher.refresh_from_db()
@@ -282,7 +284,7 @@ def test_csa_bulk_expiry_locks_vouchers_in_uuid_order(
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
-def test_mysql_concurrent_csa_confirms_swap_vouchers_while_expiring_old_requests(
+def test_mysql_concurrent_csa_purchases_swap_vouchers_while_expiring_old_requests(
     context, catalog, active_user
 ):
     from memberships.models import MembershipPackage, MembershipPackagePriceOption
@@ -332,7 +334,12 @@ def test_mysql_concurrent_csa_confirms_swap_vouchers_while_expiring_old_requests
         ids = list(pool.map(confirm, operations))
     assert len(set(ids)) == 2
     assert CSAPurchaseRequest.objects.filter(status="expired").count() == 2
-    assert CSAPurchaseRequest.objects.filter(status="payment_confirmed").count() == 2
+    # Opening a request holds the code before any payment confirmation.
+    pending = CSAPurchaseRequest.objects.filter(pk__in=ids, status="pending")
+    assert set(pending.values_list("user_id", "coupon_id")) == {
+        (active_user.pk, low.pk),
+        (second.pk, high.pk),
+    }
     assert CouponUsage.objects.filter(released_at__isnull=True).count() == 2
     low.refresh_from_db()
     high.refresh_from_db()

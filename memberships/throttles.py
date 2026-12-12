@@ -1,10 +1,13 @@
 import hashlib
 import hmac
+from collections.abc import Mapping
 
 from django.conf import settings
+from django.db import transaction
 from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
+from memberships.models import StoreVoucherWindow
 
 
 class CSAPurchaseCreateThrottle(UserRateThrottle):
@@ -15,6 +18,32 @@ class CSAPurchaseCreateThrottle(UserRateThrottle):
 class CSAVoucherPreviewThrottle(UserRateThrottle):
     scope = "csa_voucher_preview"
     rate = "10/minute"
+
+
+class StoreVoucherThrottle(UserRateThrottle):
+    """Slow down code guessing without limiting ordinary Store quotes and checkouts."""
+
+    scope = "store_voucher"
+    rate = "30/minute"
+
+    def allow_request(self, request, view):
+        if not isinstance(request.data, Mapping) or "coupon_code" not in request.data:
+            return True
+        if not request.user or not request.user.is_authenticated:
+            # Guests cannot look up codes. Keep DRF's per-IP backoff for invalid requests.
+            return super().allow_request(request, view)
+        # Commit before checkout starts, including for rejected codes and replayed keys.
+        with transaction.atomic():
+            window, _ = StoreVoucherWindow.objects.select_for_update().get_or_create(
+                user_id=request.user.pk
+            )
+            self.now = self.timer()
+            self.history = [t for t in window.timestamps if t > self.now - self.duration]
+            if len(self.history) >= self.num_requests:
+                return self.throttle_failure()
+            window.timestamps = [self.now, *self.history]
+            window.save(update_fields=["timestamps"])
+            return True
 
 
 class CSAPurchaseConfirmThrottle(UserRateThrottle):

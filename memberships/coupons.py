@@ -1,7 +1,9 @@
-"""CSA coupon eligibility and exact VND quote arithmetic."""
+"""Coupon eligibility and exact VND quote arithmetic for CSA purchases and Store orders."""
 
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+from django.utils import timezone
 
 from memberships.models import CSACoupon
 from memberships.pricing import parse_whole_vnd
@@ -38,34 +40,45 @@ def _whole_vnd(value):
         raise CouponError("coupon_invalid_value") from error
 
 
-def calculate_coupon_discount(
-    *, discount_type, discount_value, maximum_discount_amount, initial_payment_amount
-):
-    """Return canonical coupon arithmetic without reading a live coupon record."""
-
-    first = _whole_vnd(initial_payment_amount)
+def _coupon_amounts(*, discount_type, discount_value, maximum_discount, base):
+    """Validate the terms and round once, before applying the source's spending limit."""
     try:
         value = Decimal(str(discount_value))
     except (InvalidOperation, TypeError, ValueError) as error:
         raise CouponError("coupon_invalid_value") from error
     if not value.is_finite() or value <= 0:
         raise CouponError("coupon_invalid_value")
-    maximum_discount = None
     if discount_type == CSACoupon.DiscountType.PERCENT:
         if value > 100:
             raise CouponError("coupon_invalid_value")
-        discount = (first * value / Decimal(100)).quantize(Decimal(1), rounding=ROUND_HALF_UP)
-        if maximum_discount_amount is not None:
-            maximum_discount = _whole_vnd(maximum_discount_amount)
+        discount = (base * value / Decimal(100)).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        if maximum_discount is not None:
             if maximum_discount <= 0:
                 raise CouponError("coupon_invalid_value")
             discount = min(discount, maximum_discount)
     elif discount_type == CSACoupon.DiscountType.FIXED:
-        if value != value.to_integral_value() or maximum_discount_amount is not None:
+        if value != value.to_integral_value() or maximum_discount is not None:
             raise CouponError("coupon_invalid_value")
         discount = value
     else:
         raise CouponError("coupon_invalid_value")
+    return value, discount
+
+
+def calculate_coupon_discount(
+    *, discount_type, discount_value, maximum_discount_amount, initial_payment_amount
+):
+    """CSA requires a positive discount that fits within the first payment."""
+    first = _whole_vnd(initial_payment_amount)
+    maximum_discount = (
+        None if maximum_discount_amount is None else _whole_vnd(maximum_discount_amount)
+    )
+    value, discount = _coupon_amounts(
+        discount_type=discount_type,
+        discount_value=discount_value,
+        maximum_discount=maximum_discount,
+        base=first,
+    )
     if discount <= 0 or discount > first:
         raise CouponError("coupon_invalid_value")
     return first, value, maximum_discount, discount.quantize(Decimal(1))
@@ -172,3 +185,47 @@ def check_coupon_customer(*, coupon, user):
         raise CouponError("coupon_authentication_required")
     if CouponUsage.objects.filter(coupon=coupon, user=user, released_at__isnull=True).exists():
         raise CouponError("coupon_already_used")
+
+
+def store_coupon_snapshot(coupon):
+    """The terms a Store order keeps, so later coupon edits do not change its discount."""
+    maximum = coupon.maximum_discount_amount
+    return {
+        "code": coupon.code,
+        "discount_type": coupon.discount_type,
+        "discount_value": format(
+            Decimal(str(coupon.discount_value)).quantize(Decimal("0.01")), "f"
+        ),
+        "maximum_discount_amount": None if maximum is None else format(maximum, "f"),
+    }
+
+
+def store_discount_vnd(snapshot, *, subtotal_vnd):
+    """Discount on the cash goods of a Store order, never more than the goods themselves."""
+    base = Decimal(subtotal_vnd)
+    maximum = snapshot["maximum_discount_amount"]
+    _, discount = _coupon_amounts(
+        discount_type=snapshot["discount_type"],
+        discount_value=snapshot["discount_value"],
+        maximum_discount=None if maximum is None else Decimal(maximum),
+        base=base,
+    )
+    return int(min(discount, base))
+
+
+def store_coupon_quote(*, code, user, subtotal_vnd, lock=False):
+    """Check that this buyer may use the code on these goods and price the discount."""
+    # Guests are refused before the lookup, so they learn nothing about which codes exist.
+    if user is None or not user.is_authenticated:
+        raise CouponError("coupon_authentication_required")
+    coupon = coupon_for_code(code, lock=lock)
+    # Read the clock after the row lock: the code may have expired while we waited for it.
+    check_coupon_availability(coupon=coupon, scope="store", now=timezone.now())
+    check_coupon_customer(coupon=coupon, user=user)
+    if coupon.minimum_amount is not None and subtotal_vnd < coupon.minimum_amount:
+        raise CouponError("coupon_minimum_amount_not_met")
+    snapshot = store_coupon_snapshot(coupon)
+    discount = store_discount_vnd(snapshot, subtotal_vnd=subtotal_vnd)
+    if discount <= 0:
+        raise CouponError("coupon_invalid_value")
+    return coupon, snapshot, discount

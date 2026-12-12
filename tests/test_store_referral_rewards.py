@@ -10,6 +10,7 @@ from django.utils import timezone
 from commerce.models import StoreOrder, StoreOrderLine, StoreOrderStatus
 from commerce.store_orders import deliver_store_order, record_store_payment
 from identity.models import AccountStatus, User
+from memberships.models import CSACoupon
 from referrals.models import PointTransaction
 from referrals.services import assign_referrer, point_balance
 from tests.test_store_orders import payment_settings as payment_settings
@@ -638,3 +639,40 @@ def test_mysql_payment_and_redemption_rejection_do_not_deadlock(
     assert (
         PointTransaction.objects.filter(user=referrer, template="referral_successful").count() == 1
     )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "ordered,prepared,discount,want",
+    [
+        (320_000, 250_000, 0, 100),  # the shop could not supply everything
+        (299_999, 299_999, 0, 0),
+        (300_000, 300_000, 50_000, 100),  # a discount code does not cost the referrer
+    ],
+)
+def test_threshold_uses_the_ordered_goods(
+    order_factory, referral_pair, ordered, prepared, discount, want
+):
+    order = order_factory(cash=ordered)
+    changes = {"subtotal_vnd": prepared, "total_vnd": prepared - discount + 30_000}
+    if discount:
+        now = timezone.now()
+        changes |= {
+            "coupon": CSACoupon.objects.create(
+                code="REF",
+                application_scope="store",
+                discount_type="fixed",
+                discount_value=discount,
+                starts_at=now - timedelta(days=1),
+                expires_at=now + timedelta(days=1),
+            ),
+            "coupon_snapshot": {"code": "REF"},
+            "discount_amount_vnd": discount,
+            "ordered_discount_amount_vnd": discount,
+            "ordered_total_vnd": ordered - discount + 30_000,
+        }
+    StoreOrder.objects.filter(pk=order.pk).update(**changes)
+
+    complete(order, referral_pair[0])
+
+    assert point_balance(referral_pair[0]) == want

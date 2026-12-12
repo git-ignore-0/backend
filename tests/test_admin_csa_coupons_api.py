@@ -15,6 +15,7 @@ from memberships.models import (
 )
 
 BASE = "/api/v1/admin/csa-coupons"
+VOUCHERS = "/api/v1/admin/vouchers"
 
 
 @pytest.fixture
@@ -123,11 +124,29 @@ def test_admin_permission_and_crud(admin_client, catalog):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("scope", ["store", "both"])
-def test_new_vouchers_cannot_apply_to_store_orders(admin_client, scope):
-    created = admin_client.post(BASE, payload(application_scope=scope), format="json")
+@pytest.mark.parametrize("scope", ["csa", "store", "both"])
+def test_create_voucher_with_cms_scope(admin_client, scope):
+    body = payload(application_scope=scope, payment_types=[], installment_counts=[])
+    if scope == "store":
+        for field in ("package_ids", "price_option_ids", "payment_types", "installment_counts"):
+            del body[field]
+    created = admin_client.post(VOUCHERS, body, format="json")
+    assert created.status_code == 201, created.json()
+    data = created.json()["data"]
+    assert data["application_scope"] == scope
+    assert CSACoupon.objects.get(pk=data["id"]).application_scope == scope
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "scope,code",
+    [("unknown", "coupon_invalid_scope"), ("store", "coupon_csa_conditions_not_allowed")],
+)
+def test_create_rejects_bad_scope_or_csa_conditions_on_store(admin_client, scope, code):
+    created = admin_client.post(VOUCHERS, payload(application_scope=scope), format="json")
     assert created.status_code == 400
-    assert created.json()["errors"][0]["code"] == "coupon_invalid_scope"
+    assert created.json()["errors"][0]["code"] == code
+    assert not CSACoupon.objects.exists()
 
 
 @pytest.mark.django_db

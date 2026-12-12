@@ -350,7 +350,8 @@ def create_csa_purchase_request(
             package_id=package.pk,
             price_option_id=option.pk,
             plan={**plan, "contract_total": str(option.total_price_vnd)},
-            now=now,
+            # Waiting for the ordered coupon locks can cross an eligibility boundary.
+            now=timezone.now(),
         )
 
     payment = _locked_payment_settings()
