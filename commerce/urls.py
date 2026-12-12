@@ -62,6 +62,10 @@ urlpatterns = [
         store_views.AdminStoreOrderStartDeliveryView.as_view(),
     ),
     path(
+        "admin/store-orders/<uuid:order_id>/edit-note",
+        store_views.AdminStoreOrderEditNoteView.as_view(),
+    ),
+    path(
         "admin/store-orders/<uuid:order_id>/delivery-date",
         store_views.AdminStoreOrderDeliveryDateView.as_view(),
     ),

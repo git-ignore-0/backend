@@ -632,5 +632,10 @@ class StoreRecordPaymentSerializer(StoreActionSerializer):
     )
 
 
+class StoreEditNoteSerializer(StoreActionSerializer):
+    admin_note = serializers.CharField(max_length=2000, allow_blank=True)
+    expected_updated_at = serializers.DateTimeField()
+
+
 class StoreDeliveryDateSerializer(StoreActionSerializer):
     delivery_date = serializers.DateField()

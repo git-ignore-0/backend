@@ -275,3 +275,89 @@ def test_list_filters_the_overdue_orders(checkout, admin):
     assert ids(overdue="false") == [checkout["id"]]
     assert act(admin, checkout, "cancel", reason="Hết hàng").status_code == 200
     assert ids(overdue="true") == []
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_internal_note_rechecks_admin_access_after_lock(
+    admin, checkout, active_user, monkeypatch, replay
+):
+    from commerce import store_orders
+
+    body = {
+        "idempotency_key": str(uuid4()),
+        "expected_updated_at": checkout["updated_at"],
+        "admin_note": "Internal",
+    }
+    if replay:
+        assert act(admin, checkout, "edit-note", **body).status_code == 200
+
+    check_contract = store_orders.require_order_contract
+
+    def revoke_access_after_lock(*args, **kwargs):
+        check_contract(*args, **kwargs)
+        active_user.groups.clear()
+
+    monkeypatch.setattr(store_orders, "require_order_contract", revoke_access_after_lock)
+    response = act(admin, checkout, "edit-note", **body)
+    assert response.status_code == 403
+    order = StoreOrder.objects.get(pk=checkout["id"])
+    assert order.admin_note == ("Internal" if replay else "")
+    assert StoreOrderAction.objects.filter(order=order, action="edit_note").count() == int(replay)
+
+
+def test_internal_note_edit_replay_conflict_and_clear(admin, checkout):
+    assert "edit_note" not in checkout["allowed_actions"]
+    assert "admin_note" not in checkout
+    path = f"/api/v1/admin/store-orders/{checkout['id']}"
+    original = admin.get(path).data["data"]
+    assert "edit_note" in original["allowed_actions"]
+    body = dict(
+        idempotency_key=str(uuid4()),
+        expected_updated_at=original["updated_at"],
+        admin_note="  Gọi trước khi giao  ",
+    )
+    assert act(APIClient(), checkout, "edit-note", **body).status_code in (401, 403)
+    saved = act(admin, checkout, "edit-note", **body)
+    assert saved.status_code == 200, saved.data
+    data = saved.data["data"]
+    assert data["admin_note"] == "Gọi trước khi giao"
+    assert data["reconciliation_note"] == ""
+    assert act(admin, checkout, "edit-note", **body).status_code == 200
+    assert StoreOrderAction.objects.filter(order_id=checkout["id"], action="edit_note").count() == 1
+    body.update(idempotency_key=str(uuid4()), admin_note="")
+    assert act(admin, checkout, "edit-note", **body).status_code == 409
+    body.update(expected_updated_at=data["updated_at"], admin_note="x" * 2001)
+    assert act(admin, checkout, "edit-note", **body).status_code == 400
+    body.update(admin_note="")
+    assert act(admin, checkout, "edit-note", **body).data["data"]["admin_note"] == ""
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_internal_notes_only_save_once(admin, active_user, checkout):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    if connection.vendor != "mysql":
+        pytest.skip("Requires MySQL row locks")
+    barrier = Barrier(2)
+
+    def write(note):
+        try:
+            client = APIClient()
+            client.force_authenticate(active_user, token=SimpleNamespace(scope="content:manage"))
+            barrier.wait(timeout=10)
+            return act(
+                client,
+                checkout,
+                "edit-note",
+                admin_note=note,
+                expected_updated_at=checkout["updated_at"],
+            ).status_code
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(write, ["first", "second"])) == [200, 409]
+    assert StoreOrderAction.objects.filter(order_id=checkout["id"], action="edit_note").count() == 1

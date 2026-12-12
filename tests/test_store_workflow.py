@@ -127,6 +127,7 @@ def test_checkout_waits_for_review_and_keeps_the_ordered_amounts(store_product):
         "confirm",
         "cancel",
         "change_delivery_date",
+        "edit_note",
     ]
 
 
@@ -141,6 +142,7 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
         "prepare",
         "cancel",
         "change_delivery_date",
+        "edit_note",
     ]
     prepared = prepare(order, active_user)
     assert (prepared.status, prepared.prepared_by) == ("pending_delivery", active_user)
@@ -151,6 +153,7 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
         "record_payment",
         "cancel",
         "change_delivery_date",
+        "edit_note",
     ]
     shipping = start_delivery(order, active_user)
     assert (shipping.status, shipping.shipping_by) == ("shipping", active_user)
@@ -158,10 +161,11 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
         "deliver",
         "record_payment",
         "cancel",
+        "edit_note",
     ]
     delivered = deliver(order, active_user)
     assert (delivered.status, delivered.payment_status) == ("delivered", "unconfirmed")
-    assert services.allowed_order_actions(delivered, admin=True) == ["record_payment"]
+    assert services.allowed_order_actions(delivered, admin=True) == ["record_payment", "edit_note"]
     paid = record_payment(order, active_user, method="bank_transfer", note="Bank app")
     assert (paid.status, paid.payment_status, paid.payment_method) == (
         "completed",
@@ -169,7 +173,7 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
         "bank_transfer",
     )
     assert paid.reconciliation_note == "Bank app"
-    assert services.allowed_order_actions(paid, admin=True) == []
+    assert services.allowed_order_actions(paid, admin=True) == ["edit_note"]
     assert all(
         value is not None
         for value in (paid.confirmed_at, paid.prepared_at, paid.shipping_at, paid.delivered_at)
@@ -661,6 +665,16 @@ def test_csa_round_order_returns_part_of_its_quota_when_prepared(context):
     assert (order.source, order.status, order.total_vnd) == ("csa_round", "pending_review", 0)
     assert MembershipCycleQuota.objects.get().remaining_units == 1
     assert "change_delivery_date" not in services.allowed_order_actions(order, admin=True)
+    assert "edit_note" in services.allowed_order_actions(order, admin=True)
+    services.edit_store_order_note(
+        order_id=order.pk,
+        actor=user,
+        idempotency_key=uuid.uuid4(),
+        admin_note="CSA",
+        expected_updated_at=order.updated_at,
+    )
+    order.refresh_from_db()
+    assert order.admin_note == "CSA"
     with pytest.raises(services.StoreOrderError, match="store_order_state_conflict"):
         change_date(order, user, timezone.localdate(timezone=VIETNAM) + timedelta(days=1))
     confirm(order, user)

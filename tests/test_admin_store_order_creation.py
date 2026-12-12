@@ -627,7 +627,7 @@ def test_recorded_creation_by_status(
         assert saved.confirmed_at is None
         assert saved.delivery_date == delivered_at.astimezone(VIETNAM).date()
         assert not StoreStockReservation.objects.exists()
-        assert data["allowed_actions"] == ["record_payment", "delete"]
+        assert data["allowed_actions"] == ["record_payment", "delete", "edit_note"]
     else:
         # Waiting to be prepared: the stock is held on the chosen Farm.
         hold = StoreStockReservation.objects.get(line=line)
@@ -639,7 +639,13 @@ def test_recorded_creation_by_status(
         )
         assert saved.delivery_date.isoformat() == body["delivery_date"]
         assert saved.delivered_at is None
-        assert data["allowed_actions"] == ["prepare", "cancel", "change_delivery_date", "delete"]
+        assert data["allowed_actions"] == [
+            "prepare",
+            "cancel",
+            "change_delivery_date",
+            "delete",
+            "edit_note",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -976,6 +982,17 @@ def test_note_never_in_customer_or_share_payload(
     saved = StoreOrder.objects.get(pk=data["id"])
     assert data["admin_note"] == note
     assert admin.get(f"{ORDERS}/{saved.pk}").data["data"]["admin_note"] == note
+    note = "Nội bộ sau khi sửa"
+    edited = admin.post(
+        f"{ORDERS}/{saved.pk}/edit-note",
+        {
+            "admin_note": note,
+            "expected_updated_at": data["updated_at"],
+            "idempotency_key": str(uuid4()),
+        },
+        format="json",
+    )
+    assert edited.data["data"]["admin_note"] == note
     listed = admin.get(ORDERS).data["data"][0]
     assert "admin_note" not in listed and "payment_method" in listed
     assert "buyer_user_id" not in listed

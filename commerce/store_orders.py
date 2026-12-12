@@ -122,6 +122,7 @@ ORDER_ACTION_STATUSES = {
         StoreOrderStatus.PREPARING,
         StoreOrderStatus.PENDING_DELIVERY,
     },
+    "edit_note": set(StoreOrderStatus),
     "buyer_cancel": {StoreOrderStatus.PENDING_REVIEW},
     # Only Admin-created orders; an order that took money keeps its trail.
     "delete": set(StoreOrderStatus),
@@ -162,6 +163,7 @@ ADMIN_ORDER_ACTIONS = (
     "cancel",
     "change_delivery_date",
     "delete",
+    "edit_note",
 )
 
 
@@ -2031,4 +2033,25 @@ def change_store_delivery_date(
         actor,
         context=_jsonable({"from": previous, "to": delivery_date}),
     )
+    return order
+
+
+@transaction.atomic
+def edit_store_order_note(
+    *, order_id, actor, idempotency_key, admin_note, expected_updated_at, contract_version=None
+):
+    order = StoreOrder.objects.select_for_update().get(pk=order_id)
+    require_order_contract(order, contract_version)
+    fingerprint = request_fingerprint(
+        {"admin_note": admin_note, "expected_updated_at": expected_updated_at.isoformat()}
+    )
+    _require_current_admin(actor)
+    if _action_replay(order, "edit_note", idempotency_key, fingerprint):
+        return order
+    _require_action(order, "edit_note")
+    if order.updated_at != expected_updated_at:
+        raise StoreOrderError("store_order_state_conflict")
+    order.admin_note = admin_note
+    order.save(update_fields=["admin_note", "updated_at"])
+    _record_action(order, "edit_note", idempotency_key, fingerprint, actor)
     return order

@@ -490,7 +490,7 @@ class StoreOrder(models.Model):
                 )
                 | (
                     ~Q(source=StoreOrderSource.ADMIN)
-                    & Q(admin_creation_receipt__isnull=True, admin_initial_status="", admin_note="")
+                    & Q(admin_creation_receipt__isnull=True, admin_initial_status="")
                 ),
                 name="store_order_admin_source_complete",
             ),

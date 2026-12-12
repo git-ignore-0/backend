@@ -51,6 +51,7 @@ from commerce.serializers import (
     StoreCancelSerializer,
     StoreCheckoutSerializer,
     StoreDeliveryDateSerializer,
+    StoreEditNoteSerializer,
     StoreGuestLookupSerializer,
     StoreLookupCancelSerializer,
     StoreOrderCancelAccessSerializer,
@@ -74,6 +75,7 @@ from commerce.store_orders import (
     create_store_checkout,
     delete_store_order,
     deliver_store_order,
+    edit_store_order_note,
     get_or_create_store_order_share_token,
     get_shared_store_order,
     order_overdue,
@@ -882,6 +884,14 @@ class AdminStoreOrderCancelView(AdminStoreOrderActionView):
 
     def run(self, **kwargs):
         return cancel_store_order(**kwargs)
+
+
+class AdminStoreOrderEditNoteView(AdminStoreOrderActionView):
+    serializer_class = StoreEditNoteSerializer
+    action = "edit_note"
+
+    def run(self, **kwargs):
+        return edit_store_order_note(**kwargs)
 
 
 class AdminStoreOrderDeliveryDateView(AdminStoreOrderActionView):
