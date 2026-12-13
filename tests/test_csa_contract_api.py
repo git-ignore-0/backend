@@ -520,12 +520,10 @@ def test_contract_gets_do_not_create_or_regenerate_records(self_api, contract):
     )
 
     assert self_api.get(self_detail_url(contract)).status_code == 200
-    vi_response = self_api.get(self_pdf_url(contract))
-    assert vi_response.status_code == 200
-    vi_response.close()
-    response = self_api.get(self_pdf_url(contract, "en"))
-    streamed_content(response)
-    response.close()
+    for locale in ("vi", "en"):
+        response = self_api.get(self_pdf_url(contract, locale))
+        assert response.status_code == 200
+        assert streamed_content(response).startswith(b"%PDF-")
     contract.refresh_from_db()
 
     assert (

@@ -178,3 +178,38 @@ Admin product list/detail responses include `translations[].subtitle`; public St
 Migration `0027_producttranslation_subtitle` gives existing rows an empty subtitle and retains a database default so older workers can still insert translations. The request serializer deliberately has no default for this field: old creation-receipt fingerprints and partial updates must retain their original meaning. Subtitle edits use the existing product version and catalog/detail revalidation flow. Deploy the migration and Backend before consumers; code rollback can retain the column, while reversing the schema migration removes subtitle data. Follow the workspace Backend deployment runbook for the release procedure.
 
 For idempotent writes, test the initial request, a retry with the same key, and a conflicting payload. Test on MySQL when changing row locks, lock ordering, or migration rollback. The Backend runbook in the workspace repository defines the release procedure and requirements.
+
+## CSA purchase transactions
+
+[Purchase services](../memberships/purchases.py) own the atomic block for each
+transition. Read candidate IDs without locks. Acquire the necessary User locks
+in UUID order before locking the purchase request. Approval locks the buyer
+exclusively and a distinct actor for shared read. Rejection and refund use
+shared User locks. Customer reporting and cancellation lock the buyer
+exclusively. Creation includes the previous owner of a reassigned phone's open
+slot before locking the shipping address and catalog. If a different owner
+appears during the wait, leave that slot intact and report the existing
+conflict. Recheck ownership, permissions and transition eligibility against
+locked state where required.
+
+[Expiry](../memberships/expiry.py) uses the same order because clearing the
+unique user/open-slot entry can acquire an implicit User foreign-key lock in
+InnoDB. The worker selects the earliest due candidates at a fixed cutoff,
+then locks owners and requests in primary key order per batch. Ignore changed
+ownership and recheck open status and deadline under the request lock. Acquire
+all required coupons in primary key order before updating usage. Do not take
+new owner or request locks after locking a coupon.
+
+- Use `expire_csa_purchase_request_if_due` for a standalone lookup. It owns an
+  atomic block and joins any outer transaction. Callers already holding the
+  owner and request locks use `expire_locked_request` with that locked instance.
+  Never start with a request lock and then ask the standalone helper to lock
+  its owner.
+- Expiry, open-slot release, voucher release and audit commit together once.
+  Services raise `PurchaseRequestExpired` after leaving their atomic block.
+  An outer transaction still controls the actual commit. Do not let that
+  business error roll back an outer transaction if expiry must persist.
+- Reporting a transfer does not confirm a receipt. Approval commits the first
+  confirmation with membership and contract issuance. Replaying a completed
+  approval returns the existing records. Repeated rejection or refund returns
+  the stored outcome without a second audit or voucher release.

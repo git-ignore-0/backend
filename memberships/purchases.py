@@ -32,8 +32,8 @@ from memberships.coupons import (
 )
 from memberships.expiry import (
     cancel_locked_request,
-    expire_csa_purchase_request_if_due,
     expire_due_csa_purchase_requests,
+    expire_locked_request,
     purchase_request_expires_at,
 )
 from memberships.models import (
@@ -204,10 +204,20 @@ def _require_authenticated_user(user):
         raise AuthAccountInactive("An authenticated account is required")
 
 
-def _locked_authenticated_identity(user) -> dict:
+def _locked_authenticated_identity(user):
     _require_authenticated_user(user)
-    locked_user = User.objects.select_for_update().filter(pk=user.pk).first()
-    return _purchase_identity_from_locked_user(locked_user)
+    # A reassigned phone can still occupy another purchaser's open slot.
+    # Discover both owners before taking any catalog or request locks.
+    phone = User.objects.filter(pk=user.pk).values("login_phone_number")[:1]
+    previous = CSAPurchaseRequest.objects.filter(phone_e164=phone, open_slot=True).values_list(
+        "user_id", flat=True
+    )
+    owner_ids = {user.pk, *previous} - {None}
+    owners = {
+        owner.pk: owner
+        for owner in User.objects.select_for_update().filter(pk__in=owner_ids).order_by("pk")
+    }
+    return _purchase_identity_from_locked_user(owners.get(user.pk)), owners.keys()
 
 
 def _purchase_identity_from_locked_user(locked_user) -> dict:
@@ -307,9 +317,15 @@ def _matching_purchase_requests(*, user, phone_e164):
     return CSAPurchaseRequest.objects.filter(match)
 
 
-def _require_available_purchase_slot(*, user, phone_e164, now, coupon_id=None):
+def _require_available_purchase_slot(*, user, phone_e164, now, locked_owner_ids, coupon_id=None):
     requests = _matching_purchase_requests(user=user, phone_e164=phone_e164)
-    expire_due_csa_purchase_requests(requests, now=now, additional_coupon_ids=(coupon_id,))
+    # If the phone changed while waiting, leave an unseen owner's slot to
+    # the worker. The conflict check below still covers every matching row.
+    expire_due_csa_purchase_requests(
+        requests.filter(Q(user_id__in=locked_owner_ids) | Q(user_id__isnull=True)),
+        now=now,
+        additional_coupon_ids=(coupon_id,),
+    )
     if requests.filter(open_slot=True).exists():
         raise PurchaseRequestConflict("User already has an open CSA purchase request")
 
@@ -329,7 +345,7 @@ def create_csa_purchase_request(
     terms_acceptance_user_agent=None,
     user=None,
 ) -> CSAPurchaseRequest:
-    identity = _locked_authenticated_identity(user)
+    identity, locked_owner_ids = _locked_authenticated_identity(user)
     user = identity["user"]
     name = identity["name"]
     normalized_phone = identity["phone"]
@@ -362,6 +378,7 @@ def create_csa_purchase_request(
     _require_available_purchase_slot(
         user=user,
         phone_e164=normalized_phone,
+        locked_owner_ids=locked_owner_ids,
         now=now,
         coupon_id=coupon.pk if coupon is not None else None,
     )
@@ -597,8 +614,7 @@ def confirm_csa_purchase_payment(*, request_id, user=None) -> CSAPurchaseRequest
             raise PurchaseConfirmationDenied("Purchase request is unavailable") from error
         if item.user_id != locked_user.pk:
             raise PurchaseConfirmationDenied("Purchase request is unavailable")
-        expire_csa_purchase_request_if_due(request_id=item.pk)
-        item.refresh_from_db()
+        expire_locked_request(item)
         expired = item.status == CSAPurchaseRequestStatus.EXPIRED
         if not expired:
             if item.status != CSAPurchaseRequestStatus.PENDING:
@@ -651,9 +667,7 @@ def cancel_csa_purchase_request(*, request_code, user) -> CSAPurchaseRequest:
     now = timezone.now()
     # The voucher is locked before anything that releases it, as expiry does.
     lock_coupons([item.coupon_id])
-    if expire_csa_purchase_request_if_due(request_id=item.pk, now=now):
-        item.refresh_from_db()
-    else:
+    if not expire_locked_request(item, now=now):
         cancel_locked_request(item, now=now, actor=locked_user)
     return item
 
@@ -698,84 +712,91 @@ def _reject_locked_purchase_request(*, item, actor, reason):
     release_coupon(purchase_request=item, reason="rejected")
 
 
-@transaction.atomic
-def _reject_csa_purchase_request(*, request_id, reason, actor) -> CSAPurchaseRequest:
-    if actor is not None:
-        lock_user_for_shared_read(actor.pk)
+def _lock_admin_request(request_id, actor, *, for_approval=False):
+    # Account changes and request creation lock User before touching the request.
+    # Serialize approvals for the same buyer and order both account locks by UUID.
+    owner_id = (
+        CSAPurchaseRequest.objects.filter(pk=request_id).values_list("user_id", flat=True).first()
+    )
+    actor_id = actor.pk if actor is not None else None
+    locked_user = None
+    for user_id in sorted({owner_id, actor_id} - {None}):
+        if for_approval and user_id == owner_id:
+            locked_user = User.objects.select_for_update().filter(pk=user_id).first()
+            continue
+        try:
+            lock_user_for_shared_read(user_id)
+        except User.DoesNotExist:
+            raise PurchaseAdminNotFound("Purchase account does not exist") from None
     try:
         item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
     except CSAPurchaseRequest.DoesNotExist as error:
         raise PurchaseAdminNotFound("Purchase request does not exist") from error
-    if item.status == CSAPurchaseRequestStatus.REJECTED:
-        return item
-    if item.status == CSAPurchaseRequestStatus.EXPIRED:
-        raise PurchaseRequestExpired("Purchase request has expired")
-    if item.status not in {
-        CSAPurchaseRequestStatus.PENDING,
-        CSAPurchaseRequestStatus.PAYMENT_CONFIRMED,
-    }:
-        raise PurchaseAdminWorkflowConflict("Purchase request can no longer be rejected")
-    rejection_reason = str(reason or "").strip()
-    if not rejection_reason:
-        raise CSAPurchaseError("Rejection reason is required")
-    _reject_locked_purchase_request(item=item, actor=actor, reason=rejection_reason)
-    return item
+    if item.user_id != owner_id:
+        raise PurchaseAdminWorkflowConflict("Original purchaser ownership is unavailable")
+    return item, locked_user
 
 
 def reject_csa_purchase_request(*, request_id, reason, actor) -> CSAPurchaseRequest:
-    expire_csa_purchase_request_if_due(request_id=request_id)
-    return _reject_csa_purchase_request(request_id=request_id, reason=reason, actor=actor)
-
-
-@transaction.atomic
-def _mark_csa_purchase_request_refunded(*, request_id, actor, note="") -> CSAPurchaseRequest:
-    note = str(note or "").strip()
-    if len(note) > 1000:
-        raise CSAPurchaseError("Refund note is too long")
-    if actor is not None:
-        lock_user_for_shared_read(actor.pk)
-    try:
-        item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
-    except CSAPurchaseRequest.DoesNotExist as error:
-        raise PurchaseAdminNotFound("Purchase request does not exist") from error
-    if item.status == CSAPurchaseRequestStatus.EXPIRED:
-        raise PurchaseRequestExpired("Purchase request has expired")
-    if (
-        item.status == CSAPurchaseRequestStatus.REJECTED
-        and item.refund_status == CSAPurchaseRefundStatus.COMPLETED
-    ):
-        return item
-    if (
-        item.status != CSAPurchaseRequestStatus.REJECTED
-        or item.refund_status != CSAPurchaseRefundStatus.PENDING
-    ):
-        raise PurchaseRefundConflict("Purchase request is not awaiting a refund")
-    item.refund_status = CSAPurchaseRefundStatus.COMPLETED
-    item.refund_marked_at = timezone.now()
-    item.refund_marked_by = actor
-    item.refund_note = note or None
-    item.save(
-        update_fields=[
-            "refund_status",
-            "refund_marked_at",
-            "refund_marked_by",
-            "refund_note",
-            "updated_at",
-        ]
-    )
-    _audit_purchase_request(
-        item=item,
-        actor=actor,
-        action="refund_completed",
-        refund_status=item.refund_status,
-    )
-    release_coupon(purchase_request=item, reason="refunded")
-    return item
+    with transaction.atomic():
+        item, _ = _lock_admin_request(request_id, actor)
+        expire_locked_request(item)
+        if item.status != CSAPurchaseRequestStatus.EXPIRED:
+            if item.status == CSAPurchaseRequestStatus.REJECTED:
+                return item
+            if item.status not in {
+                CSAPurchaseRequestStatus.PENDING,
+                CSAPurchaseRequestStatus.PAYMENT_CONFIRMED,
+            }:
+                raise PurchaseAdminWorkflowConflict("Purchase request can no longer be rejected")
+            rejection_reason = str(reason or "").strip()
+            if not rejection_reason:
+                raise CSAPurchaseError("Rejection reason is required")
+            _reject_locked_purchase_request(item=item, actor=actor, reason=rejection_reason)
+            return item
+    raise PurchaseRequestExpired("Purchase request has expired")
 
 
 def mark_csa_purchase_request_refunded(*, request_id, actor, note="") -> CSAPurchaseRequest:
-    expire_csa_purchase_request_if_due(request_id=request_id)
-    return _mark_csa_purchase_request_refunded(request_id=request_id, actor=actor, note=note)
+    with transaction.atomic():
+        item, _ = _lock_admin_request(request_id, actor)
+        expire_locked_request(item)
+        if item.status != CSAPurchaseRequestStatus.EXPIRED:
+            note = str(note or "").strip()
+            if len(note) > 1000:
+                raise CSAPurchaseError("Refund note is too long")
+            if (
+                item.status == CSAPurchaseRequestStatus.REJECTED
+                and item.refund_status == CSAPurchaseRefundStatus.COMPLETED
+            ):
+                return item
+            if (
+                item.status != CSAPurchaseRequestStatus.REJECTED
+                or item.refund_status != CSAPurchaseRefundStatus.PENDING
+            ):
+                raise PurchaseRefundConflict("Purchase request is not awaiting a refund")
+            item.refund_status = CSAPurchaseRefundStatus.COMPLETED
+            item.refund_marked_at = timezone.now()
+            item.refund_marked_by = actor
+            item.refund_note = note or None
+            item.save(
+                update_fields=[
+                    "refund_status",
+                    "refund_marked_at",
+                    "refund_marked_by",
+                    "refund_note",
+                    "updated_at",
+                ]
+            )
+            _audit_purchase_request(
+                item=item,
+                actor=actor,
+                action="refund_completed",
+                refund_status=item.refund_status,
+            )
+            release_coupon(purchase_request=item, reason="refunded")
+            return item
+    raise PurchaseRequestExpired("Purchase request has expired")
 
 
 def approve_csa_purchase_request(
@@ -785,29 +806,8 @@ def approve_csa_purchase_request(
     documents = None
     try:
         with transaction.atomic():
-            # Account changes and request creation lock User before touching the request.
-            # Serialize approvals for the same buyer and order both account locks by UUID.
-            owner_id = (
-                CSAPurchaseRequest.objects.filter(pk=request_id)
-                .values_list("user_id", flat=True)
-                .first()
-            )
-            actor_id = actor.pk if actor is not None else None
-            locked_user = None
-            for user_id in sorted({owner_id, actor_id} - {None}):
-                if user_id == owner_id:
-                    locked_user = User.objects.select_for_update().filter(pk=user_id).first()
-                    continue
-                try:
-                    lock_user_for_shared_read(user_id)
-                except User.DoesNotExist:
-                    raise PurchaseAdminNotFound("Approving account does not exist") from None
-            try:
-                item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
-            except CSAPurchaseRequest.DoesNotExist as error:
-                raise PurchaseAdminNotFound("Purchase request does not exist") from error
-            if item.user_id != owner_id:
-                raise PurchaseAdminWorkflowConflict("Original purchaser ownership is unavailable")
+            item, locked_user = _lock_admin_request(request_id, actor, for_approval=True)
+            owner_id = item.user_id
             if item.status == CSAPurchaseRequestStatus.APPROVED and item.membership_id:
                 # Completed replay preserves even suspended/settled guest history.
                 # The original purchaser is never inferred from the beneficiary.
@@ -843,8 +843,7 @@ def approve_csa_purchase_request(
                 raise AuthAccountInactive("The account cannot access Core")
             # Recheck after the owner/request waits. Expiry release is the final
             # lock stage of this branch, and its error is raised after commit.
-            expire_csa_purchase_request_if_due(request_id=item.pk)
-            item.refresh_from_db()
+            expire_locked_request(item)
             expired = item.status == CSAPurchaseRequestStatus.EXPIRED
             if not expired:
                 if item.status != CSAPurchaseRequestStatus.PAYMENT_CONFIRMED or item.membership_id:

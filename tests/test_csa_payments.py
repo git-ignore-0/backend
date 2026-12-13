@@ -1,6 +1,5 @@
 import copy
 import hashlib
-import threading
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -10,7 +9,7 @@ import pytest
 from django.contrib.auth.models import Group
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from pypdf import PdfReader
 from rest_framework.test import APIClient
@@ -62,7 +61,8 @@ from memberships.services import (
 )
 from memberships.tracker import tracker_contract_payload
 from tests.csa_helpers import create_csa_user
-from tests.csa_purchase_helpers import confirmed_purchase
+from tests.csa_purchase_helpers import confirmed_purchase, race_purchases
+from tests.db_assertions import rejected_by_check
 
 BANK = {"bin": "970436", "name": "Vietcombank"}
 
@@ -699,12 +699,19 @@ def test_contract_version_database_rejects_duplicate_invalid_number_and_negative
 ):
     _item, membership = approved_request
     published = CSAContract.objects.get(membership=membership).current_version
-    for number in (1, 0):
-        duplicate = copy.copy(published)
-        duplicate.pk = uuid.uuid4()
-        duplicate.version_number = number
-        with pytest.raises(IntegrityError), transaction.atomic():
-            CSAContractVersion.objects.bulk_create([duplicate])
+    duplicate = copy.copy(published)
+    duplicate.pk = uuid.uuid4()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        CSAContractVersion.objects.bulk_create([duplicate])
+    assert not CSAContractVersion.objects.filter(pk=duplicate.pk).exists()
+
+    invalid = copy.copy(published)
+    invalid.pk = uuid.uuid4()
+    invalid.version_number = 0
+    with rejected_by_check(
+        CSAContractVersion.objects.filter(pk=invalid.pk), "memberships_contract_version_positive"
+    ):
+        CSAContractVersion.objects.bulk_create([invalid])
 
     negative = copy.copy(published)
     negative.pk = uuid.uuid4()
@@ -712,7 +719,10 @@ def test_contract_version_database_rejects_duplicate_invalid_number_and_negative
     negative.total_payment_amount = Decimal("-1")
     negative.paid_amount = Decimal("0")
     negative.remaining_amount = Decimal("-1")
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        CSAContractVersion.objects.filter(pk=negative.pk),
+        "memberships_contract_version_amounts_valid",
+    ):
         CSAContractVersion.objects.bulk_create([negative])
 
 
@@ -723,33 +733,16 @@ def test_contract_version_database_rejects_duplicate_invalid_number_and_negative
 @pytest.mark.usefixtures("csa_terms_documents")
 def test_concurrent_confirmation_creates_only_one_new_version(approved_request, active_user):
     item, membership = approved_request
-    barrier = threading.Barrier(3)
-    results = []
-    errors = []
 
     def confirm_once():
-        close_old_connections()
-        try:
-            barrier.wait()
-            payment = confirm_csa_payment(
-                request_id=item.pk,
-                installment_sequence=2,
-                amount_paid=Decimal("3000001"),
-                actor=active_user,
-            )
-            results.append(payment.pk)
-        except Exception as error:
-            errors.append(error)
-        finally:
-            close_old_connections()
+        return confirm_csa_payment(
+            request_id=item.pk,
+            installment_sequence=2,
+            amount_paid=Decimal("3000001"),
+            actor=active_user,
+        ).pk
 
-    workers = [threading.Thread(target=confirm_once) for _ in range(2)]
-    for worker in workers:
-        worker.start()
-    barrier.wait()
-    for worker in workers:
-        worker.join()
-    assert not errors
+    results = race_purchases(confirm_once, confirm_once)
     assert len(results) == 2 and results[0] == results[1]
     assert CSAContract.objects.get(membership=membership).versions.count() == 2
     assert AuditLog.objects.filter(action="csa_payment.confirmed").count() == 2
@@ -897,14 +890,17 @@ def test_manual_assignment_gets_one_confirmed_payment(catalog, active_user):
 def test_model_rejects_invalid_state_and_duplicate_sequence(purchase_request, active_user):
     item = purchase_request
     first = item.payments.get(installment_sequence=1)
-    with pytest.raises(IntegrityError), transaction.atomic():
-        CSAPurchasePayment.objects.create(
-            purchase_request=item,
-            installment_sequence=3,
-            amount_due=Decimal("1"),
-            cycle_count=1,
-            status=CSAPurchasePaymentStatus.CONFIRMED,
-        )
+    invalid = CSAPurchasePayment(
+        purchase_request=item,
+        installment_sequence=3,
+        amount_due=Decimal("1"),
+        cycle_count=1,
+        status=CSAPurchasePaymentStatus.CONFIRMED,
+    )
+    with rejected_by_check(
+        CSAPurchasePayment.objects.filter(pk=invalid.pk), "memberships_payment_state_consistent"
+    ):
+        invalid.save(force_insert=True)
     with pytest.raises(IntegrityError), transaction.atomic():
         CSAPurchasePayment.objects.bulk_create(
             [
@@ -928,17 +924,17 @@ def test_model_rejects_invalid_state_and_duplicate_sequence(purchase_request, ac
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "constraint"),
     [
-        {"installment_sequence": 0},
-        {"amount_due": Decimal("0")},
-        {"cycle_count": 0},
-        {"currency": "USD"},
-        {"status": CSAPurchasePaymentStatus.REJECTED},
-        {"status": CSAPurchasePaymentStatus.CONFIRMED},
+        ({"installment_sequence": 0}, "memberships_payment_sequence_positive"),
+        ({"amount_due": Decimal("0")}, "memberships_payment_due_positive"),
+        ({"cycle_count": 0}, "memberships_payment_cycles_positive"),
+        ({"currency": "USD"}, "memberships_payment_vnd"),
+        ({"status": CSAPurchasePaymentStatus.REJECTED}, "memberships_payment_state_consistent"),
+        ({"status": CSAPurchasePaymentStatus.CONFIRMED}, "memberships_payment_state_consistent"),
     ],
 )
-def test_payment_database_constraints_reject_invalid_rows(purchase_request, changes):
+def test_payment_database_constraints_reject_invalid_rows(purchase_request, changes, constraint):
     item = purchase_request
     payment = CSAPurchasePayment(
         purchase_request=item,
@@ -948,7 +944,7 @@ def test_payment_database_constraints_reject_invalid_rows(purchase_request, chan
     )
     for field, value in changes.items():
         setattr(payment, field, value)
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(CSAPurchasePayment.objects.filter(pk=payment.pk), constraint):
         CSAPurchasePayment.objects.bulk_create([payment])
 
 

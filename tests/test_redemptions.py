@@ -7,7 +7,7 @@ from allauth.account.models import EmailAddress
 from django.contrib.auth.models import Group
 from django.core.exceptions import FieldDoesNotExist
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db import close_old_connections, connection
 from django.db.models.deletion import ProtectedError
 from django.db.models.query import QuerySet
 from django.utils import timezone
@@ -38,6 +38,7 @@ from referrals.services import (
     point_balance,
     reject_redemption,
 )
+from tests.db_assertions import rejected_by_check
 
 
 def bearer_client(token):
@@ -360,8 +361,14 @@ def test_database_constraints_reject_invalid_redemption_states(active_user, rewa
         },
         {"refund_transaction": unrelated_credit},
     ]
-    for update in invalid_updates:
-        with pytest.raises(IntegrityError), transaction.atomic():
+    constraints = [
+        "referrals_redemption_status_valid",
+        "referrals_redemption_completed_consistent",
+        "referrals_redemption_rejected_consistent",
+        "referrals_redemption_rejected_consistent",
+    ]
+    for update, constraint in zip(invalid_updates, constraints, strict=True):
+        with rejected_by_check(RedemptionRequest.objects.filter(pk=item.pk), constraint):
             RedemptionRequest.objects.filter(pk=item.pk).update(**update)
 
 

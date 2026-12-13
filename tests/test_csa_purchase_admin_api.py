@@ -1,4 +1,3 @@
-import threading
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -7,7 +6,7 @@ import pytest
 from django.conf import settings
 from django.contrib.auth.models import Group
 from django.core.cache import cache
-from django.db import close_old_connections, connection
+from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from pypdf import PdfReader
@@ -52,7 +51,7 @@ from memberships.services import (
     ensure_due_cycles,
     quota_availability_rows,
 )
-from tests.csa_purchase_helpers import confirmed_purchase
+from tests.csa_purchase_helpers import confirmed_purchase, race_purchases
 from tests.csa_user_helpers import make_csa_user
 
 LIST_URL = "/api/v1/admin/csa-purchase-requests"
@@ -437,10 +436,6 @@ def test_member_approval_locks_owner_before_purchase_request(
         locked.append(("shared", user_id))
         lock_user_for_shared_read(user_id)
 
-    # The standalone expiry check finishes before the approval transaction starts.
-    monkeypatch.setattr(
-        "memberships.purchases.expire_csa_purchase_request_if_due", lambda **_: False
-    )
     monkeypatch.setattr(purchases, "lock_user_for_shared_read", observe_shared_lock)
     monkeypatch.setattr(QuerySet, "_fetch_all", observe_locks)
     response = admin_api.post(
@@ -495,8 +490,6 @@ def test_admin_csa_mutations_share_actor_lock_before_locking_purchase_request(
         locked.append(("shared", user_id))
         lock_user_for_shared_read(user_id)
 
-    # Expiry uses its own transaction and writes no actor FK.
-    monkeypatch.setattr(purchases, "expire_csa_purchase_request_if_due", lambda **_: False)
     monkeypatch.setattr(purchases, "lock_user_for_shared_read", observe_actor_lock)
     monkeypatch.setattr(payments, "lock_user_for_shared_read", observe_actor_lock)
     monkeypatch.setattr(QuerySet, "_fetch_all", observe_request_lock)
@@ -1351,31 +1344,16 @@ def test_concurrent_approve_creates_exactly_one_membership(
     active_user, request_factory, csa_terms_documents
 ):
     item = request_factory()
-    barrier = threading.Barrier(3)
-    outcomes = []
 
     def approve_once():
-        close_old_connections()
-        try:
-            barrier.wait()
-            approve_csa_purchase_request(
-                request_id=item.pk,
-                start_date=timezone.localdate(),
-                actor=active_user,
-            )
-            outcomes.append("approved")
-        except PurchaseAdminWorkflowConflict:
-            outcomes.append("conflict")
-        finally:
-            close_old_connections()
+        approve_csa_purchase_request(
+            request_id=item.pk, start_date=timezone.localdate(), actor=active_user
+        )
+        return "approved"
 
-    threads = [threading.Thread(target=approve_once) for _index in range(2)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join()
-
+    outcomes = race_purchases(approve_once, approve_once)
+    assert CSAContract.objects.count() == 1
+    assert AuditLog.objects.filter(action="csa_payment.confirmed").count() == 1
     assert outcomes == ["approved", "approved"]
     assert Membership.objects.count() == 1
     assert AuditLog.objects.filter(action="csa_purchase_request.approved").count() == 1
@@ -1390,55 +1368,39 @@ def test_concurrent_approve_and_reject_have_one_terminal_winner(
     active_user, request_factory, csa_terms_documents
 ):
     item = request_factory()
-    barrier = threading.Barrier(3)
-    outcomes = []
 
     def approve_once():
-        close_old_connections()
         try:
-            barrier.wait()
             approve_csa_purchase_request(
-                request_id=item.pk,
-                start_date=timezone.localdate(),
-                actor=active_user,
+                request_id=item.pk, start_date=timezone.localdate(), actor=active_user
             )
-            outcomes.append("approved")
+            return "approved"
         except PurchaseAdminWorkflowConflict:
-            outcomes.append("conflict")
-        finally:
-            close_old_connections()
+            return "conflict"
 
     def reject_once():
-        close_old_connections()
         try:
-            barrier.wait()
             reject_csa_purchase_request(
-                request_id=item.pk,
-                reason="Admin rejected concurrently",
-                actor=active_user,
+                request_id=item.pk, reason="Admin rejected concurrently", actor=active_user
             )
-            outcomes.append("rejected")
+            return "rejected"
         except PurchaseAdminWorkflowConflict:
-            outcomes.append("conflict")
-        finally:
-            close_old_connections()
+            return "conflict"
 
-    threads = [threading.Thread(target=approve_once), threading.Thread(target=reject_once)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join()
-
+    outcomes = race_purchases(approve_once, reject_once)
     item.refresh_from_db()
     assert sorted(outcomes) in (["approved", "conflict"], ["conflict", "rejected"])
     assert item.status in {
         CSAPurchaseRequestStatus.APPROVED,
         CSAPurchaseRequestStatus.REJECTED,
     }
-    assert Membership.objects.count() == (
-        1 if item.status == CSAPurchaseRequestStatus.APPROVED else 0
-    )
+    approved = int(item.status == CSAPurchaseRequestStatus.APPROVED)
+    assert item.status in outcomes
+    assert item.open_slot is None
+    assert Membership.objects.count() == approved
+    assert CSAContract.objects.count() == approved
+    assert item.payments.filter(status=CSAPurchasePaymentStatus.CONFIRMED).count() == approved
+    assert AuditLog.objects.filter(action="csa_payment.confirmed").count() == approved
     assert (
         AuditLog.objects.filter(
             action__in=["csa_purchase_request.approved", "csa_purchase_request.rejected"]
