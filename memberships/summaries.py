@@ -72,10 +72,11 @@ def with_csa_representative(users, *, as_of, csa_status=None):
     users = users.annotate(
         csa_membership_id=Subquery(representative.values("pk")[:1]),
     )
+    users = users.alias(
+        csa_representative_status=Subquery(representative.values("summary_status")[:1]),
+    )
     if csa_status is not None:
-        users = users.alias(
-            csa_representative_status=Subquery(representative.values("summary_status")[:1]),
-        ).filter(csa_representative_status=csa_status)
+        users = users.filter(csa_representative_status=csa_status)
     return users
 
 

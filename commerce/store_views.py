@@ -31,6 +31,7 @@ from commerce.models import (
     StoreOrderAction,
     StoreOrderLine,
     StoreOrderSource,
+    StoreOrderStatus,
     StoreStockAllocation,
 )
 from commerce.public_catalog import (
@@ -384,17 +385,20 @@ def overdue_csa_order_filter(*, now):
     )
 
 
-def filter_order_list_status(rows, requested_status, *, now):
+def order_list_status_q(requested_status, *, now):
+    # Count overdue CSA orders as cancelled even when they are off-page.
     if not requested_status:
-        return rows
-    # Count/filter overdue CSA orders as cancelled even when they are off-page.
-    # The worker owns global reconciliation; reads only reconcile the returned page.
-    overdue = overdue_csa_order_filter(now=now)
-    if requested_status == "cancelled":
-        return rows.filter(Q(status="cancelled") | overdue)
+        return Q()
+    status = Q(status=requested_status)
+    if requested_status == StoreOrderStatus.CANCELLED:
+        return status | overdue_csa_order_filter(now=now)
     if requested_status in WAITING_STATES:
-        return rows.filter(status=requested_status).exclude(overdue)
-    return rows.filter(status=requested_status)
+        return status & ~overdue_csa_order_filter(now=now)
+    return status
+
+
+def overdue_order_q(*, today):
+    return Q(delivery_date__lt=today, status__in=OVERDUE_STATUSES)
 
 
 def order_list_page(rows, *, page, page_size, now, contract_version, admin=False):
@@ -513,11 +517,10 @@ class SelfStoreOrderListView(StoreAPIView):
         query = StoreOrderQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         now = timezone.now()
-        rows = filter_order_list_status(
-            StoreOrder.objects.filter(buyer_user=request.user).order_by("-placed_at", "-id"),
-            query.validated_data.get("status"),
-            now=now,
-        )
+        rows = StoreOrder.objects.filter(
+            order_list_status_q(query.validated_data.get("status"), now=now),
+            buyer_user=request.user,
+        ).order_by("-placed_at", "-id")
         page = query.validated_data["page"]
         page_size = query.validated_data["page_size"]
         total = rows.count()
@@ -616,10 +619,8 @@ class AdminStoreOrderListView(StoreAPIView):
         query = AdminStoreOrderQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
         now = timezone.now()
-        rows = filter_order_list_status(
-            StoreOrder.objects.all(),
-            query.validated_data.get("status"),
-            now=now,
+        rows = StoreOrder.objects.filter(
+            order_list_status_q(query.validated_data.get("status"), now=now)
         )
         if user_id := query.validated_data.get("user_id"):
             rows = rows.filter(buyer_user_id=user_id)
@@ -628,9 +629,7 @@ class AdminStoreOrderListView(StoreAPIView):
         if source := query.validated_data.get("source"):
             rows = rows.filter(source=source)
         if query.validated_data["overdue"]:
-            rows = rows.filter(
-                delivery_date__lt=now.astimezone(VIETNAM).date(), status__in=OVERDUE_STATUSES
-            )
+            rows = rows.filter(overdue_order_q(today=now.astimezone(VIETNAM).date()))
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)

@@ -24,6 +24,117 @@ Django renders account pages and provides APIs for the public website, CMS, and 
 - `identity.User` carries three administrator-only texts, `note`, `sales_rep` and `customer_support` (up to 1,000 characters each, no business logic). `POST /api/v1/admin/users` accepts them, `GET /api/v1/admin/users/<id>` returns them with `can_edit_internal_texts`, and `PUT /api/v1/admin/users/<id>/internal-texts` replaces them. The `PUT` body takes the three texts and the `expected_note`, `expected_sales_rep` and `expected_customer_support` values the draft started from; a stale draft gets `409 internal_texts_changed`, and protected or deleted accounts get `409 account_target_protected`.
 - Use the [service](../identity/services.py) for account lifecycle changes so that Core writes the new status and the outbox entry in the same transaction. The public website, CMS, and Flarum each manage their own sessions.
 
+## Admin dashboard
+
+`GET /api/v1/admin/dashboard?locale=vi` returns one read-only overview. Send a Bearer
+access token for an active Core account with scope `content:manage` and group
+`website_admin`. The only optional query key is `locale`, exactly once if supplied,
+`vi` (default) or `en`. Use no date, page, sort or Commerce version parameter.
+The [view](../content/dashboard_views.py) sets `Cache-Control: private, no-store`
+on success and DRF errors.
+
+For DASHBOARD-02, allowlist only GET `admin/dashboard` in the Admin BFF with the
+same query validation. Call `/api/backend/admin/dashboard?locale=vi` through the
+existing authenticated session. Keep credentials on the server. Handle DRF
+400 field errors (for example `{"locale":"Provide this parameter once."}`),
+401 for missing, invalid or inactive credentials, 403 for insufficient scope
+or group, 404 for an unknown path and 405 for other methods. DRF uses `detail`
+for authentication, permission and method errors. Unsupported renderer formats
+can fail negotiation before validation. Never turn a failed request into an empty overview.
+
+Example response with illustrative values
+
+```json
+{
+  "data": {
+    "as_of": "2026-12-13T12:00:00+07:00",
+    "today": "2026-12-13",
+    "orders": {
+      "today_count": 38, "pending_review": 12, "preparing": 8,
+      "pending_delivery": 6, "shipping": 9, "delivered_unconfirmed": 3, "overdue": 2
+    },
+    "receipts": {
+      "today_total_vnd": "620000",
+      "days": [
+        {"date":"2026-12-07","store_vnd":"0","csa_vnd":"0"},
+        {"date":"2026-12-08","store_vnd":"0","csa_vnd":"0"},
+        {"date":"2026-12-09","store_vnd":"0","csa_vnd":"0"},
+        {"date":"2026-12-10","store_vnd":"90000","csa_vnd":"0"},
+        {"date":"2026-12-11","store_vnd":"0","csa_vnd":"0"},
+        {"date":"2026-12-12","store_vnd":"0","csa_vnd":"0"},
+        {"date":"2026-12-13","store_vnd":"120000","csa_vnd":"500000"}
+      ]
+    },
+    "csa": {
+      "active":126, "scheduled":19, "frozen":9, "purchase_pending_approval":4,
+      "rounds":[{
+        "id":"00000000-0000-4000-8000-000000000001", "name":"Đợt CSA 16/12",
+        "status":"open", "opens_at":"2026-12-12T08:00:00+07:00",
+        "closes_at":"2026-12-15T18:00:00+07:00", "delivery_date":"2026-12-16",
+        "progress":null
+      }]
+    },
+    "users":{"total":1248},
+    "stock":{
+      "pending_supply_requests":5,
+      "out_of_stock_products":[{
+        "product_id":"00000000-0000-4000-8000-000000000002",
+        "name":"Cải ngọt", "sale_mode":"unit", "unit_label":"bó", "sellable":0
+      }]
+    }
+  }
+}
+```
+
+All keys shown are required. Only `receipts` and `progress` are nullable.
+Counts and `sellable` are nonnegative JSON integers. IDs are UUID strings.
+Names, labels and enums are strings. Dates use YYYY-MM-DD and timestamps use
+offset-aware ISO 8601. The [projection](../content/dashboard.py) captures one
+server instant (`as_of`) and uses its calendar date (`today`) in Asia/Ho_Chi_Minh.
+Days include local midnight and exclude the following midnight. Live queues
+have no date filter. The stock report's `one_snapshot` uses REPEATABLE READ
+on outermost MySQL reads from the first statement. Nested calls inherit the
+caller's isolation. A common clock alone gives no database snapshot guarantee.
+
+| Field | Source and Admin destination |
+| --- | --- |
+| `orders.today_count` | Visible Store orders by `placed_at`, including backdated Admin entries on their placement day, CSA and cancelled orders. No placement-day link. Soft deletion excludes an order from all Dashboard queries. |
+| `orders.pending_review`, `preparing`, `pending_delivery`, `shipping` | `/store-orders?status=<field>` using the same effective list predicate. Expired reselection on a published, uncancelled occurrence counts as cancelled without reconciliation. |
+| `orders.delivered_unconfirmed` | `/store-orders?status=delivered&payment_status=unconfirmed`. |
+| `orders.overdue` | `/store-orders?overdue=true` uses the stored `OVERDUE_STATUSES` and delivery date before today, independently of the effective status filter. Counts overlap. Never sum these counters. |
+| `users.total` | `/users` without filters. Every Core User counts once, including suspended, deletion-requested and anonymized accounts. |
+| `csa.active`, `scheduled`, `frozen` | `/csa-customers?membership_status=<field>` maps to Core `/api/v1/admin/users?has_csa_membership=true&include_csa=true&csa_status=<field>`. [Representative selection](../memberships/summaries.py) ranks active, frozen, then scheduled per user, including start-day rollover, exclusive term end and inclusive extension end. Ended and revoked representatives add nothing to these counters. |
+| `csa.purchase_pending_approval` | `/csa-purchase-requests?status=payment_confirmed`. A buyer's transfer report awaits approval and contributes no receipts. |
+| `csa.rounds` | Up to three published, uncancelled occurrences by delivery date, opening instant, UUID ascending. `scheduled` before opening, `open` from opening until just before closing. Link `/csa-rounds/<id>` with the occurrence UUID. The name is shared across languages. `progress` is always null because selection records do not establish the eligible population. |
+| `stock.pending_supply_requests` | `/farm-supply-requests?status=pending`, no Farm filter. |
+| `stock.out_of_stock_products` | Up to five products by localized name then UUID ascending. Link `/stock/products/<product_id>`. Uses new-order catalog v2 eligibility (active, eligible category ancestry, price cap, weight feature flag). Sale mode is `unit` or `weight`. Name falls back to the other language then SKU. Label is the current unit in the requested language. `sellable` is exactly 0 when [inventory capacity](../commerce/inventory.py) leaves no free stock at any Farm after allocations, write-offs and effective Store/CSA holds. Inactive Farms, removed supply and expired, future or cancelled batches provide no stock. An eligible product can have no active suppliers. |
+
+An empty bounded list is `[]`. Its length is not a total. Use the receipt KPI
+and chart for information only. Label them **gross confirmed receipts before refunds**
+(“Tiền thực thu trước hoàn”). The seven consecutive calendar days run oldest first
+through today. Each amount is an exact nonnegative base-10 integer string in VND.
+Format without coercing to JavaScript Number. `today_total_vnd` is the sum of the
+last day's two amounts. A day without receipts has `"0"` in each empty series.
+
+- Store uses the receipt instant `payment_received_at` and the final `total_vnd`
+  fixed at preparation, including applicable discounts and shipping. Cash and bank
+  receipts count once, including later refunds on their original collection day.
+  Zero-charge quota and unconfirmed orders add nothing. Current orders require no
+  action join. [Migration 0025](../commerce/migrations/0025_store_order_lifecycle.py)
+  required an empty order table after removal of workflow versions in 0024.
+  Unsupported imports from earlier schemas have no guaranteed reconstruction.
+- CSA sums confirmed `CSAPurchasePayment.amount_paid` by `confirmed_at`, once per
+  installment for online requests and manual assignments, independent of contract
+  price. Neither the report time nor contract issuance supplies a receipt date.
+- Show unavailable for both chart and total when `receipts` is null. This includes
+  conflicting Store receipt timestamp/status, a missing confirmed amount, or a
+  contract issued within the window without its owner's confirmed first payment.
+  Older CSA contracts can predate payment schedules (memberships 0021). The guard
+  checks issuance only to flag missing evidence. It cannot date an undocumented
+  collection against an older contract. Never infer a payment or backfill on GET.
+
+See [Dashboard API tests](../tests/test_admin_dashboard.py) for boundary and parity cases.
+
 ## Public content
 
 CMS saves drafts and publishes through the API. Django checks versions where concurrent edits could overwrite one another. The public website reads the published projection. After the transaction commits, the publish flow sends a revalidation request to the website. Use API tests when changing the response data or publishing requirements.
