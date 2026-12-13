@@ -1,41 +1,22 @@
-from django.conf import settings
-from django.db.models import Prefetch, Q
+from django.db.models import Prefetch
 from django.utils import timezone
 
+from commerce.catalog_filters import public_product_filter
 from commerce.contract import CommerceReadConflict, sale_configuration_fingerprint
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
-    PUBLIC_STORE_MAX_PRICE_VND,
     Category,
     Product,
-    ProductStatus,
     ProductTranslation,
 )
-from commerce.sale_quantity import SaleMode, price_basis_quantity, purchase_quantity_bounds
+from commerce.sale_quantity import price_basis_quantity, purchase_quantity_bounds
 from content.serializers import media_payload
 from farms.models import FarmProduct
 
 
-def _public_product_filter(*, contract_version=None):
-    filtered = (
-        Q(
-            status=ProductStatus.ACTIVE,
-            retail_price_vnd__lte=PUBLIC_STORE_MAX_PRICE_VND,
-            category__is_active=True,
-        )
-        & (Q(category__parent__isnull=True) | Q(category__parent__is_active=True))
-        & (Q(category__parent__parent__isnull=True) | Q(category__parent__parent__is_active=True))
-    )
-    if contract_version is not None and (
-        contract_version < 2 or not settings.COMMERCE_WEIGHT_ENABLED
-    ):
-        filtered &= Q(sale_mode=SaleMode.UNIT)
-    return filtered
-
-
 def public_product_queryset(*, detail=False, contract_version=None):
     return with_public_product_details(
-        Product.objects.filter(_public_product_filter(contract_version=contract_version)),
+        Product.objects.filter(public_product_filter(contract_version=contract_version)),
         detail=detail,
     )
 
@@ -101,7 +82,7 @@ def with_public_product_details(products, *, detail=False):
 
 def public_category_queryset(*, contract_version=None):
     leaf_ids = set(
-        Product.objects.filter(_public_product_filter(contract_version=contract_version))
+        Product.objects.filter(public_product_filter(contract_version=contract_version))
         .order_by()
         .values_list("category_id", flat=True)
         .distinct()

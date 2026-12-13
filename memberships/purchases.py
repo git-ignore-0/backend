@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 
 from commerce.models import ShippingAddress
@@ -142,6 +142,30 @@ class PurchaseStartDateInvalid(CSAPurchaseError):
 
 class PurchaseRefundConflict(CSAPurchaseError):
     code = "csa_purchase_refund_state_conflict"
+
+
+def csa_purchase_admin_queryset():
+    return (
+        CSAPurchaseRequest.objects.select_related(
+            "user",
+            "membership",
+            "csa_contract",
+            "package",
+            "price_option",
+            "approved_by",
+            "rejected_by",
+            "refund_marked_by",
+        )
+        .prefetch_related(
+            Prefetch(
+                "payments",
+                queryset=CSAPurchasePayment.objects.select_related(
+                    "confirmed_by", "rejected_by"
+                ).order_by("installment_sequence", "id"),
+            )
+        )
+        .order_by("-created_at", "-id")
+    )
 
 
 def _required_snapshot(value, label: str) -> str:

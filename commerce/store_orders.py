@@ -14,8 +14,10 @@ from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.views.decorators.debug import sensitive_variables
 
+from commerce.catalog_filters import public_product_filter
 from commerce.contract import require_weight_contract, sale_configuration_fingerprint
 from commerce.inventory import (
+    WAITING_STATES,
     active_stock_batches,
     effective_store_stock_reservations,
     inventory_capacity,
@@ -41,7 +43,6 @@ from commerce.models import (
     StoreStockMovementKind,
     StoreStockReservation,
 )
-from commerce.public_catalog import _public_product_filter
 from commerce.sale_quantity import (
     SaleMode,
     line_subtotal_vnd,
@@ -144,6 +145,33 @@ OVERDUE_STATUSES = (
     StoreOrderStatus.PENDING_DELIVERY,
     StoreOrderStatus.SHIPPING,
 )
+
+
+def overdue_csa_order_filter(*, now):
+    """A reselection past its deadline: listed as cancelled before the worker runs."""
+    return Q(
+        status="pending_review",
+        csa_selection__state="reselecting",
+        csa_selection__reopen_until__lte=now,
+        csa_selection__round__published_at__isnull=False,
+        csa_selection__round__cancelled_at__isnull=True,
+    )
+
+
+def order_list_status_q(requested_status, *, now):
+    # Count overdue CSA orders as cancelled even when they are off-page.
+    if not requested_status:
+        return Q()
+    status = Q(status=requested_status)
+    if requested_status == StoreOrderStatus.CANCELLED:
+        return status | overdue_csa_order_filter(now=now)
+    if requested_status in WAITING_STATES:
+        return status & ~overdue_csa_order_filter(now=now)
+    return status
+
+
+def overdue_order_q(*, today):
+    return Q(delivery_date__lt=today, status__in=OVERDUE_STATUSES)
 
 
 def order_overdue(order, *, today):
@@ -634,7 +662,7 @@ def calculate_store_quote(*, user, payload, lock=False, check_expected=False):
     requested = payload["lines"]
     products = _store_products(
         requested,
-        eligible=_public_product_filter(),
+        eligible=public_product_filter(),
         lock=lock,
     )
     for item in requested:

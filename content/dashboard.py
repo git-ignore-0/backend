@@ -6,15 +6,17 @@ from django.db.models import BigIntegerField, Case, Count, Exists, F, OuterRef, 
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from commerce.catalog_filters import localized_product_name, public_product_filter
 from commerce.inventory import inventory_capacity
 from commerce.models import Product, StoreOrder, StoreOrderStatus, StorePaymentStatus
-from commerce.public_catalog import _public_product_filter
-from commerce.store_orders import PAID_PAYMENT_STATUSES, VIETNAM
-from commerce.store_views import order_list_status_q, overdue_order_q
-from commerce.views import localized_product_name
-from farms.ledger import _day_start
+from commerce.store_orders import (
+    PAID_PAYMENT_STATUSES,
+    VIETNAM,
+    order_list_status_q,
+    overdue_order_q,
+)
 from farms.models import FarmSupplyRequest
-from farms.stock import one_snapshot
+from farms.stock import local_day_start, one_snapshot
 from identity.models import User
 from memberships.csa_rounds import filter_rounds_by_status, round_status
 from memberships.models import (
@@ -26,13 +28,17 @@ from memberships.models import (
     CSARound,
     MembershipStatus,
 )
+from memberships.payments import has_unmatched_payment_confirmation
+from memberships.purchases import csa_purchase_admin_queryset
 from memberships.summaries import with_csa_representative
-from memberships.views import csa_purchase_admin_queryset
 
 RECEIPT_DAYS = 7
 ROUND_LIMIT = 3
 STOCK_LIMIT = 5
+# Keep early matches cheap. Larger follow-up reads amortize the localized
+# sort across a long scan. Inventory binds the IDs in three UNION branches.
 PRODUCT_BATCH_SIZE = 100
+PRODUCT_SCAN_BATCH_SIZE = 300
 
 
 def _orders(now, start, end):
@@ -101,7 +107,10 @@ def _missing_initial_payment(start, end):
 
 
 def _receipts(boundaries):
-    if _missing_initial_payment(boundaries[0], boundaries[-1]):
+    start, end = boundaries[0], boundaries[-1]
+    if _missing_initial_payment(start, end) or has_unmatched_payment_confirmation(
+        start=start, end=end
+    ):
         return None
     # Preparation fixes total_vnd before record_payment. Refunds retain both
     # that total and payment_received_at. Never sum replayable action rows.
@@ -169,7 +178,7 @@ def _customers(today):
 
 def _out_of_stock(now, locale):
     products = (
-        Product.objects.filter(_public_product_filter(contract_version=2))
+        Product.objects.filter(public_product_filter(contract_version=2))
         .values(
             "pk",
             "sale_mode",
@@ -180,7 +189,9 @@ def _out_of_stock(now, locale):
     )
     result = []
     remaining = products
-    while batch := list(remaining[:PRODUCT_BATCH_SIZE]):
+    size = PRODUCT_BATCH_SIZE
+    while page := list(remaining[: size + 1]):
+        batch = page[:size]
         capacity = inventory_capacity([row["pk"] for row in batch], now=now)
         for row in batch:
             # The ledger sums free quantities per farm. For nonnegative
@@ -197,8 +208,9 @@ def _out_of_stock(now, locale):
                 )
                 if len(result) == STOCK_LIMIT:
                     return result
-        if len(batch) < PRODUCT_BATCH_SIZE:
+        if len(page) <= size:
             break
+        size = PRODUCT_SCAN_BATCH_SIZE
         last = batch[-1]
         remaining = products.filter(
             Q(name__gt=last["name"]) | Q(name=last["name"], pk__gt=last["pk"])
@@ -209,7 +221,7 @@ def _out_of_stock(now, locale):
 def build_admin_dashboard(*, now: datetime, locale: str) -> dict:
     now = now.astimezone(VIETNAM)
     with timezone.override(VIETNAM), one_snapshot():
-        end = _day_start(now.date() + timedelta(days=1))
+        end = local_day_start(now.date() + timedelta(days=1))
         boundaries = [end - timedelta(days=i) for i in range(RECEIPT_DAYS, -1, -1)]
         customers, total = _customers(now.date())
         return {

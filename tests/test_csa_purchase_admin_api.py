@@ -41,6 +41,7 @@ from memberships.purchases import (
     PurchaseAdminWorkflowConflict,
     approve_csa_purchase_request,
     create_csa_purchase_request,
+    csa_purchase_admin_queryset,
     mark_csa_purchase_request_refunded,
     reject_csa_purchase_request,
     update_membership_payment_settings,
@@ -51,7 +52,6 @@ from memberships.services import (
     ensure_due_cycles,
     quota_availability_rows,
 )
-from memberships.views import csa_purchase_admin_queryset
 from tests.csa_purchase_helpers import confirmed_purchase
 from tests.csa_user_helpers import make_csa_user
 

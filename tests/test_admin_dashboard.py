@@ -13,9 +13,9 @@ from content.models import AdminCreationReceipt
 from farms.models import FarmProductStockBatch, FarmSupplyRequest
 from identity.models import AccountStatus
 from memberships.models import CSAPurchasePayment, CSARound, CSARoundConfiguration, Membership
-from memberships.payments import confirm_csa_payment
+from memberships.payments import confirm_csa_payment, reject_csa_payment
 from memberships.purchases import approve_csa_purchase_request
-from memberships.services import assign_membership_with_contract
+from memberships.services import assign_membership_with_contract, revoke_membership
 from tests import test_csa_payments
 from tests.csa_helpers import create_csa_user
 from tests.test_admin_user_summaries import ORDERS, USERS, order_row, user_row
@@ -26,10 +26,13 @@ from tests.test_csa_payments import purchase_request as purchase_request
 from tests.test_csa_payments import reported_request as reported_request
 from tests.test_csa_rounds import context as context
 from tests.test_csa_store_flow_fixes import expire_reselection
+from tests.test_farm_stock_ledger import LEDGER
 from tests.test_farm_stock_write_offs import _checkout
+from tests.test_single_farm_inventory import supply
 from tests.test_store_orders import guest_payload, make_store_product
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_workflow import confirm, prepare, record_payment
+from tests.test_weight_farms import V2
 
 pytestmark = pytest.mark.django_db
 installment_catalog = test_csa_payments.catalog
@@ -485,3 +488,89 @@ def test_dashboard_is_read_only_and_bounded(cms, member_row, settings):
         str(pk) for pk in sorted(ids)[:5]
     ]
     assert small == large <= 16
+
+
+def test_payment_day_is_independent_of_contract_and_audit_day(
+    cms, active_user, csa_terms_documents, reported_request
+):
+    item, _ = approve_csa_purchase_request(
+        request_id=reported_request.pk, start_date=timezone.localdate(), actor=active_user
+    )
+    item.payments.filter(installment_sequence=1).update(confirmed_at=timezone.now() - DAY)
+    receipts = dashboard(cms)["receipts"]
+    assert receipts["days"][-2]["csa_vnd"] == "300000"
+    assert receipts["today_total_vnd"] == "0"
+
+
+def test_old_contract_later_receipt_and_missing_evidence(
+    cms, active_user, csa_terms_documents, reported_request, monkeypatch, access_token
+):
+    item, member = approve_csa_purchase_request(
+        request_id=reported_request.pk, start_date=timezone.localdate(), actor=active_user
+    )
+    later = timezone.now() + 10 * DAY
+    monkeypatch.setattr(timezone, "now", lambda: later)
+    access_token.expires = later + DAY
+    access_token.save()
+    assert dashboard(cms)["receipts"]["today_total_vnd"] == "0"
+    second = confirm_csa_payment(
+        request_id=item.pk, installment_sequence=2, amount_paid=3000001, actor=active_user
+    )
+    revoke_membership(membership_id=member.pk, reason="Closed", actor=active_user)
+    assert dashboard(cms)["receipts"]["today_total_vnd"] == "3000001"
+    # Simulate an incomplete payment import while retaining the confirmation event.
+    second.delete()
+    assert dashboard(cms)["receipts"] is None
+    assert item.payments.count() == 1
+
+
+def test_rejected_installment_and_legacy_membership_are_not_receipts(
+    cms, active_user, csa_terms_documents, reported_request, member_row
+):
+    member_row(user_row(name="Legacy"))
+    assert dashboard(cms)["receipts"]["today_total_vnd"] == "0"
+    item, _ = approve_csa_purchase_request(
+        request_id=reported_request.pk, start_date=timezone.localdate(), actor=active_user
+    )
+    reject_csa_payment(
+        request_id=item.pk, installment_sequence=2, reason="Declined", actor=active_user
+    )
+    assert dashboard(cms)["receipts"]["today_total_vnd"] == "300000"
+
+
+@pytest.mark.parametrize(("mode", "minimum", "qty"), [("weight", 100, 50), ("unit", None, 1)])
+def test_stock_matches_ledger_even_below_purchase_minimum(cms, settings, mode, minimum, qty):
+    settings.COMMERCE_WEIGHT_ENABLED = True
+    product = make_store_product(sale_mode=mode, min_order_quantity=minimum, quantity=qty)
+    other = supply(product, "Second", qty)
+    today = timezone.localdate().isoformat()
+    query = {"start": today, "end": today, "group": "farm", "product_id": str(product.pk)}
+
+    def assert_stock(expected):
+        response = cms.get(LEDGER, query, **V2)
+        assert response.status_code == 200, response.content
+        assert response.json()["meta"]["summary"]["stock"]["sellable"] == expected
+        rows = dashboard(cms)["stock"]["out_of_stock_products"]
+        assert [row["product_id"] for row in rows] == ([] if expected else [str(product.pk)])
+
+    assert_stock(2 * qty)
+    FarmProductStockBatch.objects.filter(farm_product__farm=other).update(
+        cancelled_at=timezone.now()
+    )
+    assert_stock(qty)
+    FarmProductStockBatch.objects.all().update(cancelled_at=timezone.now())
+    assert_stock(0)
+
+
+def test_stock_full_batch_does_not_fetch_an_empty_page(cms, monkeypatch):
+    monkeypatch.setattr("content.dashboard.PRODUCT_BATCH_SIZE", 2)
+
+    def read_stock():
+        with CaptureQueriesContext(connection) as queries:
+            assert dashboard(cms)["stock"]["out_of_stock_products"] == []
+        return len(queries)
+
+    make_store_product(slug="first")
+    small = read_stock()
+    make_store_product(slug="second")
+    assert read_stock() == small

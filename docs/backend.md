@@ -107,7 +107,7 @@ caller's isolation. A common clock alone gives no database snapshot guarantee.
 | `csa.purchase_pending_approval` | `/csa-purchase-requests?status=payment_confirmed`. A buyer's transfer report awaits approval and contributes no receipts. |
 | `csa.rounds` | Up to three published, uncancelled occurrences by delivery date, opening instant, UUID ascending. `scheduled` before opening, `open` from opening until just before closing. Link `/csa-rounds/<id>` with the occurrence UUID. The name is shared across languages. `progress` is always null because selection records do not establish the eligible population. |
 | `stock.pending_supply_requests` | `/farm-supply-requests?status=pending`, no Farm filter. |
-| `stock.out_of_stock_products` | Up to five products by localized name then UUID ascending. Link `/stock/products/<product_id>`. Uses new-order catalog v2 eligibility (active, eligible category ancestry, price cap, weight feature flag). Sale mode is `unit` or `weight`. Name falls back to the other language then SKU. Label is the current unit in the requested language. `sellable` is exactly 0 when [inventory capacity](../commerce/inventory.py) leaves no free stock at any Farm after allocations, write-offs and effective Store/CSA holds. Inactive Farms, removed supply and expired, future or cancelled batches provide no stock. An eligible product can have no active suppliers. |
+| `stock.out_of_stock_products` | Up to five products by localized name then UUID ascending. Link `/stock/products/<product_id>`. Uses new-order catalog v2 eligibility (active, eligible category ancestry, price cap, weight feature flag). Sale mode is `unit` or `weight`. Name falls back to the other language then SKU. Label is the current unit in the requested language. `sellable` is exactly 0 when [inventory capacity](../commerce/inventory.py) leaves no free stock at any Farm after allocations, write-offs and effective Store/CSA holds. Inactive Farms, removed supply and expired, future or cancelled batches provide no stock. An eligible product can have no active suppliers. As in Stock Ledger, only zero sellable stock qualifies. The sum across Farms is zero exactly when the largest free Farm quantity is zero. Positive stock below the purchasing minimum (e.g. 50 g remaining with a 100 g minimum) is excluded from this list. |
 
 An empty bounded list is `[]`. Its length is not a total. Use the receipt KPI
 and chart for information only. Label them **gross confirmed receipts before refunds**
@@ -129,9 +129,12 @@ last day's two amounts. A day without receipts has `"0"` in each empty series.
 - Show unavailable for both chart and total when `receipts` is null. This includes
   conflicting Store receipt timestamp/status, a missing confirmed amount, or a
   contract issued within the window without its owner's confirmed first payment.
-  Older CSA contracts can predate payment schedules (memberships 0021). The guard
-  checks issuance only to flag missing evidence. It cannot date an undocumented
-  collection against an older contract. Never infer a payment or backfill on GET.
+  A CSA confirmation audit event in the window without a matching confirmed
+  payment with an amount and timestamp also makes receipts unavailable, even
+  for later installments on older contracts. Audit events only signal gaps.
+  Contracts can predate payment schedules (memberships 0021). A membership
+  alone or an older contract cannot date an undocumented collection.
+  Never infer a payment or backfill on GET.
 
 See [Dashboard API tests](../tests/test_admin_dashboard.py) for boundary and parity cases.
 

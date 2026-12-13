@@ -24,14 +24,12 @@ from commerce.admin_store_orders import (
     quote_admin_store_order,
 )
 from commerce.contract import commerce_contract, store_purchase_serializer_context
-from commerce.inventory import WAITING_STATES
 from commerce.models import (
     StoreGuestLookupSession,
     StoreOrder,
     StoreOrderAction,
     StoreOrderLine,
     StoreOrderSource,
-    StoreOrderStatus,
     StoreStockAllocation,
 )
 from commerce.public_catalog import (
@@ -64,7 +62,6 @@ from commerce.serializers import (
     StrictSerializer,
 )
 from commerce.store_orders import (
-    OVERDUE_STATUSES,
     VIETNAM,
     StoreOrderError,
     allowed_order_actions,
@@ -80,7 +77,10 @@ from commerce.store_orders import (
     get_or_create_store_order_share_token,
     get_shared_store_order,
     invoice_line_translations,
+    order_list_status_q,
     order_overdue,
+    overdue_csa_order_filter,
+    overdue_order_q,
     prefetch_invoice_names,
     prepare_store_order,
     preview_store_quote,
@@ -372,33 +372,6 @@ def reconcile_public_order_lookup(order, request):
     reconcile_csa_order(order.pk)
     # Reread through the visible orders: an Admin may have deleted it meanwhile.
     order.refresh_from_db(from_queryset=StoreOrder.objects.all())
-
-
-def overdue_csa_order_filter(*, now):
-    """A reselection past its deadline: listed as cancelled before the worker runs."""
-    return Q(
-        status="pending_review",
-        csa_selection__state="reselecting",
-        csa_selection__reopen_until__lte=now,
-        csa_selection__round__published_at__isnull=False,
-        csa_selection__round__cancelled_at__isnull=True,
-    )
-
-
-def order_list_status_q(requested_status, *, now):
-    # Count overdue CSA orders as cancelled even when they are off-page.
-    if not requested_status:
-        return Q()
-    status = Q(status=requested_status)
-    if requested_status == StoreOrderStatus.CANCELLED:
-        return status | overdue_csa_order_filter(now=now)
-    if requested_status in WAITING_STATES:
-        return status & ~overdue_csa_order_filter(now=now)
-    return status
-
-
-def overdue_order_q(*, today):
-    return Q(delivery_date__lt=today, status__in=OVERDUE_STATUSES)
 
 
 def order_list_page(rows, *, page, page_size, now, contract_version, admin=False):

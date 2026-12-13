@@ -10,7 +10,7 @@ so opening + received - sold + returned - written off = closing, for any period.
 """
 
 from collections import defaultdict
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, timedelta
 
 from django.db import connection
 from django.db.models import (
@@ -46,6 +46,7 @@ from farms.models import (
 from farms.stock import (
     batch_net_sold,
     batch_remaining_units,
+    local_day_start,
     one_snapshot,
     written_off_by_batch,
 )
@@ -73,10 +74,6 @@ HISTORY_TYPES = (
     "return",
     *(kind.value for kind in FarmStockWriteOffKind),
 )
-
-
-def _day_start(day):
-    return timezone.make_aware(datetime.combine(day, time.min))
 
 
 def _scope_q(prefix, *, farm_id=None, product_id=None):
@@ -151,8 +148,8 @@ def _history_sources(*, farm_id, product_id, types, start, end):
         # Compound statements may not order their parts; the page orders the union.
         return rows.order_by()
 
-    start_at = _day_start(start) if start is not None else None
-    end_at = _day_start(end + timedelta(days=1)) if end is not None else None
+    start_at = local_day_start(start) if start is not None else None
+    end_at = local_day_start(end + timedelta(days=1)) if end is not None else None
     after_end = end + timedelta(days=1) if end is not None else None
 
     sources = []
@@ -431,7 +428,7 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
     Each batch keeps the unit it was received in. A product that changed its sale mode
     keeps its earlier batches on their own rows, so units are never added together.
     """
-    start_at, end_at = _day_start(start), _day_start(end + timedelta(days=1))
+    start_at, end_at = local_day_start(start), local_day_start(end + timedelta(days=1))
     totals = defaultdict(lambda: dict.fromkeys(LEDGER_NUMBERS, 0))
 
     batch_key = f"farm_product__{key}_id"
