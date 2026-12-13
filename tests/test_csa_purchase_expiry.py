@@ -6,6 +6,7 @@ import pytest
 from django.core.management import call_command
 from django.db import connection, transaction
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -81,7 +82,7 @@ def payment_settings():
 
 
 @pytest.fixture
-def request_factory(package_and_option, payment_settings):
+def request_factory(package_and_option, payment_settings, csa_terms_documents):
     package, option = package_and_option
 
     def create(*, phone="0912345678", status=CSAPurchaseRequestStatus.PENDING, user=None):
@@ -600,8 +601,16 @@ def test_owner_confirmation_keeps_normal_payment_atomic(request_factory):
     from memberships.models import CSAPurchasePayment, CSAPurchasePaymentStatus
 
     item, owner = request_factory()
-    result = confirm_csa_purchase_payment(request_id=item.pk, user=owner)
+    with CaptureQueriesContext(connection) as queries:
+        result = confirm_csa_purchase_payment(request_id=item.pk, user=owner)
     assert result.status == CSAPurchaseRequestStatus.PAYMENT_CONFIRMED
+    payment_reads = [
+        query["sql"]
+        for query in queries
+        if query["sql"].startswith("SELECT") and CSAPurchasePayment._meta.db_table in query["sql"]
+    ]
+    # Legacy schedule lookup, materialized rows, and the immutable-field check on save.
+    assert len(payment_reads) <= 3
     payment = CSAPurchasePayment.objects.get(purchase_request=item)
     assert payment.status == CSAPurchasePaymentStatus.REPORTED
     assert not AuditLog.objects.filter(action="csa_purchase_request.expired").exists()
@@ -776,4 +785,29 @@ def test_expiry_uses_open_status_even_with_null_legacy_slot(
         assert expire_csa_purchase_requests(now=now) == 1
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.EXPIRED
+    assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_two_expiry_workers_release_one_voucher(request_factory, csa_terms_documents):
+    item, owner = request_factory()
+    coupon, usage = reserve_coupon(item, owner)
+    make_due(item)
+
+    def worker():
+        return expire_csa_purchase_requests(batch_size=1)
+
+    results = (
+        race_purchases(worker, worker)
+        if connection.features.has_select_for_update
+        else (worker(), worker())
+    )
+    assert sorted(results) == [0, 1]
+    coupon.refresh_from_db()
+    usage.refresh_from_db()
+    item.refresh_from_db()
+    assert item.status == CSAPurchaseRequestStatus.EXPIRED
+    assert item.open_slot is None
+    assert coupon.used_count == 0
+    assert usage.released_at is not None and usage.release_reason == "expired"
     assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1

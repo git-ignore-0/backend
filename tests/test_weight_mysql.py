@@ -196,7 +196,9 @@ def test_mysql_weight_admin_new_and_public_share_capacity(
 ):
     product, batch_a = weight_stock
     body = order_body(product, quantity=2_000)
-    body["lines"][0]["sale_mode"] = "weight"
+    body["lines"][0].update(
+        sale_mode="weight", unit_price_vnd="45000", farm_id=str(batch_a.farm_product.farm_id)
+    )
     quote = admin.post(f"{ADMIN_ORDERS}/quote", body, format="json", **CONTRACT_V2)
     assert quote.status_code == 200, quote.data
     payload = {
@@ -230,15 +232,20 @@ def test_mysql_weight_approve_and_batch_decrease_preserve_grams(
     assert checkout.status_code == 201, checkout.data
     line = StoreOrder.objects.get().lines.get()
     farm_id = batch.farm_product.farm_id
-    approve_url = f"{ADMIN_ORDERS}/{line.order_id}/approve"
+    order_url = f"{ADMIN_ORDERS}/{line.order_id}"
+    confirmed = admin.post(
+        f"{order_url}/confirm", {"idempotency_key": str(uuid4())}, format="json", **CONTRACT_V2
+    )
+    assert confirmed.status_code == 200, confirmed.data
+    assert confirmed.data["data"]["status"] == "preparing"
     batch_url = f"/api/v1/admin/farms/{farm_id}/products/{product.pk}/batches/{batch.pk}"
 
     def approve():
         return admin.post(
-            approve_url,
+            f"{order_url}/prepare",
             {
                 "idempotency_key": str(uuid4()),
-                "sources": [{"line_id": str(line.pk), "farm_id": str(farm_id)}],
+                "lines": [{"line_id": str(line.pk), "quantity": 2_000, "farm_id": str(farm_id)}],
             },
             format="json",
             **CONTRACT_V2,
@@ -527,6 +534,7 @@ def test_mysql_sale_mode_conversion_and_order_creation(
         lambda: convert(farm_admin_api, product),
         lambda: farm_admin_api.post(ADMIN_ORDERS, payload, format="json", **CONTRACT_V2),
         left_first=conversion_first,
+        lock_model=CatalogTreeLock,
     )
     converted, ordered = converted.result(), ordered.result()
     product.refresh_from_db()

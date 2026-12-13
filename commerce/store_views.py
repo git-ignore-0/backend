@@ -217,9 +217,17 @@ def _actor(user_id):
 
 
 def order_payload(
-    order, *, guest_token=None, admin=False, admin_list=False, with_payment=True, request=None
+    order,
+    *,
+    guest_token=None,
+    admin=False,
+    admin_list=False,
+    with_payment=True,
+    request=None,
+    now=None,
 ):
     """``with_payment`` is off in lists: only a single order shows where to pay."""
+    now = now or timezone.now()
     viewer = getattr(request, "user", None)
     lines = getattr(order, "payload_lines", None)
     if lines is None:
@@ -259,12 +267,12 @@ def order_payload(
         "ordered_discount_amount_vnd": str(order.ordered_discount_amount_vnd),
         "shipping_fee_vnd": str(order.shipping_fee_vnd),
         "delivery_date": order.delivery_date.isoformat() if order.delivery_date else None,
-        "is_overdue": order_overdue(order, today=timezone.now().astimezone(VIETNAM).date()),
+        "is_overdue": order_overdue(order, today=now.astimezone(VIETNAM).date()),
         "shipping_benefit": order.shipping_benefit_snapshot,
         "shipping_discount_reason": order.shipping_discount_reason or None,
         "total_vnd": str(order.total_vnd),
         "ordered_total_vnd": str(order.ordered_total_vnd),
-        "server_time": timezone.now().isoformat(),
+        "server_time": now.isoformat(),
         # Steps an order skipped have no timestamp, so clients leave them out.
         "confirmed_at": _timestamp(order.confirmed_at),
         "confirmed_by": _actor(order.confirmed_by_id),
@@ -504,7 +512,8 @@ class SelfStoreOrderListView(StoreAPIView):
             Response(
                 {
                     "data": [
-                        order_payload(item, request=request, with_payment=False) for item in rows
+                        order_payload(item, request=request, with_payment=False, now=now)
+                        for item in rows
                     ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
@@ -602,7 +611,7 @@ class AdminStoreOrderListView(StoreAPIView):
         if source := query.validated_data.get("source"):
             rows = rows.filter(source=source)
         if query.validated_data["overdue"]:
-            rows = rows.filter(overdue_order_q(today=now.astimezone(VIETNAM).date()))
+            rows = rows.filter(overdue_order_q(now=now))
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)
@@ -631,7 +640,9 @@ class AdminStoreOrderListView(StoreAPIView):
             Response(
                 {
                     "data": [
-                        order_payload(item, admin_list=True, with_payment=False, request=request)
+                        order_payload(
+                            item, admin_list=True, with_payment=False, request=request, now=now
+                        )
                         for item in rows
                     ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
@@ -731,14 +742,18 @@ class AdminStoreOrderDetailView(StoreAPIView):
 
     def get(self, request, order_id):
         rows = StoreOrder.objects.select_related("admin_creation_receipt")
+        now = timezone.now()
+        prefill = request.query_params.get("prefill") == "1"
+        if prefill:
+            # Copying an order must leave the source order and its reservations alone.
+            rows = rows.annotate(csa_reselection_overdue=overdue_csa_order_filter(now=now))
         # A missing or deleted order answers with the code clients reconcile against.
         order = rows.get(pk=order_id)
         require_order_contract(order, commerce_contract(request))
-        # Prefilling the create form must leave the source order and its reservations alone.
-        if request.query_params.get("prefill") != "1":
-            reconcile_csa_order(order_id)
+        if not prefill:
+            reconcile_csa_order(order_id, now=now)
             order = rows.get(pk=order_id)
-        data = order_payload(order, admin=True, request=request)
+        data = order_payload(order, admin=True, request=request, now=now)
         data["buyer_user_id"] = str(order.buyer_user_id) if order.buyer_user_id else None
         return no_store(Response({"data": data}))
 

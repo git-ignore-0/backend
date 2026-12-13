@@ -10,21 +10,17 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import StoreOrder, StoreOrderStatus, StorePaymentStatus
+from commerce.models import StoreOrderStatus, StorePaymentStatus
 from content.models import AdminCreationReceipt
 from identity.models import User
 from members.models import MemberProfile
-from memberships.models import (
-    Membership,
-    MembershipPackage,
-    MembershipPackagePriceOption,
-)
+from memberships.models import Membership
 from referrals.models import PointTransaction, Referral, ReferralAccount
-from tests.test_admin_users_api import cms as cms
+from tests.admin_user_helpers import ORDERS, USERS, order_row, user_row
+from tests.admin_user_helpers import cms as cms
+from tests.admin_user_helpers import member_row as member_row
 
 pytestmark = pytest.mark.django_db
-USERS = "/api/v1/admin/users"
-ORDERS = "/api/v1/admin/store-orders"
 MEMBERSHIPS = "/api/v1/admin/memberships"
 
 
@@ -33,65 +29,6 @@ def as_of(monkeypatch):
     today = date(2026, 11, 30)
     monkeypatch.setattr(timezone, "localdate", lambda *args, **kwargs: today)
     return today
-
-
-@pytest.fixture
-def member_row(as_of):
-    package = MembershipPackage.objects.create(name="Mutable catalog")
-    option = MembershipPackagePriceOption.objects.create(
-        package=package, duration_months=1, monthly_price_vnd=1000
-    )
-
-    def create(user, *, status="active", start=-10, end=20, extension=None, **fields):
-        reference = str(uuid4())
-        return Membership.objects.create(
-            user=user,
-            package=package,
-            price_option=option,
-            package_name_snapshot="Legacy snapshot",
-            package_name_vi_snapshot="Gói đã mua",
-            package_name_en_snapshot="Purchased package",
-            duration_months_snapshot=1,
-            monthly_price_vnd_snapshot=1000,
-            total_price_vnd_snapshot=1000,
-            farmbrite_order_reference=reference,
-            farmbrite_order_reference_key=reference,
-            status=status,
-            current_slot=True if status in {"active", "scheduled"} else None,
-            start_date=as_of + timedelta(days=start),
-            end_date=as_of + timedelta(days=end),
-            extension_end_date=as_of + timedelta(days=extension) if extension is not None else None,
-            **fields,
-        )
-
-    return create
-
-
-def user_row(**fields):
-    return User.objects.create_user(email=f"{uuid4().hex}@example.com", **fields)
-
-
-def order_row(user, **fields):
-    key = uuid4()
-    return StoreOrder.objects.create(
-        buyer_user=user,
-        reference_code=f"NFV-{key.hex[:16]}",
-        create_idempotency_key=key,
-        request_fingerprint=key.hex,
-        locale="vi",
-        recipient_name_snapshot="Snapshot",
-        phone_e164_snapshot="+84912345678",
-        province_code_snapshot="66",
-        ward_code_snapshot="22015",
-        address_snapshot="Snapshot address",
-        subtotal_vnd=1000,
-        shipping_fee_vnd=0,
-        total_vnd=1000,
-        **fields,
-        source="admin" if "admin_creation_receipt" in fields else "customer",
-        ordered_subtotal_vnd=1000,
-        ordered_total_vnd=1000,
-    )
 
 
 @pytest.mark.parametrize(

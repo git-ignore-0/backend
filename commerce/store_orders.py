@@ -170,8 +170,12 @@ def order_list_status_q(requested_status, *, now):
     return status
 
 
-def overdue_order_q(*, today):
-    return Q(delivery_date__lt=today, status__in=OVERDUE_STATUSES)
+def overdue_order_q(*, now):
+    """Exclude effective cancellations even while the reselection worker is behind."""
+    today = now.astimezone(VIETNAM).date()
+    return Q(delivery_date__lt=today, status__in=OVERDUE_STATUSES) & ~overdue_csa_order_filter(
+        now=now
+    )
 
 
 def order_overdue(order, *, today):
@@ -180,6 +184,7 @@ def order_overdue(order, *, today):
         order.delivery_date is not None
         and order.delivery_date < today
         and order.status in OVERDUE_STATUSES
+        and not getattr(order, "csa_reselection_overdue", False)
     )
 
 

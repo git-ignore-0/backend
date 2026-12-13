@@ -147,16 +147,13 @@ def expire_csa_purchase_requests(*, now=None, batch_size=DEFAULT_BATCH_SIZE, dry
     batch_size = int(batch_size)
     if not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise ValueError(f"batch_size must be between 1 and {MAX_BATCH_SIZE}")
-    eligible = CSAPurchaseRequest.objects.filter(
-        status__in=OPEN_CSA_PURCHASE_REQUEST_STATUSES,
-        expires_at__isnull=False,
-        expires_at__lte=now,
-    )
+    open_requests = CSAPurchaseRequest.objects.filter(status__in=OPEN_CSA_PURCHASE_REQUEST_STATUSES)
+    due = _due_owners(open_requests, now)
     if dry_run:
-        return eligible.count()
+        return due.count()
 
     expired_count = 0
-    candidates = _due_owners(eligible, now)[:batch_size]
+    candidates = due[:batch_size]
     while owners := dict(candidates.all()):
         expired_count += _expire_batch(owners, now)
     return expired_count

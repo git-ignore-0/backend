@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 
+from django.db import connection
 from django.db.models import BigIntegerField, Case, Count, Exists, F, OuterRef, Q, Sum, When
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -26,6 +27,7 @@ from memberships.models import (
     CSAPurchasePaymentStatus,
     CSAPurchaseRequestStatus,
     CSARound,
+    Membership,
     MembershipStatus,
 )
 from memberships.payments import has_unmatched_payment_confirmation
@@ -35,10 +37,10 @@ from memberships.summaries import with_csa_representative
 RECEIPT_DAYS = 7
 ROUND_LIMIT = 3
 STOCK_LIMIT = 5
-# Keep early matches cheap. Larger follow-up reads amortize the localized
-# sort across a long scan. Inventory binds the IDs in three UNION branches.
+# Keep early matches cheap while amortizing repeated localized sorts on long scans.
 PRODUCT_BATCH_SIZE = 100
-PRODUCT_SCAN_BATCH_SIZE = 300
+PRODUCT_SCAN_BATCH_SIZE = 1500
+SQLITE_SCAN_BATCH_SIZE = 300
 
 
 def _orders(now, start, end):
@@ -58,7 +60,7 @@ def _orders(now, start, end):
             filter=order_list_status_q(StoreOrderStatus.DELIVERED, now=now)
             & Q(payment_status=StorePaymentStatus.UNCONFIRMED),
         ),
-        overdue=Count("pk", filter=overdue_order_q(today=start.date())),
+        overdue=Count("pk", filter=overdue_order_q(now=now)),
     )
 
 
@@ -165,7 +167,9 @@ def _rounds(now):
 
 
 def _customers(today):
-    users = with_csa_representative(User.objects.all(), as_of=today)
+    # Skip ranking for accounts without any membership. Both reads share one_snapshot.
+    members = User.objects.filter(pk__in=Membership.objects.values("user_id"))
+    users = with_csa_representative(members, as_of=today)
     groups = (
         users.order_by().values(state=F("csa_representative_status")).annotate(total=Count("pk"))
     )
@@ -173,7 +177,7 @@ def _customers(today):
     return {
         state.value: counts.get(state, 0)
         for state in (MembershipStatus.ACTIVE, MembershipStatus.SCHEDULED, MembershipStatus.FROZEN)
-    }, sum(counts.values())
+    }, User.objects.count()
 
 
 def _out_of_stock(now, locale):
@@ -188,6 +192,8 @@ def _out_of_stock(now, locale):
         .order_by("name", "pk")
     )
     result = []
+    # Keep three UNION branches within SQLite’s parameter budget.
+    scan_size = PRODUCT_SCAN_BATCH_SIZE if connection.vendor == "mysql" else SQLITE_SCAN_BATCH_SIZE
     remaining = products
     size = PRODUCT_BATCH_SIZE
     while page := list(remaining[: size + 1]):
@@ -210,7 +216,7 @@ def _out_of_stock(now, locale):
                     return result
         if len(page) <= size:
             break
-        size = PRODUCT_SCAN_BATCH_SIZE
+        size = scan_size
         last = batch[-1]
         remaining = products.filter(
             Q(name__gt=last["name"]) | Q(name=last["name"], pk__gt=last["pk"])

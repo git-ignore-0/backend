@@ -621,12 +621,10 @@ def confirm_csa_purchase_payment(*, request_id, user=None) -> CSAPurchaseRequest
                 raise PurchaseTransitionConflict("Purchase request is no longer pending")
 
             try:
-                ensure_csa_payment_schedule(request_id=item.pk)
+                # The ordered schedule is already locked or newly inserted in this transaction.
+                first = ensure_csa_payment_schedule(request_id=item.pk)[0]
             except CSAPaymentError as error:
                 raise CSAPurchaseError("Purchase payment schedule is invalid") from error
-            first = CSAPurchasePayment.objects.select_for_update().get(
-                purchase_request=item, installment_sequence=1
-            )
             if first.status == CSAPurchasePaymentStatus.PENDING:
                 first.status = CSAPurchasePaymentStatus.REPORTED
                 first.save(update_fields=["status", "updated_at"])
