@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from django.contrib.auth.models import Group
 from django.core import mail
-from django.db import IntegrityError, connection, transaction
+from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -26,6 +26,7 @@ from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from identity.models import AccountStatus, User
 from referrals.models import PointTransaction, StoreReferralReward
+from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
@@ -975,7 +976,9 @@ def test_payment_method_is_set_only_with_the_payment(admin, buyer, store_product
     saved = StoreOrder.objects.get(
         pk=create_recorded(admin, recorded_body(store_product, status="preparing"))["id"]
     )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        StoreOrder.objects.filter(pk=saved.pk), "store_order_payment_method_when_received"
+    ):
         StoreOrder.objects.filter(pk=saved.pk).update(payment_method="cash")
     plain = admin.post(ORDERS, confirm(admin, order_body(store_product)), format="json").data[
         "data"

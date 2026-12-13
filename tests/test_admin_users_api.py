@@ -6,21 +6,12 @@ from rest_framework.test import APIClient
 
 from identity.models import AuditLog, IdentityEvent, User
 from memberships.models import Membership, MembershipPackage, MembershipPackagePriceOption
+from tests.admin_user_helpers import USERS
+from tests.admin_user_helpers import cms as cms
 
 pytestmark = pytest.mark.django_db
-USERS = "/api/v1/admin/users"
 INTERNAL_TEXT_FIELDS = ("note", "sales_rep", "customer_support")
 PASSWORD = "  Secure-Harvest-42!  "
-
-
-@pytest.fixture
-def cms(active_user, access_token):
-    active_user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
-    access_token.scope = "profile email content:manage"
-    access_token.save(update_fields=["scope"])
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token.token}")
-    return client
 
 
 def payload(**fields):

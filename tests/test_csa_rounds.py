@@ -41,6 +41,7 @@ from memberships.models import (
     MembershipUsageOrder,
     MembershipUsageReversal,
 )
+from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import (
     assert_admin_action_receipt,
     attach_active_membership,
@@ -219,11 +220,10 @@ def test_save_holds_points_and_stock_then_close_creates_order_once(context):
 
 
 def test_csa_round_order_cannot_lose_its_delivery_date(context):
-    from django.db import IntegrityError, transaction
 
     save(context)
     service.process_round(context[3].pk, now=context[3].closes_at)
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(StoreOrder.objects.all(), "store_csa_round_order_dated"):
         StoreOrder.objects.update(delivery_date=None)
 
 

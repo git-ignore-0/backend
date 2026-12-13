@@ -4,12 +4,12 @@ from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import Group
-from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from commerce.models import Category, Product, ProductTranslation
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
+from tests.db_assertions import rejected_by_check
 
 
 @pytest.fixture
@@ -140,14 +140,14 @@ def test_stock_batches_allow_overlaps_and_enforce_valid_quantity_and_dates():
 
     assert first.pk != second.pk
     assert relation.stock_batches.count() == 2
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(relation.stock_batches.all(), "farms_batch_quantity_positive"):
         FarmProductStockBatch.objects.create(
             farm_product=relation,
             start_date=today,
             end_date=today,
             quantity_units=0,
         )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(relation.stock_batches.all(), "farms_batch_dates_ordered"):
         FarmProductStockBatch.objects.create(
             farm_product=relation,
             start_date=today,

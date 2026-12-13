@@ -473,6 +473,7 @@ class StoreOrder(models.Model):
         base_manager_name = "all_objects"
         ordering = ["-created_at", "-id"]
         indexes = [
+            models.Index(fields=["payment_received_at"], name="store_payment_received_idx"),
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
             models.Index(fields=["placed_at", "id"], name="commerce_order_placed_idx"),

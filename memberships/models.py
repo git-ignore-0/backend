@@ -1062,6 +1062,7 @@ class CSAPurchasePayment(models.Model):
     )
 
     class Meta:
+        indexes = [models.Index(fields=["confirmed_at"], name="csa_payment_confirmed_idx")]
         ordering = ["installment_sequence", "id"]
         constraints = [
             models.UniqueConstraint(
@@ -1453,6 +1454,7 @@ class CSAContract(models.Model):
     )
 
     class Meta:
+        indexes = [models.Index(fields=["issued_at"], name="csa_contract_issued_idx")]
         ordering = ["-issued_at", "-id"]
         constraints = [
             models.CheckConstraint(

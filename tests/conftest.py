@@ -116,6 +116,7 @@ SERVICE_ADMIN_MODULES = {
     "test_fractional_csa",
     "test_voucher_lifecycle",
     "test_single_farm_inventory",
+    "test_single_farm_mysql",
     "test_farm_lifecycle_approval",
     "test_farm_source_lifecycle",
     "test_farm_deletion_locking",

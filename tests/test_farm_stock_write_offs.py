@@ -14,6 +14,7 @@ from commerce.models import StoreOrder, StoreStockMovement
 from content.models import ContentAuditLog
 from farms.models import FarmProduct, FarmProductStockBatch, FarmStockWriteOff
 from farms.write_offs import close_stock_batches
+from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
@@ -97,11 +98,15 @@ def _expire(batch, *, days_ago=1):
 def test_write_off_rows_enforce_positive_quantity_reason_and_idempotency(batch):
     key = uuid.uuid4()
     today = timezone.localdate()
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        FarmStockWriteOff.objects.filter(batch=batch), "farms_writeoff_quantity_positive"
+    ):
         FarmStockWriteOff.objects.create(
             batch=batch, kind="expired", quantity=0, effective_date=today, idempotency_key=key
         )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        FarmStockWriteOff.objects.filter(batch=batch), "farms_writeoff_kind_reason"
+    ):
         FarmStockWriteOff.objects.create(
             batch=batch, kind="damaged", quantity=1, effective_date=today, idempotency_key=key
         )

@@ -12,19 +12,21 @@ from commerce.store_orders import VIETNAM, cancel_store_order
 from content.models import AdminCreationReceipt
 from farms.models import FarmProductStockBatch, FarmSupplyRequest
 from identity.models import AccountStatus
+from memberships.csa_rounds import process_round
 from memberships.models import CSAPurchasePayment, CSARound, CSARoundConfiguration, Membership
 from memberships.payments import confirm_csa_payment, reject_csa_payment
 from memberships.purchases import approve_csa_purchase_request
 from memberships.services import assign_membership_with_contract, revoke_membership
 from tests import test_csa_payments
+from tests.admin_user_helpers import ORDERS, USERS, order_row, user_row
+from tests.admin_user_helpers import cms as cms
+from tests.admin_user_helpers import member_row as member_row
 from tests.csa_helpers import create_csa_user
-from tests.test_admin_user_summaries import ORDERS, USERS, order_row, user_row
-from tests.test_admin_user_summaries import member_row as member_row
-from tests.test_admin_users_api import cms as cms
 from tests.test_csa_payments import payment_test_environment as payment_test_environment
 from tests.test_csa_payments import purchase_request as purchase_request
 from tests.test_csa_payments import reported_request as reported_request
 from tests.test_csa_rounds import context as context
+from tests.test_csa_rounds import save
 from tests.test_csa_store_flow_fixes import expire_reselection
 from tests.test_farm_stock_ledger import LEDGER
 from tests.test_farm_stock_write_offs import _checkout
@@ -51,6 +53,17 @@ def dashboard(client, query=""):
     assert response["Cache-Control"] == "private, no-store"
     assert set(response.json()) == {"data"}
     return response.json()["data"]
+
+
+def read_only_dashboard(cms):
+    with CaptureQueriesContext(connection) as queries:
+        data = dashboard(cms)
+    assert not any(
+        q["sql"].upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        or "FOR UPDATE" in q["sql"].upper()
+        for q in queries
+    )
+    return data, len(queries)
 
 
 def test_dashboard_permissions_and_no_store(cms, active_user, access_token):
@@ -124,17 +137,91 @@ def test_order_counts_match_admin_filters(cms, active_user, as_of):
         assert cms.get(ORDERS, query).json()["meta"]["total"] == value
 
 
+def test_delivery_cutoff_uses_vietnam_midnight(cms, active_user, access_token, monkeypatch):
+    midnight = datetime(2026, 12, 13, tzinfo=VIETNAM)
+    delivery = midnight.date() - DAY
+    access_token.expires = midnight + DAY
+    access_token.save()
+    due = order_row(active_user, delivery_date=delivery)
+    order_row(active_user, delivery_date=None)
+    order_row(active_user, delivery_date=delivery + DAY)
+    order_row(active_user, delivery_date=delivery + 2 * DAY)
+    for instant, expected in [
+        (midnight - timedelta(microseconds=1), []),
+        (midnight, [str(due.pk)]),
+    ]:
+        monkeypatch.setattr(timezone, "now", lambda instant=instant: instant.astimezone(UTC))
+        orders = dashboard(cms)["orders"]
+        page = cms.get(ORDERS, {"overdue": "true"}).json()
+        assert [row["id"] for row in page["data"]] == expected
+        assert orders["overdue"] == page["meta"]["total"] == len(expected)
+
+
+def test_locked_csa_order_still_needs_delivery(context, monkeypatch, cms, access_token):
+    selection = save(context)
+    round_ = context[3]
+    process_round(round_.pk, now=round_.closes_at)
+    selection.refresh_from_db()
+    now = datetime.combine(round_.delivery_date + DAY, datetime.min.time(), VIETNAM)
+    monkeypatch.setattr(timezone, "now", lambda: now)
+    access_token.expires = now + DAY
+    access_token.save()
+    counts = dashboard(cms)["orders"]
+    assert counts["pending_review"] == counts["overdue"] == 1
+    page = cms.get(ORDERS, {"overdue": "true"}).json()
+    assert [row["id"] for row in page["data"]] == [str(selection.order_id)]
+    assert page["data"][0]["is_overdue"] is True
+
+
 def test_expired_reselection_is_read_only(context, monkeypatch, cms, access_token):
     selection = expire_reselection(context, monkeypatch)
     access_token.expires = timezone.now() + DAY
     access_token.save()
+    deadline = selection.reopen_until
+    monkeypatch.setattr(timezone, "now", lambda: deadline - timedelta(microseconds=1))
+    assert dashboard(cms)["orders"]["pending_review"] == 1
+    monkeypatch.setattr(timezone, "now", lambda: deadline)
     data = dashboard(cms)
-    assert data["orders"]["pending_review"] == 0
+    assert data["orders"]["pending_review"] == data["orders"]["overdue"] == 0
     assert data["receipts"]["today_total_vnd"] == "0"
     selection.refresh_from_db()
     assert selection.state == "reselecting"
     assert selection.order.status == "pending_review"
     assert cms.get(ORDERS, {"status": "pending_review"}).json()["meta"]["total"] == 0
+
+
+@pytest.mark.parametrize("read_first", ["dashboard", "overdue", "detail"])
+def test_unreconciled_reselection_after_delivery(
+    context, monkeypatch, cms, access_token, read_first
+):
+    selection = expire_reselection(context, monkeypatch)
+    order = selection.order
+    midnight = datetime.combine(order.delivery_date + DAY, datetime.min.time(), VIETNAM)
+    monkeypatch.setattr(timezone, "now", lambda: midnight.astimezone(UTC))
+    access_token.expires = midnight + DAY
+    access_token.save()
+    assert order.status == "pending_review"
+    assert selection.reopen_until < midnight
+    if read_first == "dashboard":
+        data, _ = read_only_dashboard(cms)
+        counts = data["orders"]
+        selection.refresh_from_db()
+        assert selection.state == "reselecting"
+        assert selection.order.status == "pending_review"
+        assert counts["pending_review"] == counts["overdue"] == 0
+        prefill = cms.get(f"{ORDERS}/{order.pk}", {"prefill": "1"}).json()["data"]
+        assert not prefill["is_overdue"]
+        selection.refresh_from_db()
+        assert selection.state == "reselecting"
+    if read_first != "detail":
+        page = cms.get(ORDERS, {"overdue": "true"}).json()
+        assert page["meta"]["total"] == 0
+        assert page["data"] == []
+    detail = cms.get(f"{ORDERS}/{order.pk}").json()["data"]
+    assert detail["status"] == "cancelled"
+    assert not detail["is_overdue"]
+    assert dashboard(cms)["orders"]["overdue"] == 0
+    assert cms.get(ORDERS, {"overdue": "true"}).json()["data"] == []
 
 
 def test_today_uses_placed_at_and_vietnam_boundaries(monkeypatch, cms, active_user, access_token):
@@ -437,6 +524,8 @@ def test_stock_attention_uses_sellable_current_capacity(cms, store_product, acti
 
 def test_stock_pages_past_available_products_with_tied_names(cms, monkeypatch, settings):
     monkeypatch.setattr("content.dashboard.PRODUCT_BATCH_SIZE", 2)
+    monkeypatch.setattr("content.dashboard.PRODUCT_SCAN_BATCH_SIZE", 2)
+    monkeypatch.setattr("content.dashboard.SQLITE_SCAN_BATCH_SIZE", 2)
     products = sorted([make_store_product(slug=f"item{i}") for i in range(5)], key=lambda p: p.pk)
     last = products[-1]
     last.farm_offers.get().stock_batches.update(cancelled_at=timezone.now())
@@ -461,28 +550,18 @@ def test_stock_pages_past_available_products_with_tied_names(cms, monkeypatch, s
 def test_dashboard_is_read_only_and_bounded(cms, member_row, settings):
     settings.COMMERCE_WEIGHT_ENABLED = True
 
-    def read():
-        with CaptureQueriesContext(connection) as queries:
-            data = dashboard(cms)
-        assert not any(
-            q["sql"].upper().startswith(("INSERT", "UPDATE", "DELETE"))
-            or "FOR UPDATE" in q["sql"].upper()
-            for q in queries
-        )
-        return data, len(queries)
-
     weight = make_store_product(
         slug="weight", sale_mode="weight", min_order_quantity=100, quantity=None
     )
-    assert read()[0]["stock"]["out_of_stock_products"][0]["sale_mode"] == "weight"
-    small = read()[1]
+    assert read_only_dashboard(cms)[0]["stock"]["out_of_stock_products"][0]["sale_mode"] == "weight"
+    small = read_only_dashboard(cms)[1]
     ids = [weight.pk]
     for i in range(40):
         user = user_row(name="Member")
         member_row(user)
         order_row(user)
         ids.append(make_store_product(slug=f"p{i}", quantity=None).pk)
-    data, large = read()
+    data, large = read_only_dashboard(cms)
     assert data["orders"]["today_count"] == data["csa"]["active"] == 40
     assert [p["product_id"] for p in data["stock"]["out_of_stock_products"]] == [
         str(pk) for pk in sorted(ids)[:5]

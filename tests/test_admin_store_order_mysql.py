@@ -16,7 +16,6 @@ from commerce.admin_store_orders import (
 from commerce.models import (
     CatalogTreeLock,
     Product,
-    ShippingAddress,
     StoreOrder,
     StoreStockReservation,
 )
@@ -100,7 +99,7 @@ def test_concurrent_admin_replays_commit_one_receipt(
         operation,
         operation,
         left_first=True,
-        lock_model=CatalogTreeLock if kind == "new" else Product,
+        lock_model=CatalogTreeLock,
     )
     results = [first.result(), second.result()]
     assert [created for _, created in results] == [True, False]
@@ -135,7 +134,8 @@ def test_cross_kind_key_conflict_with_a_shared_address(
         partial(create_admin_store_order, actor=active_user, payload=retail),
         partial(create_admin_store_order, actor=active_user, payload=historical),
         left_first=new_first,
-        lock_model=ShippingAddress,
+        # Both paths serialize on the catalog before either can reach the address.
+        lock_model=CatalogTreeLock,
     )
     winner, loser = (new, past) if new_first else (past, new)
     assert winner.result()[1] is True

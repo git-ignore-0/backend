@@ -168,6 +168,7 @@ class AuditLog(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+        indexes = [models.Index(fields=["created_at"], name="audit_created_idx")]
         ordering = ["-created_at"]
 
     def __str__(self) -> str:

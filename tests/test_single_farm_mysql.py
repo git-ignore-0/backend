@@ -259,7 +259,9 @@ def test_checkout_and_farm_switch_serialize_without_stealing_a_hold(
         with pytest.raises(StoreOrderError, match="^store_allocation_stale$") as exc:
             approval.result()
         assert exc.value.context["available_quantity"] == 3
-        assert order.status == StoreOrderStatus.PENDING_REVIEW
+        # Confirm commits separately. Failed preparation must keep the original hold.
+        assert order.status == StoreOrderStatus.PREPARING
+        assert order.actions.filter(action="confirm").count() == 1
         assert (reservation.farm_id, reservation.released_at) == (original.pk, None)
         assert not StoreStockMovement.objects.exists()
         assert not order.actions.filter(action="prepare").exists()

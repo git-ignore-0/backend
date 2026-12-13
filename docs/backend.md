@@ -101,7 +101,7 @@ caller's isolation. A common clock alone gives no database snapshot guarantee.
 | `orders.today_count` | Visible Store orders by `placed_at`, including backdated Admin entries on their placement day, CSA and cancelled orders. No placement-day link. Soft deletion excludes an order from all Dashboard queries. |
 | `orders.pending_review`, `preparing`, `pending_delivery`, `shipping` | `/store-orders?status=<field>` using the same effective list predicate. Expired reselection on a published, uncancelled occurrence counts as cancelled without reconciliation. |
 | `orders.delivered_unconfirmed` | `/store-orders?status=delivered&payment_status=unconfirmed`. |
-| `orders.overdue` | `/store-orders?overdue=true` uses the stored `OVERDUE_STATUSES` and delivery date before today, independently of the effective status filter. Counts overlap. Never sum these counters. |
+| `orders.overdue` | `/store-orders?overdue=true` requires an undelivered order with a delivery date before today in Vietnam. Both reads exclude expired CSA reselections on published, uncancelled rounds from the deadline onward, even before worker reconciliation. Counts overlap. Never sum these counters. |
 | `users.total` | `/users` without filters. Every Core User counts once, including suspended, deletion-requested and anonymized accounts. |
 | `csa.active`, `scheduled`, `frozen` | `/csa-customers?membership_status=<field>` maps to Core `/api/v1/admin/users?has_csa_membership=true&include_csa=true&csa_status=<field>`. [Representative selection](../memberships/summaries.py) ranks active, frozen, then scheduled per user, including start-day rollover, exclusive term end and inclusive extension end. Ended and revoked representatives add nothing to these counters. |
 | `csa.purchase_pending_approval` | `/csa-purchase-requests?status=payment_confirmed`. A buyer's transfer report awaits approval and contributes no receipts. |
@@ -135,6 +135,38 @@ last day's two amounts. A day without receipts has `"0"` in each empty series.
   Contracts can predate payment schedules (memberships 0021). A membership
   alone or an older contract cannot date an undocumented collection.
   Never infer a payment or backfill on GET.
+
+### Dashboard query costs and transaction boundaries
+
+The Dashboard never invokes reconciliation. The Store list can reconcile visible
+orders and the normal detail view can reconcile its order. The Dashboard and list
+use the [same overdue predicate](../commerce/store_orders.py) before pagination.
+The list also uses one captured instant for the filter and row flags. Read-only
+order prefill preserves the source snapshot and excludes expired reselections
+when calculating the delivery warning.
+
+Count all users separately and rank memberships only for users present in the
+membership table. Both queries run inside the existing read snapshot. This extra
+count avoids most correlated lookups when membership is rare. It can cost more
+when most users have memberships.
+
+Stock uses keyset pagination on localized name and product ID. Read 100 products
+first, then up to 1,500 on MySQL or 300 on SQLite to fit three sets of bound IDs.
+Each batch uses one catalog query and one shared capacity query. Finding five
+matches stops the scan. A full catalog can still be necessary. On a synthetic
+5,000-product MySQL 8 catalog with stock everywhere, larger follow-up batches
+reduced 18 sorts and capacity reads to five of each at higher peak memory cost.
+
+The seven-day receipt checks use range indexes added by Commerce 0033,
+Memberships 0054 and Identity 0010 on payment receipt, confirmation, contract
+issuance and audit creation times respectively. These indexes reduce historical
+scans but add write and storage cost. Plan for metadata locks and index build
+time on populated tables. The migrations contain reversible index operations only.
+
+During purchase confirmation, use the first payment from the validated, ordered
+schedule in the same atomic block. Existing rows are locked and new rows belong
+to that transaction. Expiry still locks owners before requests, rechecks ownership
+and deadlines, then serializes coupon release against the usage ledger.
 
 See [Dashboard API tests](../tests/test_admin_dashboard.py) for boundary and parity cases.
 
