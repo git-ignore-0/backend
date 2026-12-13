@@ -56,7 +56,6 @@ from memberships.models import (
     OPEN_CSA_PURCHASE_REQUEST_STATUSES,
     CSAContract,
     CSACoupon,
-    CSAPurchasePayment,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
     CSATermsDocument,
@@ -116,6 +115,7 @@ from memberships.purchases import (
     cancel_csa_purchase_request,
     confirm_csa_purchase_payment,
     create_csa_purchase_request,
+    csa_purchase_admin_queryset,
     mark_csa_purchase_request_refunded,
     preview_csa_voucher,
     reject_csa_purchase_request,
@@ -519,30 +519,6 @@ def admin_csa_purchase_payload(item: CSAPurchaseRequest):
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
     }
-
-
-def csa_purchase_admin_queryset():
-    return (
-        CSAPurchaseRequest.objects.select_related(
-            "user",
-            "membership",
-            "csa_contract",
-            "package",
-            "price_option",
-            "approved_by",
-            "rejected_by",
-            "refund_marked_by",
-        )
-        .prefetch_related(
-            Prefetch(
-                "payments",
-                queryset=CSAPurchasePayment.objects.select_related(
-                    "confirmed_by", "rejected_by"
-                ).order_by("installment_sequence", "id"),
-            )
-        )
-        .order_by("-created_at", "-id")
-    )
 
 
 def requested_locale(request):

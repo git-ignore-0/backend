@@ -1,8 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
+from threading import Barrier
 
 import pytest
 from django.core.cache import cache
+from django.db import connection, connections
 from django.utils import timezone
 
 from commerce.models import ShippingAddress, ShippingArea
@@ -152,3 +155,24 @@ def confirmed_purchase(user, package, option, *, plan=None, coupon_code=None):
     """Create a request and report the customer's transfer."""
     item = open_purchase(user, package, option, plan=plan, coupon_code=coupon_code)
     return confirm_csa_purchase_payment(request_id=item.pk, user=user)
+
+
+def race_purchases(*operations):
+    barrier = Barrier(len(operations), timeout=10)
+
+    def run(operation):
+        try:
+            if connection.vendor == "mysql":
+                with connection.cursor() as cursor:
+                    cursor.execute("SET SESSION innodb_lock_wait_timeout = 10")
+            barrier.wait()
+            return operation()
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=len(operations)) as pool:
+        futures = [pool.submit(run, operation) for operation in operations]
+        errors = [error for future in futures if (error := future.exception(timeout=30))]
+        if errors:
+            raise BaseExceptionGroup("Purchase workers failed", errors)
+        return [future.result() for future in futures]

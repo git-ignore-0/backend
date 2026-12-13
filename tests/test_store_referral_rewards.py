@@ -13,6 +13,7 @@ from identity.models import AccountStatus, User
 from memberships.models import CSACoupon
 from referrals.models import PointTransaction
 from referrals.services import assign_referrer, point_balance
+from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 
@@ -183,14 +184,9 @@ def test_cancelled_orders_never_earn_points(order_factory, referral_pair, paymen
     assert point_balance(referral_pair[0]) == 0
 
 
-@pytest.mark.django_db
-@pytest.mark.parametrize("target", [0, 1])
-@pytest.mark.parametrize("status", [AccountStatus.SUSPENDED, AccountStatus.DELETION_REQUESTED])
-def test_inactive_accounts_do_not_earn_points(order_factory, referral_pair, target, status):
+@pytest.fixture
+def reward_admin():
     from django.contrib.auth.models import Group
-
-    from identity.models import User
-    from identity.services import transition_account
 
     admin = User.objects.create_user(
         email="ops@example.com",
@@ -199,8 +195,19 @@ def test_inactive_accounts_do_not_earn_points(order_factory, referral_pair, targ
         status=AccountStatus.ACTIVE,
     )
     admin.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    return admin
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("target", [0, 1])
+@pytest.mark.parametrize("status", [AccountStatus.SUSPENDED, AccountStatus.DELETION_REQUESTED])
+def test_inactive_accounts_do_not_earn_points(
+    order_factory, referral_pair, reward_admin, target, status
+):
+    from identity.services import transition_account
+
     transition_account(referral_pair[target], status)
-    complete(order_factory(), admin)
+    complete(order_factory(), reward_admin)
     assert point_balance(referral_pair[0]) == 0
 
 
@@ -549,7 +556,6 @@ def test_mysql_completion_clock_runs_under_referrer_lock(order_factory, referral
 
 @pytest.mark.django_db
 def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_pair):
-    from django.db import IntegrityError, transaction
 
     from referrals.models import StoreReferralReward
     from referrals.services import create_point_transaction
@@ -558,10 +564,13 @@ def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_
     ledger, _ = create_point_transaction(
         user=referrer, actor=referrer, direction="credit", amount=100, message="Credit"
     )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    order = order_factory()
+    with rejected_by_check(
+        StoreReferralReward.objects.filter(order=order), "referrals_store_reward_consistent"
+    ):
         StoreReferralReward.objects.create(
             referral=referral,
-            order=order_factory(),
+            order=order,
             milestone=None,
             point_transaction=ledger,
             reward_month=timezone.localdate().replace(day=1),
@@ -573,7 +582,7 @@ def test_database_requires_milestone_for_awarded_ledger(order_factory, referral_
 @pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
 @pytest.mark.django_db(transaction=True)
 def test_mysql_payment_and_redemption_rejection_do_not_deadlock(
-    order_factory, referral_pair, monkeypatch
+    order_factory, referral_pair, reward_admin, monkeypatch
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -585,10 +594,10 @@ def test_mysql_payment_and_redemption_rejection_do_not_deadlock(
     from referrals.models import RedemptionStatus, StoreReferralReward
     from tests.test_redemptions import create_open_redemption, create_reward
 
-    referrer, actor, _ = referral_pair
+    referrer, _, _ = referral_pair
     redemption, _ = create_open_redemption(referrer, create_reward())
     order = order_factory()
-    deliver_order(order, actor)
+    deliver_order(order, reward_admin)
     redemption_locked, account_locked = Event(), Event()
     original_redemption_lock = services._locked_redemption
     original_referrer_lock = store_orders.lock_store_referral_referrer
@@ -612,7 +621,7 @@ def test_mysql_payment_and_redemption_rejection_do_not_deadlock(
         close_old_connections()
         try:
             services.reject_redemption(
-                redemption_id=redemption.pk, actor=actor, rejection_message="Unavailable"
+                redemption_id=redemption.pk, actor=reward_admin, rejection_message="Unavailable"
             )
         finally:
             connections.close_all()
@@ -621,7 +630,7 @@ def test_mysql_payment_and_redemption_rejection_do_not_deadlock(
         close_old_connections()
         try:
             assert redemption_locked.wait(timeout=10)
-            pay_order(order, actor)
+            pay_order(order, reward_admin)
         finally:
             connections.close_all()
 

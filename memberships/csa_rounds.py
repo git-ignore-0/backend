@@ -11,6 +11,7 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from commerce.catalog_filters import public_product_filter
 from commerce.inventory import WAITING_STATES, inventory_capacity
 from commerce.models import (
     Product,
@@ -20,7 +21,6 @@ from commerce.models import (
     StoreOrderStatus,
     StorePaymentStatus,
 )
-from commerce.public_catalog import _public_product_filter
 from commerce.sale_quantity import SaleMode
 from commerce.store_orders import (
     _address_for_checkout,
@@ -401,7 +401,7 @@ def selection_held_lines(selection, *, now):
 
 def selectable_csa_products():
     return Product.objects.filter(
-        _public_product_filter(),
+        public_product_filter(),
         sale_mode=SaleMode.UNIT,
         csa_quota_group__is_active=True,
         csa_quota_cost__gt=0,

@@ -2,6 +2,7 @@ from django.urls import include, path
 from rest_framework.routers import SimpleRouter
 
 from content import views
+from content.dashboard_views import AdminDashboardView
 
 router = SimpleRouter()
 router.register("admin/workshops", views.AdminWorkshopViewSet, basename="admin-workshop")
@@ -18,6 +19,7 @@ urlpatterns = [
         "public/testimonials/<uuid:testimonial_id>",
         views.PublicTestimonialDetailView.as_view(),
     ),
+    path("admin/dashboard", AdminDashboardView.as_view()),
     path("admin/session", views.AdminSessionView.as_view()),
     path("admin/site-settings", views.AdminSiteSettingsView.as_view()),
     path("admin/tracker-farms", views.AdminTrackerFarmListView.as_view()),

@@ -24,7 +24,6 @@ from commerce.admin_store_orders import (
     quote_admin_store_order,
 )
 from commerce.contract import commerce_contract, store_purchase_serializer_context
-from commerce.inventory import WAITING_STATES
 from commerce.models import (
     StoreGuestLookupSession,
     StoreOrder,
@@ -63,7 +62,6 @@ from commerce.serializers import (
     StrictSerializer,
 )
 from commerce.store_orders import (
-    OVERDUE_STATUSES,
     VIETNAM,
     StoreOrderError,
     allowed_order_actions,
@@ -79,7 +77,10 @@ from commerce.store_orders import (
     get_or_create_store_order_share_token,
     get_shared_store_order,
     invoice_line_translations,
+    order_list_status_q,
     order_overdue,
+    overdue_csa_order_filter,
+    overdue_order_q,
     prefetch_invoice_names,
     prepare_store_order,
     preview_store_quote,
@@ -373,30 +374,6 @@ def reconcile_public_order_lookup(order, request):
     order.refresh_from_db(from_queryset=StoreOrder.objects.all())
 
 
-def overdue_csa_order_filter(*, now):
-    """A reselection past its deadline: listed as cancelled before the worker runs."""
-    return Q(
-        status="pending_review",
-        csa_selection__state="reselecting",
-        csa_selection__reopen_until__lte=now,
-        csa_selection__round__published_at__isnull=False,
-        csa_selection__round__cancelled_at__isnull=True,
-    )
-
-
-def filter_order_list_status(rows, requested_status, *, now):
-    if not requested_status:
-        return rows
-    # Count/filter overdue CSA orders as cancelled even when they are off-page.
-    # The worker owns global reconciliation; reads only reconcile the returned page.
-    overdue = overdue_csa_order_filter(now=now)
-    if requested_status == "cancelled":
-        return rows.filter(Q(status="cancelled") | overdue)
-    if requested_status in WAITING_STATES:
-        return rows.filter(status=requested_status).exclude(overdue)
-    return rows.filter(status=requested_status)
-
-
 def order_list_page(rows, *, page, page_size, now, contract_version, admin=False):
     rows = rows.annotate(csa_reselection_overdue=overdue_csa_order_filter(now=now))
     items = list(order_list_queryset(rows, admin=admin)[(page - 1) * page_size : page * page_size])
@@ -513,11 +490,10 @@ class SelfStoreOrderListView(StoreAPIView):
         query = StoreOrderQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         now = timezone.now()
-        rows = filter_order_list_status(
-            StoreOrder.objects.filter(buyer_user=request.user).order_by("-placed_at", "-id"),
-            query.validated_data.get("status"),
-            now=now,
-        )
+        rows = StoreOrder.objects.filter(
+            order_list_status_q(query.validated_data.get("status"), now=now),
+            buyer_user=request.user,
+        ).order_by("-placed_at", "-id")
         page = query.validated_data["page"]
         page_size = query.validated_data["page_size"]
         total = rows.count()
@@ -616,10 +592,8 @@ class AdminStoreOrderListView(StoreAPIView):
         query = AdminStoreOrderQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
         now = timezone.now()
-        rows = filter_order_list_status(
-            StoreOrder.objects.all(),
-            query.validated_data.get("status"),
-            now=now,
+        rows = StoreOrder.objects.filter(
+            order_list_status_q(query.validated_data.get("status"), now=now)
         )
         if user_id := query.validated_data.get("user_id"):
             rows = rows.filter(buyer_user_id=user_id)
@@ -628,9 +602,7 @@ class AdminStoreOrderListView(StoreAPIView):
         if source := query.validated_data.get("source"):
             rows = rows.filter(source=source)
         if query.validated_data["overdue"]:
-            rows = rows.filter(
-                delivery_date__lt=now.astimezone(VIETNAM).date(), status__in=OVERDUE_STATUSES
-            )
+            rows = rows.filter(overdue_order_q(today=now.astimezone(VIETNAM).date()))
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)

@@ -7,6 +7,7 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
+from commerce.catalog_filters import public_product_filter
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
     HISTORICAL_ORDER_PRODUCT_STATUSES,
@@ -22,7 +23,6 @@ from commerce.models import (
     StoreQuotaReservation,
     StoreStockReservation,
 )
-from commerce.public_catalog import _public_product_filter
 from commerce.sale_quantity import line_subtotal_vnd, price_basis_quantity
 from commerce.store_delivery import VIETNAM
 from commerce.store_orders import (
@@ -72,7 +72,7 @@ def _recorded_products(payload, *, lock=False):
     eligible = (
         Q(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES)
         if _recorded_delivered(payload)
-        else _public_product_filter()
+        else public_product_filter()
     )
     return _store_products(
         payload["lines"], eligible=eligible, lock=lock, include_unavailable_ids=True
@@ -373,7 +373,7 @@ def admin_store_order_farm_options(*, payload):
     """
     products = _store_products(
         payload["lines"],
-        eligible=_public_product_filter(),
+        eligible=public_product_filter(),
         lock=False,
         include_unavailable_ids=True,
     )

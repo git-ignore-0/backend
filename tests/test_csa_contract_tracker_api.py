@@ -5,7 +5,6 @@ from decimal import Decimal
 import pytest
 from django.contrib.auth.models import Group
 from django.core.cache import cache
-from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -33,6 +32,7 @@ from memberships.purchases import (
 from memberships.services import revoke_membership
 from memberships.tracker import TRACKER_COOKIE_NAME
 from tests.csa_helpers import create_csa_user
+from tests.db_assertions import rejected_by_check
 
 LOOKUP_URL = "/api/v1/public/csa-contract-tracker/lookup"
 CONTRACT_URL = "/api/v1/public/csa-contract-tracker/contract"
@@ -522,7 +522,9 @@ def test_refund_action_rejects_non_refundable_states(request_factory, admin_api)
 def test_database_rejects_refund_pending_for_non_rejected_request(request_factory):
     item = request_factory()
 
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        CSAPurchaseRequest.objects.filter(pk=item.pk), "memberships_csa_purchase_refund_consistent"
+    ):
         CSAPurchaseRequest.objects.filter(pk=item.pk).update(
             refund_status=CSAPurchaseRefundStatus.PENDING
         )

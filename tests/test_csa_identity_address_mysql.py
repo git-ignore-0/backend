@@ -198,7 +198,9 @@ def test_suspension_races_with_csa_purchase_under_real_user_lock(
 
 
 @pytest.mark.parametrize("winner", ["address", "purchase"])
-def test_canonical_address_write_races_with_purchase_creation(catalog, purchase_user, winner):
+def test_canonical_address_write_races_with_purchase_creation(
+    catalog, payment_settings, purchase_user, winner
+):
     ensure_published_csa_terms()
     user = purchase_user
     package, option = catalog

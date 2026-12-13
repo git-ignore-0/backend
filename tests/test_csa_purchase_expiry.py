@@ -1,11 +1,10 @@
-import threading
 import uuid
 from datetime import timedelta
 from io import StringIO
 
 import pytest
 from django.core.management import call_command
-from django.db import close_old_connections, connection
+from django.db import connection, transaction
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -15,6 +14,7 @@ from memberships.expiry import (
     EXPIRED_REASON,
     MAX_EXPIRY_SECONDS,
     MIN_EXPIRY_SECONDS,
+    expire_csa_purchase_request_if_due,
     expire_csa_purchase_requests,
     purchase_request_expiry_seconds,
 )
@@ -37,6 +37,7 @@ from memberships.purchases import (
 )
 from memberships.terms import get_current_csa_terms
 from memberships.views import admin_csa_purchase_payload
+from tests.csa_purchase_helpers import race_purchases
 from tests.csa_user_helpers import make_csa_user
 from tests.csa_user_helpers import purchase_client as purchase_client
 from tests.csa_user_helpers import purchase_user as purchase_user
@@ -365,6 +366,101 @@ def test_command_dry_run_does_not_change_requests(request_factory):
     assert not AuditLog.objects.filter(action="csa_purchase_request.expired").exists()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_single_expiry_owns_transaction_and_respects_outer_rollback(
+    request_factory, csa_terms_documents
+):
+    item, _ = request_factory()
+    deadline = item.expires_at
+    with transaction.atomic():
+        assert expire_csa_purchase_request_if_due(request_id=item.pk, now=deadline)
+        transaction.set_rollback(True)
+    item.refresh_from_db()
+    assert item.open_slot is True
+    assert not AuditLog.objects.filter(action="csa_purchase_request.expired").exists()
+    assert expire_csa_purchase_request_if_due(request_id=item.pk, now=deadline)
+    assert not expire_csa_purchase_request_if_due(request_id=item.pk, now=deadline)
+    item.refresh_from_db()
+    assert item.expired_at == deadline
+    assert item.open_slot is None
+    assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1
+
+
+@pytest.mark.django_db
+def test_worker_locks_owners_before_requests(request_factory, monkeypatch, csa_terms_documents):
+    from django.db.models import QuerySet
+
+    from identity.models import User
+
+    for phone in ("0912345678", "0912345679"):
+        item, _ = request_factory(phone=phone)
+        make_due(item)
+    locks = []
+    fetch = QuerySet._fetch_all
+
+    def observe(queryset):
+        if queryset.query.select_for_update and queryset.model in {User, CSAPurchaseRequest}:
+            if queryset._result_cache is None:
+                locks.append(queryset.model)
+        return fetch(queryset)
+
+    monkeypatch.setattr(QuerySet, "_fetch_all", observe)
+    assert expire_csa_purchase_requests(batch_size=2) == 2
+    assert locks == [User, CSAPurchaseRequest]
+
+
+@pytest.mark.django_db
+def test_reject_rechecks_deadline_after_request_lock(
+    request_factory, active_user, monkeypatch, csa_terms_documents
+):
+    from django.db.models import QuerySet
+
+    item, _ = request_factory()
+    now = [timezone.now()]
+    get = QuerySet.get
+
+    def after_wait(queryset, *args, **kwargs):
+        result = get(queryset, *args, **kwargs)
+        if queryset.model is CSAPurchaseRequest and queryset.query.select_for_update:
+            now[0] = item.expires_at
+        return result
+
+    monkeypatch.setattr(timezone, "now", lambda: now[0])
+    monkeypatch.setattr(QuerySet, "get", after_wait)
+    with pytest.raises(PurchaseRequestExpired):
+        reject_csa_purchase_request(request_id=item.pk, actor=active_user, reason="Declined")
+    item.refresh_from_db()
+    assert item.expired_at == item.expires_at
+    assert item.rejected_at is None
+    assert item.open_slot is None
+
+
+def assert_expiry_race(item, operation):
+    before = list(item.payments.values())
+
+    def attempt():
+        with pytest.raises(PurchaseRequestExpired):
+            operation()
+
+    count, _ = race_purchases(lambda: expire_csa_purchase_requests(batch_size=1), attempt)
+    assert count in (0, 1)
+    item.refresh_from_db()
+    assert item.status == CSAPurchaseRequestStatus.EXPIRED
+    assert item.open_slot is None
+    assert item.rejected_at is None and item.approved_at is None
+    assert list(item.payments.values()) == before
+    assert not Membership.objects.exists()
+    assert not CSAContract.objects.exists()
+    assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1
+    assert not AuditLog.objects.filter(
+        action__in=[
+            "csa_payment.confirmed",
+            "csa_purchase_request.rejected",
+            "csa_purchase_request.approved",
+        ]
+    ).exists()
+
+
 @pytest.mark.skipif(
     not connection.features.has_select_for_update,
     reason="SQLite does not provide row-level SELECT FOR UPDATE semantics",
@@ -375,42 +471,7 @@ def test_concurrent_expire_and_confirm_have_one_terminal_winner(
 ):
     item, owner = request_factory()
     make_due(item)
-    barrier = threading.Barrier(3)
-    outcomes = []
-
-    def expire_once():
-        close_old_connections()
-        try:
-            barrier.wait()
-            outcomes.append(f"expired:{expire_csa_purchase_requests(batch_size=1)}")
-        finally:
-            close_old_connections()
-
-    def confirm_once():
-        close_old_connections()
-        try:
-            barrier.wait()
-            confirm_csa_purchase_payment(
-                request_id=item.pk,
-                user=owner,
-            )
-            outcomes.append("confirmed")
-        except PurchaseRequestExpired:
-            outcomes.append("expired-error")
-        finally:
-            close_old_connections()
-
-    threads = [threading.Thread(target=expire_once), threading.Thread(target=confirm_once)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join()
-
-    item.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.EXPIRED
-    assert "confirmed" not in outcomes
-    assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1
+    assert_expiry_race(item, lambda: confirm_csa_purchase_payment(request_id=item.pk, user=owner))
 
 
 @pytest.mark.skipif(
@@ -421,47 +482,39 @@ def test_concurrent_expire_and_confirm_have_one_terminal_winner(
 def test_concurrent_expire_and_approve_create_no_domain_objects(
     request_factory, active_user, csa_terms_documents
 ):
-    item, _owner = request_factory(status=CSAPurchaseRequestStatus.PAYMENT_CONFIRMED)
+    item, _ = request_factory(status=CSAPurchaseRequestStatus.PAYMENT_CONFIRMED)
     make_due(item)
-    barrier = threading.Barrier(3)
-    outcomes = []
+    assert_expiry_race(
+        item,
+        lambda: approve_csa_purchase_request(
+            request_id=item.pk, start_date=timezone.localdate(), actor=active_user
+        ),
+    )
 
-    def expire_once():
-        close_old_connections()
-        try:
-            barrier.wait()
-            expire_csa_purchase_requests(batch_size=1)
-            outcomes.append("expire-finished")
-        finally:
-            close_old_connections()
 
-    def approve_once():
-        close_old_connections()
-        try:
-            barrier.wait()
-            approve_csa_purchase_request(
-                request_id=item.pk,
-                start_date=timezone.localdate(),
-                actor=active_user,
-            )
-            outcomes.append("approved")
-        except PurchaseRequestExpired:
-            outcomes.append("expired-error")
-        finally:
-            close_old_connections()
+@pytest.mark.django_db(transaction=True)
+def test_expiry_and_rejection_release_once(request_factory, active_user, csa_terms_documents):
+    item, owner = request_factory(status=CSAPurchaseRequestStatus.PAYMENT_CONFIRMED)
+    coupon, usage = reserve_coupon(item, owner)
+    make_due(item)
 
-    threads = [threading.Thread(target=expire_once), threading.Thread(target=approve_once)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join()
+    def reject():
+        reject_csa_purchase_request(request_id=item.pk, actor=active_user, reason="Declined")
 
+    if connection.features.has_select_for_update:
+        assert_expiry_race(item, reject)
+    else:
+        with pytest.raises(PurchaseRequestExpired):
+            reject()
     item.refresh_from_db()
-    assert item.status == CSAPurchaseRequestStatus.EXPIRED
-    assert "approved" not in outcomes
-    assert not Membership.objects.exists()
-    assert not CSAContract.objects.exists()
+    coupon.refresh_from_db()
+    usage.refresh_from_db()
+    assert coupon.used_count == 0
+    assert usage.release_reason == "expired"
+    assert usage.active_slot is None
+    assert item.refund_status == "not_applicable"
+    assert item.open_slot is None
+    assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1
 
 
 @pytest.mark.django_db
@@ -503,11 +556,9 @@ def test_foreign_confirmation_does_not_expire_or_disclose_target(request_factory
     assert not AuditLog.objects.filter(action="csa_purchase_request.expired").exists()
 
 
-@pytest.mark.django_db
-def test_expiring_confirmation_releases_coupon_once(request_factory):
+def reserve_coupon(item, owner):
     from memberships.models import CouponUsage, CSACoupon
 
-    item, owner = request_factory()
     now = timezone.now()
     coupon = CSACoupon.objects.create(
         code="CONFIRM-EXPIRY",
@@ -524,6 +575,13 @@ def test_expiring_confirmation_releases_coupon_once(request_factory):
         customer_payable_total_snapshot=item.amount_snapshot - 100,
     )
     usage = CouponUsage.objects.create(coupon=coupon, user=owner, purchase_request=item)
+    return coupon, usage
+
+
+@pytest.mark.django_db
+def test_expiring_confirmation_releases_coupon_once(request_factory):
+    item, owner = request_factory()
+    coupon, usage = reserve_coupon(item, owner)
     make_due(item)
     for _ in range(2):
         with pytest.raises(PurchaseRequestExpired):
@@ -578,25 +636,14 @@ def test_failed_nonexpired_confirmation_rolls_back_reported_payment(request_fact
 def test_two_owner_confirmations_persist_one_expiry_transition(
     request_factory, csa_terms_documents
 ):
-    from concurrent.futures import ThreadPoolExecutor
-
     item, owner = request_factory()
     make_due(item)
-    barrier = threading.Barrier(2, timeout=5)
 
     def confirm():
-        close_old_connections()
-        try:
-            barrier.wait()
-            with pytest.raises(PurchaseRequestExpired):
-                confirm_csa_purchase_payment(request_id=item.pk, user=owner)
-        finally:
-            connection.close()
+        with pytest.raises(PurchaseRequestExpired):
+            confirm_csa_purchase_payment(request_id=item.pk, user=owner)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(confirm) for _ in range(2)]
-        for future in futures:
-            future.result(timeout=10)
+    race_purchases(confirm, confirm)
     item.refresh_from_db()
     assert item.status == CSAPurchaseRequestStatus.EXPIRED
     assert item.open_slot is None
@@ -656,3 +703,77 @@ def test_ineligible_owner_cannot_mutate_due_purchase(request_factory):
         confirm_csa_purchase_payment(request_id=item.pk, user=owner)
     assert CSAPurchaseRequest.objects.filter(pk=item.pk).values().get() == before
     assert not AuditLog.objects.filter(action="csa_purchase_request.expired").exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reject_and_refund_replays_preserve_one_release(
+    request_factory, active_user, csa_terms_documents
+):
+    item, owner = request_factory(status=CSAPurchaseRequestStatus.PAYMENT_CONFIRMED)
+    coupon, usage = reserve_coupon(item, owner)
+    for _ in range(2):
+        rejected = reject_csa_purchase_request(
+            request_id=item.pk, actor=active_user, reason="Declined"
+        )
+        assert rejected.refund_status == "pending"
+        assert rejected.open_slot is None
+    for _ in range(2):
+        result = mark_csa_purchase_request_refunded(request_id=item.pk, actor=active_user)
+        assert result.refund_status == "completed"
+    coupon.refresh_from_db()
+    usage.refresh_from_db()
+    assert coupon.used_count == 0
+    assert usage.active_slot is None
+    assert usage.release_reason == "rejected"
+    assert AuditLog.objects.filter(action="csa_purchase_request.rejected").count() == 1
+    assert AuditLog.objects.filter(action="csa_purchase_request.refund_completed").count() == 1
+    assert not Membership.objects.exists()
+    assert not CSAContract.objects.exists()
+
+
+@pytest.mark.django_db
+def test_reassigned_phone_locks_both_owners_before_catalog(
+    request_factory, monkeypatch, csa_terms_documents
+):
+    from django.db.models import QuerySet
+
+    from identity.models import User
+
+    old, previous = request_factory()
+    make_due(old)
+    previous.login_phone_number = "0912345679"
+    previous.save(update_fields=["login_phone_number"])
+    buyer = make_csa_user()
+    locked = []
+    fetch = QuerySet._fetch_all
+
+    def observe(queryset):
+        fresh = queryset._result_cache is None
+        fetch(queryset)
+        if fresh and queryset.query.select_for_update and queryset.model is User:
+            locked.append([row.pk for row in queryset._result_cache if isinstance(row, User)])
+
+    monkeypatch.setattr(QuerySet, "_fetch_all", observe)
+    current, _ = request_factory(user=buyer)
+    old.refresh_from_db()
+    assert old.open_slot is None
+    assert current.open_slot is True
+    assert locked[0] == sorted([previous.pk, buyer.pk])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("standalone", [True, False])
+def test_expiry_uses_open_status_even_with_null_legacy_slot(
+    request_factory, standalone, csa_terms_documents
+):
+    item, _ = request_factory()
+    now = make_due(item)
+    CSAPurchaseRequest.objects.filter(pk=item.pk).update(open_slot=None)
+    assert expire_csa_purchase_requests(now=now, dry_run=True) == 1
+    if standalone:
+        assert expire_csa_purchase_request_if_due(request_id=item.pk, now=now)
+    else:
+        assert expire_csa_purchase_requests(now=now) == 1
+    item.refresh_from_db()
+    assert item.status == CSAPurchaseRequestStatus.EXPIRED
+    assert AuditLog.objects.filter(action="csa_purchase_request.expired").count() == 1

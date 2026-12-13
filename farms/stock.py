@@ -1,6 +1,6 @@
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, time
 
 from django.db import connection, transaction
 from django.db.models import (
@@ -47,6 +47,10 @@ def one_snapshot():
             with connection.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         yield
+
+
+def local_day_start(day):
+    return timezone.make_aware(datetime.combine(day, time.min))
 
 
 def stock_batch_source_q():

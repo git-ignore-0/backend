@@ -1,6 +1,5 @@
 from django.db import transaction
-from django.db.models import CharField, Count, Exists, OuterRef, Prefetch, Q, Subquery
-from django.db.models.functions import Coalesce
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q
 from django.shortcuts import get_object_or_404
 from django.utils.decorators import method_decorator
 from django.views.decorators.vary import vary_on_headers
@@ -11,7 +10,11 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from commerce.catalog_filters import product_category_filter
+from commerce.catalog_filters import (
+    localized_product_name,
+    product_category_filter,
+    public_product_filter,
+)
 from commerce.contract import COMMERCE_CONTRACT_HEADER, commerce_contract, require_weight_contract
 from commerce.models import (
     HISTORICAL_ORDER_PRODUCT_STATUSES,
@@ -23,7 +26,6 @@ from commerce.models import (
     ShippingAddress,
 )
 from commerce.public_catalog import (
-    _public_product_filter,
     product_quantity_payload,
     public_category_payloads,
     public_product_capacity_page,
@@ -119,16 +121,6 @@ class PublicStoreCategoryListView(APIView):
                 }
             )
         )
-
-
-def localized_product_name(locale):
-    """The product name in `locale`, falling back to the other language."""
-    names = ProductTranslation.objects.filter(product_id=OuterRef("pk")).values("name")
-    return Coalesce(
-        Subquery(names.filter(locale=locale)[:1]),
-        Subquery(names.filter(locale="vi" if locale == "en" else "en")[:1]),
-        output_field=CharField(),
-    )
 
 
 @method_decorator(vary_on_headers(COMMERCE_CONTRACT_HEADER), name="dispatch")
@@ -583,7 +575,7 @@ class AdminProductViewSet(viewsets.ViewSet):
         rows = product_queryset(include_document=False)
         order_kind = data.get("order_kind")
         if order_kind == "new":
-            rows = rows.filter(_public_product_filter(contract_version=2))
+            rows = rows.filter(public_product_filter(contract_version=2))
         elif order_kind == "historical":
             rows = rows.filter(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES)
         if "product_ids" in data:
