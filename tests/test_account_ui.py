@@ -275,7 +275,7 @@ def test_password_change_render_and_field_errors_in_both_languages(active_user, 
     path = reverse("account_change_password")
     initial = client.get(path)
     csrf = Controls(initial).get("input", name="csrfmiddlewaretoken")["value"]
-    data = {"oldpassword": "WrongPassword", "password1": "TooShort7", "password2": "TooShort7"}
+    data = {"oldpassword": "WrongPassword", "password1": "K9z!x", "password2": "K9z!x"}
     assert client.post(path, data).status_code == 403
     invalid = client.post(path, {**data, "csrfmiddlewaretoken": csrf})
     assert set(invalid.context["form"].errors) == {"oldpassword", "password1"}

@@ -79,6 +79,13 @@ def test_signup_aliases_create_active_phone_identity_without_login(client, mailo
 
 
 @pytest.mark.django_db
+def test_signup_accepts_six_character_password(client):
+    response = client.post("/register", signup_data(password1="K9z!xQ", password2="K9z!xQ"))
+    assert response.status_code == 302
+    assert User.objects.get().check_password("K9z!xQ")
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("phone", NON_LOCAL_PHONES)
 def test_signup_rejects_non_local_phone_input(client, phone):
     response = client.post("/register", signup_data(phone=phone))
@@ -95,7 +102,7 @@ def test_signup_rejects_non_local_phone_input(client, phone):
         {"phone": "abc"},
         {"phone": "09012"},
         {"password2": "mismatch"},
-        {"password1": "short", "password2": "short"},
+        {"password1": "K9z!x", "password2": "K9z!x"},
     ],
 )
 def test_signup_validation_creates_no_partial_identity(client, changes):

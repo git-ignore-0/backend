@@ -229,8 +229,9 @@ msgstr "Nhập lại mật khẩu"
 msgid "Enter your password"
 msgstr "Nhập mật khẩu"
 
-msgid "At least 12 characters"
-msgstr "Tối thiểu 12 ký tự"
+#, python-format
+msgid "At least %(length)d characters"
+msgstr "Tối thiểu %(length)d ký tự"
 
 msgid "Re-enter your password"
 msgstr "Nhập lại mật khẩu"

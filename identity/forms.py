@@ -6,6 +6,7 @@ from allauth.account.fields import EmailField
 from allauth.account.forms import ChangePasswordForm, LoginForm, SetPasswordForm, SignupForm
 from allauth.core import context
 from django import forms
+from django.conf import settings
 from django.contrib.auth import HASH_SESSION_KEY
 from django.contrib.auth.hashers import check_password
 from django.core.validators import validate_email
@@ -103,7 +104,9 @@ class NewPasswordHintsMixin:
             if self.show_password_rules:
                 password.widget.attrs["placeholder"] = _("Password")
             else:
-                password.widget.attrs["placeholder"] = _("At least 12 characters")
+                password.widget.attrs["placeholder"] = _("At least %(length)d characters") % {
+                    "length": settings.PASSWORD_MIN_LENGTH,
+                }
                 password.help_text = ""
         if confirmation := self.fields.get("password2"):
             confirmation.widget.attrs["placeholder"] = _("Re-enter your password")
