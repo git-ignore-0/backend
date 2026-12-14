@@ -23,10 +23,7 @@
         <div class="auth-shell {% block shell_width %}auth-shell-narrow{% endblock %}">
             <header class="auth-header">
                 <a class="auth-brand" href="{{ public_site_url }}">
-                    <span class="auth-logo" aria-hidden="true">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21V9m0 6c0-6-5-9-9-9 0 6 3 9 9 9Zm0-6c0-5 4-8 9-8 0 5-3 8-9 8Z"/></svg>
-                    </span>
-                    <span>Natural Farming Vietnam</span>
+                    <img src="{% static 'images/logo-horizontal.png' %}" alt="Natural Farming Vietnam" width="151" height="40">
                 </a>
             </header>
             {% block main %}{% block content %}{% endblock %}{% endblock %}

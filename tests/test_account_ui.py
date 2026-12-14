@@ -248,6 +248,7 @@ def test_auth_templates_keep_native_input_types_and_labels(client, active_user, 
     assert response.status_code == 200
     controls = Controls(response)
     controls.get("link", rel="stylesheet", href="/static/css/account-ui.css")
+    controls.get("img", src="/static/images/logo-horizontal.png", alt="Natural Farming Vietnam")
     controls.get("input", name="csrfmiddlewaretoken", type="hidden")
     for name, input_type, required in fields:
         attrs = controls.field(name, input_type, required=required)
