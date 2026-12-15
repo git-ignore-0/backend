@@ -1121,6 +1121,17 @@ def test_admin_order_list_sorts_both_directions(
     assert listed_ids(admin, sort=sort) == [orders[key] for key in expected]
 
 
+def test_admin_order_list_sorts_by_recipient_before_paging(
+    admin, buyer, store_product, payment_settings
+):
+    binh, chi, an = sortable_orders(admin, buyer, store_product)
+    for order_id, name in ((binh, "Bình"), (chi, "Chi"), (an, "An")):
+        StoreOrder.objects.filter(pk=order_id).update(recipient_name_snapshot=name)
+
+    assert listed_ids(admin, sort="recipient_asc", page_size=2) == [an, binh]
+    assert listed_ids(admin, sort="recipient_desc", page_size=2) == [chi, binh]
+
+
 def test_admin_order_list_pages_ties_without_gaps(admin, buyer, store_product, payment_settings):
     ids = sortable_orders(admin, buyer, store_product)
     StoreOrder.objects.filter(pk__in=ids).update(delivery_date=None)

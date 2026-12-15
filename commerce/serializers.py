@@ -31,6 +31,7 @@ ADMIN_ORDER_KINDS = ("new", "historical")
 # Public column name -> field. "created" is when the order was placed, which Admins may backdate.
 ADMIN_STORE_ORDER_SORT_COLUMNS = {
     "created": "placed_at",
+    "recipient": "recipient_name_snapshot",
     "delivery_date": "delivery_date",
     "total": "total_vnd",
 }
