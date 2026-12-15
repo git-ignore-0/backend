@@ -1,27 +1,53 @@
 from django.db import transaction
-from django.db.models import CharField, Count, Exists, OuterRef, Q, Subquery
-from django.db.models.functions import Coalesce
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q
 from django.shortcuts import get_object_or_404
+from django.utils.decorators import method_decorator
+from django.views.decorators.vary import vary_on_headers
 from rest_framework import status, viewsets
-from rest_framework.exceptions import NotFound
+from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from commerce.models import Category, Product, ProductTranslation, ShippingAddress
+from commerce.catalog_filters import (
+    localized_product_name,
+    product_category_filter,
+    public_product_filter,
+)
+from commerce.contract import COMMERCE_CONTRACT_HEADER, commerce_contract, require_weight_contract
+from commerce.models import (
+    HISTORICAL_ORDER_PRODUCT_STATUSES,
+    STORE_CHECKOUT_MAX_LINES,
+    Category,
+    Product,
+    ProductStatus,
+    ProductTranslation,
+    ShippingAddress,
+)
 from commerce.public_catalog import (
+    product_quantity_payload,
     public_category_payloads,
+    public_product_capacity_page,
     public_product_payload,
     public_product_queryset,
+    with_public_product_capacity,
 )
+from commerce.sale_quantity import SaleMode, minimum_order_price_expression
 from commerce.serializers import (
+    ADMIN_PRODUCT_SORT_COLUMNS,
+    AccountShippingAddressSerializer,
+    AdminCreationQuerySerializer,
+    AdminShippingAddressSerializer,
     CategoryQuerySerializer,
     CategoryWriteSerializer,
+    ProductCreateSerializer,
     ProductQuerySerializer,
-    ProductWriteSerializer,
+    ProductTransitionSerializer,
+    ProductUpdateSerializer,
+    ProductVersionSerializer,
     PublicStoreLocaleSerializer,
     PublicStoreProductQuerySerializer,
-    ShippingAddressSerializer,
     ShippingLocaleSerializer,
     ShippingQuoteSerializer,
     ShippingSettingsSerializer,
@@ -32,23 +58,37 @@ from commerce.services import (
     create_product,
     delete_category,
     delete_product,
+    legacy_product_flags,
+    product_capabilities,
+    transition_product,
     update_category,
     update_product,
 )
 from commerce.shipping import (
+    ShippingAddressBusy,
     UnsupportedShippingArea,
     active_shipping_area,
+    admin_shipping_address_payload,
     public_shipping_area_payloads,
+    save_admin_shipping_address,
     save_shipping_address,
     save_shipping_settings,
     shipping_address_payload,
     shipping_settings_payload,
 )
-from content.models import MediaAsset
+from config.sorting import sort_ordering
+from content.creation_receipts import (
+    CreationIdempotencyConflict,
+    create_with_receipt,
+    creation_receipt_meta,
+    find_creation_receipt,
+)
+from content.models import AdminCreationReceipt, MediaAsset
 from content.permissions import IsWebsiteAdmin
 from content.serializers import media_payload
 from content.services import delete_orphan_media_asset
 from content.views import AdminMediaUploadView
+from identity.admin_api import AdminAccountAPIView
 from members.administrative_units import province_exists
 from memberships.permissions import HasMembershipSelfScopes
 
@@ -64,25 +104,37 @@ def public_cache(response):
     return response
 
 
+@method_decorator(vary_on_headers(COMMERCE_CONTRACT_HEADER), name="dispatch")
 class PublicStoreCategoryListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
+        contract_version = commerce_contract(request)
         query = PublicStoreLocaleSerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         return public_cache(
-            Response({"data": public_category_payloads(query.validated_data["locale"])})
+            Response(
+                {
+                    "data": public_category_payloads(
+                        query.validated_data["locale"], contract_version=contract_version
+                    )
+                }
+            )
         )
 
 
+@method_decorator(vary_on_headers(COMMERCE_CONTRACT_HEADER), name="dispatch")
 class PublicStoreProductListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        query = PublicStoreProductQuerySerializer(data=request.query_params.dict())
+        contract_version = commerce_contract(request)
+        query = PublicStoreProductQuerySerializer(
+            data=request.query_params.dict(), context={"commerce_contract": contract_version}
+        )
         query.is_valid(raise_exception=True)
         data = query.validated_data
-        rows = public_product_queryset()
+        rows = public_product_queryset(contract_version=contract_version)
         if search := data["search"]:
             rows = rows.filter(
                 Q(sku__icontains=search)
@@ -90,64 +142,57 @@ class PublicStoreProductListView(APIView):
                 | Q(translations__name__icontains=search)
                 | Q(category__translations__name__icontains=search)
                 | Q(
-                    farm_offers__is_active=True,
+                    farm_offers__removed_at__isnull=True,
                     farm_offers__farm__is_active=True,
                     farm_offers__farm__name_vi__icontains=search,
                 )
                 | Q(
-                    farm_offers__is_active=True,
+                    farm_offers__removed_at__isnull=True,
                     farm_offers__farm__is_active=True,
                     farm_offers__farm__name_en__icontains=search,
                 )
             ).distinct()
         if category_id := data.get("category_id"):
-            rows = rows.filter(
-                Q(category_id=category_id)
-                | Q(category__parent_id=category_id)
-                | Q(category__parent__parent_id=category_id)
-            )
+            rows = rows.filter(product_category_filter(category_id))
         if "csa_eligible" in data:
             eligible = Q(
+                sale_mode=SaleMode.UNIT,
                 csa_quota_group__isnull=False,
                 csa_quota_group__is_active=True,
                 csa_quota_cost__gt=0,
             )
             rows = rows.filter(eligible if data["csa_eligible"] else ~eligible)
+        sort = data["sort"]
+        price_field = "retail_price_vnd"
+        if contract_version == 2 and (
+            "price_min" in data or "price_max" in data or sort in {"price_asc", "price_desc"}
+        ):
+            price_field = "minimum_order_price_vnd"
+            rows = rows.alias(minimum_order_price_vnd=minimum_order_price_expression())
         if "price_min" in data:
-            rows = rows.filter(retail_price_vnd__gte=data["price_min"])
+            rows = rows.filter(**{f"{price_field}__gte": data["price_min"]})
         if "price_max" in data:
-            rows = rows.filter(retail_price_vnd__lte=data["price_max"])
+            rows = rows.filter(**{f"{price_field}__lte": data["price_max"]})
         ordering = {
             "default": ("-updated_at", "id"),
-            "price_asc": ("retail_price_vnd", "id"),
-            "price_desc": ("-retail_price_vnd", "id"),
+            "price_asc": (price_field, "id"),
+            "price_desc": (f"-{price_field}", "id"),
             "name": ("localized_name", "id"),
-        }[data["sort"]]
-        if data["sort"] == "name":
-            fallback_locale = "vi" if data["locale"] == "en" else "en"
-            requested_name = ProductTranslation.objects.filter(
-                product_id=OuterRef("pk"), locale=data["locale"]
-            ).values("name")[:1]
-            fallback_name = ProductTranslation.objects.filter(
-                product_id=OuterRef("pk"), locale=fallback_locale
-            ).values("name")[:1]
-            rows = rows.annotate(
-                localized_name=Coalesce(
-                    Subquery(requested_name),
-                    Subquery(fallback_name),
-                    output_field=CharField(),
-                )
-            )
+        }[sort]
+        if sort == "name":
+            rows = rows.annotate(localized_name=localized_product_name(data["locale"]))
         rows = rows.order_by(*ordering)
-        total = rows.count()
         page = data["page"]
         page_size = data["page_size"]
-        items = rows[(page - 1) * page_size : page * page_size]
+        items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
         return no_store(
             Response(
                 {
                     "data": [
-                        public_product_payload(item, request, data["locale"]) for item in items
+                        public_product_payload(
+                            item, request, data["locale"], contract_version=contract_version
+                        )
+                        for item in items
                     ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
@@ -155,18 +200,31 @@ class PublicStoreProductListView(APIView):
         )
 
 
+@method_decorator(vary_on_headers(COMMERCE_CONTRACT_HEADER), name="dispatch")
 class PublicStoreProductDetailView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, slug):
+        contract_version = commerce_contract(request)
         query = PublicStoreLocaleSerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
-        item = get_object_or_404(public_product_queryset(), slug=slug)
+        items = with_public_product_capacity(
+            public_product_queryset(detail=True, contract_version=contract_version).filter(
+                slug=slug
+            )
+        )
+        if not items:
+            raise NotFound()
+        (item,) = items
         return no_store(
             Response(
                 {
                     "data": public_product_payload(
-                        item, request, query.validated_data["locale"], detail=True
+                        item,
+                        request,
+                        query.validated_data["locale"],
+                        detail=True,
+                        contract_version=contract_version,
                     )
                 }
             )
@@ -210,28 +268,65 @@ class SelfShippingAddressView(APIView):
 
     def get(self, request):
         item = ShippingAddress.objects.filter(user=request.user).first()
-        return no_store(Response({"data": shipping_address_payload(item) if item else None}))
+        payload = shipping_address_payload(item, include_checkout_version=True) if item else None
+        return no_store(Response({"data": payload}))
 
     def put(self, request):
-        serializer = ShippingAddressSerializer(data=request.data)
+        serializer = AccountShippingAddressSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             item = save_shipping_address(user=request.user, data=serializer.validated_data)
         except UnsupportedShippingArea:
-            return no_store(
-                Response(
-                    {
-                        "errors": [
-                            {
-                                "code": "shipping_area_unsupported",
-                                "detail": "The selected shipping area is not supported.",
-                            }
-                        ]
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+            return no_store(unsupported_shipping_area_response())
+        except ShippingAddressBusy:
+            return no_store(shipping_address_busy_response())
+        return no_store(
+            Response({"data": shipping_address_payload(item, include_checkout_version=True)})
+        )
+
+
+def unsupported_shipping_area_response():
+    return Response(
+        {
+            "errors": [
+                {
+                    "code": "shipping_area_unsupported",
+                    "detail": "The selected shipping area is not supported.",
+                }
+            ]
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+class AdminUserShippingAddressView(AdminAccountAPIView):
+    def finalize_response(self, request, response, *args, **kwargs):
+        return no_store(super().finalize_response(request, response, *args, **kwargs))
+
+    def put(self, request, user_id):
+        serializer = AdminShippingAddressSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = dict(serializer.validated_data)
+        expected_updated_at = data.pop("expected_updated_at")
+        try:
+            item = save_admin_shipping_address(
+                actor=request.user,
+                user_id=user_id,
+                data=data,
+                expected_updated_at=expected_updated_at,
             )
-        return no_store(Response({"data": shipping_address_payload(item)}))
+        except UnsupportedShippingArea:
+            return unsupported_shipping_area_response()
+        except ShippingAddressBusy:
+            return shipping_address_busy_response()
+        return Response({"data": admin_shipping_address_payload(item)})
+
+
+def shipping_address_busy_response():
+    return Response(
+        {"errors": [{"code": "shipping_address_busy"}]},
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 class AdminShippingSettingsView(APIView):
@@ -269,20 +364,36 @@ def category_queryset():
     )
 
 
-def product_queryset():
+def product_queryset(*, include_document=True):
     return Product.objects.select_related(
         "category", "csa_quota_group", "primary_image"
-    ).prefetch_related("translations", "csa_quota_group__translations")
+    ).prefetch_related(
+        Prefetch(
+            "translations",
+            queryset=ProductTranslation.objects.all()
+            if include_document
+            else ProductTranslation.objects.defer("description_document"),
+        ),
+        "csa_quota_group__translations",
+    )
 
 
-def _translations(item):
+def _translations(item, *, include_document=True):
     return [
         {
             "locale": translation.locale,
             "name": translation.name,
             "description": translation.description,
             **(
-                {"short_description": translation.short_description}
+                {
+                    "short_description": translation.short_description,
+                    "subtitle": translation.subtitle,
+                    **(
+                        {"description_document": translation.description_document}
+                        if include_document
+                        else {}
+                    ),
+                }
                 if hasattr(translation, "short_description")
                 else {}
             ),
@@ -319,7 +430,8 @@ def category_payload(item):
     }
 
 
-def product_payload(item, request):
+def product_payload(item, request, *, include_document=True, contract_version):
+    require_weight_contract(item.sale_mode, contract_version)
     group = item.csa_quota_group
     return {
         "id": str(item.pk),
@@ -331,6 +443,13 @@ def product_payload(item, request):
         "unit_label_vi": item.unit_label_vi,
         "unit_label_en": item.unit_label_en,
         "retail_price_vnd": str(item.retail_price_vnd),
+        **(
+            product_quantity_payload(
+                item, available_quantity=getattr(item, "available_quantity", None)
+            )
+            if contract_version == 2
+            else {}
+        ),
         "csa_quota_group_id": str(item.csa_quota_group_id) if group else None,
         "csa_quota_group": (
             {
@@ -351,9 +470,15 @@ def product_payload(item, request):
         "csa_quota_cost": item.csa_quota_cost,
         "primary_image_id": str(item.primary_image_id) if item.primary_image_id else None,
         "primary_image": media_payload(item.primary_image, request) if item.primary_image else None,
-        "is_active": item.is_active,
-        "is_published": item.is_published,
-        "translations": _translations(item),
+        "status": item.status,
+        "version": item.version,
+        **legacy_product_flags(item.status),
+        **(
+            {"capabilities": product_capabilities(item, include_sale_mode=contract_version == 2)}
+            if include_document
+            else {}
+        ),
+        "translations": _translations(item, include_document=include_document),
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
     }
@@ -418,11 +543,43 @@ class AdminProductViewSet(viewsets.ViewSet):
     permission_classes = [IsWebsiteAdmin]
     lookup_value_converter = "uuid"
 
+    def handle_exception(self, exc):
+        return no_store(super().handle_exception(exc))
+
     def list(self, request):
+        contract_version = commerce_contract(request)
+        if "creation_key" in request.query_params:
+            query = AdminCreationQuerySerializer(data=request.query_params)
+            query.is_valid(raise_exception=True)
+            if len(request.query_params.getlist("creation_key")) != 1:
+                raise ValidationError({"creation_key": "Provide this parameter once."})
+            receipt = find_creation_receipt(
+                actor=request.user,
+                action=AdminCreationReceipt.Action.PRODUCT,
+                key=query.validated_data["creation_key"],
+            )
+            if receipt is None:
+                return no_store(
+                    Response({"errors": [{"code": "create_receipt_not_found"}]}, status=404)
+                )
+            return self.creation_response(
+                request, receipt, created=False, contract_version=contract_version
+            )
+        if {"order_kind", "product_ids"} & request.query_params.keys():
+            for key, values in request.query_params.lists():
+                if len(values) > 1:
+                    raise ValidationError({key: "Provide this parameter once."})
         query = ProductQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         data = query.validated_data
-        rows = product_queryset()
+        rows = product_queryset(include_document=False)
+        order_kind = data.get("order_kind")
+        if order_kind == "new":
+            rows = rows.filter(public_product_filter(contract_version=2))
+        elif order_kind == "historical":
+            rows = rows.filter(status__in=HISTORICAL_ORDER_PRODUCT_STATUSES)
+        if "product_ids" in data:
+            rows = rows.filter(pk__in=data["product_ids"])
         if search := data["search"]:
             rows = rows.filter(
                 Q(sku__icontains=search)
@@ -431,59 +588,189 @@ class AdminProductViewSet(viewsets.ViewSet):
                 | Q(translations__short_description__icontains=search)
             ).distinct()
         if "category_id" in data:
-            category_id = data["category_id"]
+            rows = rows.filter(product_category_filter(data["category_id"]))
+        if "status" in data:
+            rows = rows.filter(status=data["status"])
+        if {"is_active", "is_published"} & data.keys():
             rows = rows.filter(
-                Q(category_id=category_id)
-                | Q(category__parent_id=category_id)
-                | Q(category__parent__parent_id=category_id)
+                status__in=[
+                    value
+                    for value in ProductStatus.values
+                    if all(
+                        data.get(key, flag) == flag
+                        for key, flag in legacy_product_flags(value).items()
+                    )
+                ]
             )
-        if "is_active" in data:
-            rows = rows.filter(is_active=data["is_active"])
-        if "is_published" in data:
-            rows = rows.filter(is_published=data["is_published"])
         if "csa_eligible" in data:
             rows = rows.filter(csa_quota_group__isnull=not data["csa_eligible"])
-        total = rows.count()
+        if sort := data.get("sort"):
+            if sort.startswith("name_"):
+                rows = rows.annotate(localized_name=localized_product_name(data["locale"]))
+            rows = rows.order_by(*sort_ordering(sort, ADMIN_PRODUCT_SORT_COLUMNS))
         page = data["page"]
-        page_size = 30
-        items = rows[(page - 1) * page_size : page * page_size]
+        page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
+        if order_kind == "new" and contract_version == 2:
+            items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
+        else:
+            # Counting ids keeps the per-row name lookup of a sort by name out of the query.
+            total = rows.values("pk").count()
+            items = rows[(page - 1) * page_size : page * page_size]
         return no_store(
             Response(
                 {
-                    "data": [product_payload(item, request) for item in items],
+                    "data": [
+                        product_payload(
+                            item, request, include_document=False, contract_version=contract_version
+                        )
+                        for item in items
+                    ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
         )
 
     def create(self, request):
-        serializer = ProductWriteSerializer(data=request.data)
+        contract_version = commerce_contract(request)
+        if hasattr(request.data, "get"):
+            require_weight_contract(request.data.get("sale_mode"), contract_version)
+        serializer = ProductCreateSerializer(
+            data=request.data, context={"commerce_contract": contract_version}
+        )
         serializer.is_valid(raise_exception=True)
-        product = create_product(actor=request.user, payload=serializer.validated_data)
-        item = product_queryset().get(pk=product.pk)
+        data = dict(serializer.validated_data)
+        key = data.pop("idempotency_key", None)
+        try:
+            if key is not None:
+                receipt, created = create_with_receipt(
+                    actor=request.user,
+                    action=AdminCreationReceipt.Action.PRODUCT,
+                    key=key,
+                    payload=data,
+                    create=lambda: create_product(actor=request.user, payload=data),
+                )
+                return self.creation_response(
+                    request, receipt, created=created, contract_version=contract_version
+                )
+            product = create_product(actor=request.user, payload=data)
+        except CatalogConflict as error:
+            return conflict_response(error)
+        except CreationIdempotencyConflict:
+            return conflict_response(CatalogConflict("idempotency_conflict"))
+        item = get_object_or_404(product_queryset(), pk=product.pk)
         return no_store(
-            Response({"data": product_payload(item, request)}, status=status.HTTP_201_CREATED)
+            Response(
+                {"data": product_payload(item, request, contract_version=contract_version)},
+                status=status.HTTP_201_CREATED,
+            )
+        )
+
+    def creation_response(self, request, receipt, *, created, contract_version):
+        item = product_queryset().filter(pk=receipt.resource_id).first()
+        return no_store(
+            Response(
+                {
+                    "data": product_payload(item, request, contract_version=contract_version)
+                    if item
+                    else None,
+                    "meta": creation_receipt_meta(receipt, replayed=not created),
+                },
+                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+            )
         )
 
     def retrieve(self, request, pk=None):
         item = get_object_or_404(product_queryset(), pk=pk)
-        return no_store(Response({"data": product_payload(item, request)}))
+        return no_store(
+            Response(
+                {
+                    "data": product_payload(
+                        item, request, contract_version=commerce_contract(request)
+                    )
+                }
+            )
+        )
 
     @transaction.atomic
     def partial_update(self, request, pk=None):
-        product = get_object_or_404(Product.objects.select_for_update(), pk=pk)
-        serializer = ProductWriteSerializer(data=request.data, partial=True)
+        product = get_object_or_404(Product, pk=pk)
+        contract_version = commerce_contract(request)
+        require_weight_contract(product.sale_mode, contract_version)
+        serializer = ProductUpdateSerializer(
+            instance=product,
+            data=request.data,
+            partial=True,
+            context={"commerce_contract": contract_version},
+        )
         serializer.is_valid(raise_exception=True)
         try:
-            update_product(actor=request.user, product=product, payload=serializer.validated_data)
+            data = dict(serializer.validated_data)
+            version = data.pop("version", None)
+            update_product(
+                actor=request.user,
+                product=product,
+                payload=data,
+                version=version,
+                contract_version=contract_version,
+            )
+        except Product.DoesNotExist as error:
+            raise NotFound() from error
         except CatalogConflict as error:
             return conflict_response(error)
-        return no_store(Response({"data": product_payload(product_queryset().get(pk=pk), request)}))
+        return no_store(
+            Response(
+                {
+                    "data": product_payload(
+                        get_object_or_404(product_queryset(), pk=pk),
+                        request,
+                        contract_version=contract_version,
+                    )
+                }
+            )
+        )
+
+    @action(detail=True, methods=["post"], url_path="transition")
+    @transaction.atomic
+    def transition(self, request, pk=None):
+        contract_version = commerce_contract(request)
+        if contract_version == 1:
+            product = get_object_or_404(Product.objects.only("sale_mode"), pk=pk)
+            require_weight_contract(product.sale_mode, contract_version)
+        serializer = ProductTransitionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            transition_product(actor=request.user, product_id=pk, **serializer.validated_data)
+        except Product.DoesNotExist as error:
+            raise NotFound() from error
+        except CatalogConflict as error:
+            return conflict_response(error)
+        return no_store(
+            Response(
+                {
+                    "data": product_payload(
+                        get_object_or_404(product_queryset(), pk=pk),
+                        request,
+                        contract_version=contract_version,
+                    )
+                }
+            )
+        )
 
     def destroy(self, request, pk=None):
         product = get_object_or_404(Product, pk=pk)
+        contract_version = commerce_contract(request)
+        require_weight_contract(product.sale_mode, contract_version)
+        serializer = ProductVersionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
-            delete_product(actor=request.user, product=product)
+            delete_product(
+                actor=request.user,
+                product=product,
+                contract_version=contract_version,
+                **serializer.validated_data,
+            )
+        except Product.DoesNotExist as error:
+            raise NotFound() from error
         except CatalogConflict as error:
             return conflict_response(error)
         return no_store(Response(status=status.HTTP_204_NO_CONTENT))

@@ -6,55 +6,100 @@ from django.conf import settings
 from django.db.models import Prefetch, Q, prefetch_related_objects
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import JSONParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
+from commerce.admin_store_orders import (
+    CREATION_ACTION,
+    admin_store_order_farm_options,
+    close_admin_store_order_creation,
+    create_admin_store_order,
+    quote_admin_store_order,
+)
+from commerce.contract import commerce_contract, store_purchase_serializer_context
 from commerce.models import (
     StoreGuestLookupSession,
     StoreOrder,
+    StoreOrderAction,
     StoreOrderLine,
+    StoreOrderSource,
     StoreStockAllocation,
 )
-from commerce.public_catalog import public_product_payload, public_product_queryset
+from commerce.public_catalog import (
+    public_product_payload,
+    public_product_queryset,
+    with_public_product_capacity,
+)
+from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode, price_basis_quantity
 from commerce.serializers import (
+    ADMIN_STORE_ORDER_SORT_COLUMNS,
+    AdminCreationQuerySerializer,
+    AdminStoreOrderCreateSerializer,
+    AdminStoreOrderFarmOptionsSerializer,
+    AdminStoreOrderQuerySerializer,
+    AdminStoreOrderQuoteSerializer,
     PublicStoreLocaleSerializer,
     StoreActionSerializer,
-    StoreApproveSerializer,
     StoreCancelSerializer,
     StoreCheckoutSerializer,
+    StoreDeliveryDateSerializer,
+    StoreEditNoteSerializer,
     StoreGuestLookupSerializer,
-    StoreOrderAccessSerializer,
+    StoreLookupCancelSerializer,
     StoreOrderCancelAccessSerializer,
     StoreOrderQuerySerializer,
+    StoreOrderShareSerializer,
+    StorePrepareSerializer,
+    StoreQuoteSerializer,
     StoreRecordPaymentSerializer,
-    StoreRefundSerializer,
-    StoreRestockSerializer,
-    StoreVoucherPreviewSerializer,
+    StrictSerializer,
 )
 from commerce.store_orders import (
+    VIETNAM,
     StoreOrderError,
-    approve_store_order,
+    allowed_order_actions,
+    cancel_looked_up_store_order,
     cancel_pending_store_order,
     cancel_store_order,
+    change_store_delivery_date,
+    confirm_store_order,
     create_store_checkout,
+    delete_store_order,
     deliver_store_order,
-    expire_order_if_needed,
-    preview_store_voucher,
+    edit_store_order_note,
+    get_or_create_store_order_share_token,
+    get_shared_store_order,
+    invoice_line_translations,
+    order_list_status_q,
+    order_overdue,
+    overdue_csa_order_filter,
+    overdue_order_q,
+    prefetch_invoice_names,
+    prepare_store_order,
+    preview_store_quote,
+    reconcile_csa_order,
     record_store_payment,
-    refund_store_order,
-    report_store_transfer,
-    restock_store_order,
-    restock_unavailable_reason,
+    require_order_contract,
     source_inventory,
+    start_store_delivery,
+    store_order_payment_qr,
     verify_order_access,
 )
 from commerce.store_proxy import trusted_store_client_ip
+from config.phones import InvalidPhoneNumber, normalize_vietnam_phone, phone_search
+from config.sorting import sort_ordering
+from content.creation_receipts import creation_receipt_meta, find_creation_receipt
 from content.permissions import IsWebsiteAdmin
-from memberships.coupons import CouponError
+from memberships.csa_payloads import round_payload, selection_payload
 from memberships.permissions import HasMembershipSelfScopes
+from memberships.throttles import StoreVoucherThrottle
 
 
 def no_store(response):
@@ -63,26 +108,36 @@ def no_store(response):
     return response
 
 
+class StoreAPIView(APIView):
+    def handle_exception(self, exc):
+        # An order deleted by an Admin between two reads is gone, not a server error.
+        if isinstance(exc, StoreOrder.DoesNotExist):
+            return store_error(StoreOrderError("store_order_not_found"))
+        return no_store(super().handle_exception(exc))
+
+
 def store_error(error):
-    if error.code == "store_payment_unavailable":
-        http_status = status.HTTP_503_SERVICE_UNAVAILABLE
-    elif error.code == "store_order_not_found":
+    if error.code in {
+        "store_order_not_found",
+        "store_buyer_not_found",
+        "create_receipt_not_found",
+    }:
         http_status = status.HTTP_404_NOT_FOUND
     elif error.code in {
         "store_idempotency_conflict",
+        "store_creation_closed",
         "store_stock_changed",
         "store_quota_changed",
-        "store_order_expired",
         "store_order_state_conflict",
+        "store_order_delete_forbidden",
+        "store_order_delete_rewarded",
+        "store_order_delete_paid",
         "store_allocation_stale",
         "store_allocation_incomplete",
-        "store_allocation_duplicate",
-        "store_payment_state_conflict",
-        "store_refund_state_conflict",
-        "store_restock_state_conflict",
-        "store_restock_invalid",
-        "store_restock_duplicate",
+        "store_refund_confirmation_required",
         "store_requote_required",
+        "store_membership_frozen",
+        "commerce_weight_disabled",
     }:
         http_status = status.HTTP_409_CONFLICT
     else:
@@ -106,7 +161,7 @@ def public_store_scope_error(request):
     return response
 
 
-def _line_payload(line, request=None):
+def _line_payload(line, request=None, *, version=1, invoice_order=None):
     return {
         "id": str(line.pk),
         "product_id": str(line.product_id),
@@ -117,6 +172,7 @@ def _line_payload(line, request=None):
         ),
         "sku": line.sku_snapshot,
         "name": line.name_snapshot,
+        **(invoice_line_translations(line, invoice_order) if invoice_order else {}),
         "unit_size": str(line.unit_size_snapshot),
         "unit_label": line.unit_label_snapshot,
         "unit_price_vnd": str(line.unit_price_vnd_snapshot),
@@ -127,51 +183,76 @@ def _line_payload(line, request=None):
         "quota_units": line.quota_units,
         "cash_quantity": line.cash_quantity,
         "cash_subtotal_vnd": str(line.cash_subtotal_vnd),
+        # As ordered, for "ordered -> prepared"; equal to the above until prepared.
+        "ordered_quantity": line.ordered_quantity,
+        "ordered_quota_quantity": line.ordered_quota_quantity,
+        "ordered_cash_quantity": line.ordered_cash_quantity,
+        "ordered_cash_subtotal_vnd": str(line.ordered_cash_subtotal_vnd),
+        **(
+            {
+                "sale_mode": line.sale_mode_snapshot,
+                "price_basis_quantity": price_basis_quantity(line.sale_mode_snapshot),
+            }
+            if version == 2
+            else {}
+        ),
     }
 
 
-def order_payload(order, *, guest_token=None, admin=False, request=None):
+def _can_buy_again(order, viewer):
+    return bool(
+        viewer
+        and viewer.is_authenticated
+        and order.buyer_user_id == viewer.pk
+        and order.source != StoreOrderSource.CSA_ROUND
+    )
+
+
+def _timestamp(value):
+    return value.isoformat() if value else None
+
+
+def _actor(user_id):
+    return str(user_id) if user_id else None
+
+
+def order_payload(
+    order,
+    *,
+    guest_token=None,
+    admin=False,
+    admin_list=False,
+    with_payment=True,
+    request=None,
+    now=None,
+):
+    """``with_payment`` is off in lists: only a single order shows where to pay."""
+    now = now or timezone.now()
     viewer = getattr(request, "user", None)
     lines = getattr(order, "payload_lines", None)
     if lines is None:
         lines = list(
             order.lines.select_related("product__primary_image").order_by("position", "id")
         )
-    payment = None
-    if order.total_vnd:
-        payment = {
-            "status": order.payment_status,
-            "bank_bin": order.bank_bin_snapshot,
-            "bank_name": order.bank_name_snapshot,
-            "account_number": order.account_number_snapshot,
-            "account_name": order.account_name_snapshot,
-            "transfer_content": order.transfer_content,
-            "qr_payload": {
-                "acqId": order.bank_bin_snapshot,
-                "accountNo": order.account_number_snapshot,
-                "accountName": order.account_name_snapshot,
-                "amount": order.total_vnd,
-                "addInfo": order.transfer_content,
-            },
-            "received_at": order.payment_received_at.isoformat()
-            if order.payment_received_at
-            else None,
-            "refunded_at": order.refunded_at.isoformat() if order.refunded_at else None,
-            "refund_amount_vnd": str(order.refund_amount_vnd)
-            if order.refund_amount_vnd is not None
-            else None,
-            "refund_note": order.refund_note,
-        }
+    version = commerce_contract(request)
+    require_order_contract(order, version, lines=lines)
+    if admin:
+        prefetch_invoice_names([line for line in lines if line.names_snapshot is None])
     result = {
         "id": str(order.pk),
-        "can_buy_again": bool(
-            viewer and viewer.is_authenticated and order.buyer_user_id == viewer.pk
-        ),
+        "can_buy_again": _can_buy_again(order, viewer),
         "reference_code": order.reference_code,
+        "source": order.source,
+        "admin_initial_status": order.admin_initial_status or None,
+        "allowed_actions": allowed_order_actions(order, admin=admin or admin_list),
         "status": order.status,
         "payment_status": order.payment_status,
+        "payment_qr": store_order_payment_qr(order) if with_payment else None,
         "locale": order.locale,
-        "lines": [_line_payload(line, request) for line in lines],
+        "lines": [
+            _line_payload(line, request, version=version, invoice_order=order if admin else None)
+            for line in lines
+        ],
         "shipping_address": {
             "recipient_name": order.recipient_name_snapshot,
             "phone_number": order.phone_e164_snapshot,
@@ -180,28 +261,60 @@ def order_payload(order, *, guest_token=None, admin=False, request=None):
             "address": order.address_snapshot,
         },
         "subtotal_vnd": str(order.subtotal_vnd),
-        "discount_amount_vnd": str(order.discount_amount_vnd),
+        "ordered_subtotal_vnd": str(order.ordered_subtotal_vnd),
         "coupon": order.coupon_snapshot,
+        "discount_amount_vnd": str(order.discount_amount_vnd),
+        "ordered_discount_amount_vnd": str(order.ordered_discount_amount_vnd),
         "shipping_fee_vnd": str(order.shipping_fee_vnd),
+        "delivery_date": order.delivery_date.isoformat() if order.delivery_date else None,
+        "is_overdue": order_overdue(order, today=now.astimezone(VIETNAM).date()),
+        "shipping_benefit": order.shipping_benefit_snapshot,
         "shipping_discount_reason": order.shipping_discount_reason or None,
         "total_vnd": str(order.total_vnd),
-        "payment": payment,
-        "expires_at": order.expires_at.isoformat() if order.expires_at else None,
-        "server_time": timezone.now().isoformat(),
-        "transfer_reported_at": order.transfer_reported_at.isoformat()
-        if order.transfer_reported_at
-        else None,
-        "approved_at": order.approved_at.isoformat() if order.approved_at else None,
-        "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
-        "cancelled_at": order.cancelled_at.isoformat() if order.cancelled_at else None,
+        "ordered_total_vnd": str(order.ordered_total_vnd),
+        "server_time": now.isoformat(),
+        # Steps an order skipped have no timestamp, so clients leave them out.
+        "confirmed_at": _timestamp(order.confirmed_at),
+        "confirmed_by": _actor(order.confirmed_by_id),
+        "prepared_at": _timestamp(order.prepared_at),
+        "prepared_by": _actor(order.prepared_by_id),
+        "shipping_at": _timestamp(order.shipping_at),
+        "shipping_by": _actor(order.shipping_by_id),
+        "delivered_at": _timestamp(order.delivered_at),
+        "delivered_by": _actor(order.delivered_by_id),
+        "payment_received_at": _timestamp(order.payment_received_at),
+        "payment_received_by": _actor(order.payment_received_by_id),
+        "cancelled_at": _timestamp(order.cancelled_at),
+        "cancelled_by": _actor(order.cancelled_by_id),
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
+        "placed_at": order.placed_at.isoformat(),
+        "payment_method": order.payment_method or None,
         "created_at": order.created_at.isoformat(),
         "updated_at": order.updated_at.isoformat(),
     }
+    csa = getattr(order, "csa_selection", None)
+    if csa:
+        result["csa"] = {"round": round_payload(csa.round), "selection": selection_payload(csa)}
     if guest_token:
         result["guest_access_token"] = guest_token
+    if admin or admin_list:
+        if order.source == StoreOrderSource.ADMIN:
+            result["creation"] = {"actor_id": _actor(order.admin_creation_receipt.actor_id)}
+        # The internal note is for admins only.
+        if admin:
+            result["admin_note"] = order.admin_note
     if admin:
+        inventory = source_inventory(order, lines=lines)
+        if version == 2:
+            modes = {str(line.pk): line.sale_mode_snapshot for line in lines}
+            for row in inventory["lines"]:
+                row["sale_mode"] = modes[row["line_id"]]
+        result["allocation_suggestion"] = inventory.pop("suggestion")
+        result["source_inventory"] = inventory
+        result["allocations"] = []
+        if order.has_no_stock_sources:
+            return result
         prefetch_related_objects(
             lines,
             Prefetch(
@@ -212,20 +325,13 @@ def order_payload(order, *, guest_token=None, admin=False, request=None):
                 to_attr="payload_allocations",
             ),
         )
-        inventory = source_inventory(order)
-        result["allocation_suggestion"] = inventory.pop("suggestion")
-        result["source_inventory"] = inventory
-        allocations = []
-        today = timezone.localdate()
+        allocations = result["allocations"]
         for line in lines:
             for item in line.payload_allocations:
                 restocked = sum(
                     movement.quantity
                     for movement in item.movements.all()
                     if movement.kind == "restock"
-                )
-                unavailable_reason = restock_unavailable_reason(
-                    order, item.batch, item.quantity - restocked, as_of=today
                 )
                 allocations.append(
                     {
@@ -243,53 +349,113 @@ def order_payload(order, *, guest_token=None, admin=False, request=None):
                         "end_date": item.batch.end_date.isoformat(),
                         "quantity": item.quantity,
                         "restocked_quantity": restocked,
-                        "restock_remaining_quantity": item.quantity - restocked,
-                        "restock_eligible": unavailable_reason is None,
-                        "restock_unavailable_reason": unavailable_reason,
+                        **({"sale_mode": line.sale_mode_snapshot} if version == 2 else {}),
                     }
                 )
-        result["allocations"] = allocations
     return result
 
 
-def order_list_queryset(rows):
+def order_list_queryset(rows, *, admin=False):
+    rows = rows.select_related("csa_selection__round")
+    if admin:
+        rows = rows.select_related("admin_creation_receipt")
     return rows.prefetch_related(
+        "csa_selection__lines",
         Prefetch(
             "lines",
             queryset=StoreOrderLine.objects.select_related("product__primary_image").order_by(
                 "position", "id"
             ),
             to_attr="payload_lines",
-        )
+        ),
     )
 
 
-class SelfStoreVoucherPreviewView(APIView):
-    permission_classes = [HasMembershipSelfScopes]
-
-    def post(self, request):
-        serializer = StoreVoucherPreviewSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            data = preview_store_voucher(user=request.user, payload=serializer.validated_data)
-        except (StoreOrderError, CouponError) as error:
-            return store_error(error)
-        return no_store(Response({"data": data}))
+def public_order_response(order, request):
+    return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class PublicStoreCheckoutView(APIView):
+def reconcile_public_order_lookup(order, request):
+    require_order_contract(order, commerce_contract(request))
+    reconcile_csa_order(order.pk)
+    # Reread through the visible orders: an Admin may have deleted it meanwhile.
+    order.refresh_from_db(from_queryset=StoreOrder.objects.all())
+
+
+def order_list_page(rows, *, page, page_size, now, contract_version, admin=False):
+    rows = rows.annotate(csa_reselection_overdue=overdue_csa_order_filter(now=now))
+    items = list(order_list_queryset(rows, admin=admin)[(page - 1) * page_size : page * page_size])
+    for order in items:
+        require_order_contract(order, contract_version, lines=order.payload_lines)
+    overdue_ids = []
+    for order in items:
+        if order.csa_reselection_overdue:
+            reconcile_csa_order(order.pk, now=now)
+            overdue_ids.append(order.pk)
+    if overdue_ids:
+        refreshed = {
+            order.pk: order
+            for order in order_list_queryset(
+                StoreOrder.objects.filter(pk__in=overdue_ids), admin=admin
+            )
+        }
+        # An overdue order missing from the reread was deleted meanwhile.
+        items = [
+            refreshed.get(order.pk, order)
+            for order in items
+            if order.pk not in overdue_ids or order.pk in refreshed
+        ]
+    return items
+
+
+class PublicStoreDeliveryDatesView(StoreAPIView):
     permission_classes = [AllowAny]
+
+    def get(self, request):
+        from commerce.store_delivery import delivery_calendar
+
+        if error_response := public_store_scope_error(request):
+            return error_response
+        try:
+            return no_store(Response({"data": delivery_calendar(user=request.user)}))
+        except StoreOrderError as error:
+            return store_error(error)
+
+
+class PublicStoreQuoteView(StoreAPIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [StoreVoucherThrottle]
 
     def post(self, request):
         if error_response := public_store_scope_error(request):
             return error_response
-        serializer = StoreCheckoutSerializer(data=request.data)
+        serializer = StoreQuoteSerializer(
+            data=request.data, context=store_purchase_serializer_context(request)
+        )
+        serializer.is_valid(raise_exception=True)
+        try:
+            data = preview_store_quote(user=request.user, payload=serializer.validated_data)
+        except StoreOrderError as error:
+            return store_error(error)
+        return no_store(Response({"data": data}))
+
+
+class PublicStoreCheckoutView(StoreAPIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [StoreVoucherThrottle]
+
+    def post(self, request):
+        if error_response := public_store_scope_error(request):
+            return error_response
+        serializer = StoreCheckoutSerializer(
+            data=request.data, context=store_purchase_serializer_context(request)
+        )
         serializer.is_valid(raise_exception=True)
         try:
             order, guest_token, created = create_store_checkout(
                 user=request.user, payload=serializer.validated_data
             )
-        except (StoreOrderError, CouponError) as error:
+        except StoreOrderError as error:
             return store_error(error)
         return no_store(
             Response(
@@ -299,28 +465,7 @@ class PublicStoreCheckoutView(APIView):
         )
 
 
-class PublicStoreTransferReportView(APIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request, order_id):
-        if error_response := public_store_scope_error(request):
-            return error_response
-        serializer = StoreOrderAccessSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = report_store_transfer(
-                order_id=order_id,
-                user=request.user,
-                guest_token=serializer.validated_data.get("access_token", ""),
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            if isinstance(error, StoreOrder.DoesNotExist):
-                error = StoreOrderError("store_order_not_found")
-            return store_error(error)
-        return no_store(Response({"data": order_payload(order, request=request)}))
-
-
-class PublicStoreOrderCancelView(APIView):
+class PublicStoreOrderCancelView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def post(self, request, order_id):
@@ -331,6 +476,7 @@ class PublicStoreOrderCancelView(APIView):
         try:
             order = cancel_pending_store_order(
                 order_id=order_id,
+                contract_version=commerce_contract(request),
                 user=request.user,
                 guest_token=serializer.validated_data.get("access_token", ""),
                 idempotency_key=serializer.validated_data["idempotency_key"],
@@ -344,153 +490,411 @@ class PublicStoreOrderCancelView(APIView):
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class SelfStoreOrderListView(APIView):
+class SelfStoreOrderListView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request):
+        contract_version = commerce_contract(request)
         query = StoreOrderQuerySerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
-        rows = StoreOrder.objects.filter(buyer_user=request.user)
-        if requested_status := query.validated_data.get("status"):
-            rows = rows.filter(status=requested_status)
+        now = timezone.now()
+        rows = StoreOrder.objects.filter(
+            order_list_status_q(query.validated_data.get("status"), now=now),
+            buyer_user=request.user,
+        ).order_by("-placed_at", "-id")
         page = query.validated_data["page"]
         page_size = query.validated_data["page_size"]
         total = rows.count()
-        rows = order_list_queryset(rows)[(page - 1) * page_size : page * page_size]
+        rows = order_list_page(
+            rows, page=page, page_size=page_size, now=now, contract_version=contract_version
+        )
         return no_store(
             Response(
                 {
-                    "data": [order_payload(item, request=request) for item in rows],
+                    "data": [
+                        order_payload(item, request=request, with_payment=False, now=now)
+                        for item in rows
+                    ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
         )
 
 
-class SelfStoreOrderDetailView(APIView):
+class SelfStoreOrderDetailView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request, order_id):
         order = get_object_or_404(StoreOrder, pk=order_id, buyer_user=request.user)
-        expire_order_if_needed(order.pk)
+        require_order_contract(order, commerce_contract(request))
+        reconcile_csa_order(order.pk)
         return no_store(
             Response({"data": order_payload(StoreOrder.objects.get(pk=order.pk), request=request)})
         )
 
 
-class SelfStoreBuyAgainView(APIView):
+class SelfStoreBuyAgainView(StoreAPIView):
     permission_classes = [HasMembershipSelfScopes]
 
     def get(self, request, order_id):
         query = PublicStoreLocaleSerializer(data=request.query_params.dict())
         query.is_valid(raise_exception=True)
         order = get_object_or_404(StoreOrder, pk=order_id, buyer_user=request.user)
+        if not _can_buy_again(order, request.user):
+            return store_error(StoreOrderError("store_order_not_found"))
         lines = list(order.lines.order_by("position", "id"))
+        version = commerce_contract(request)
+        require_order_contract(order, version, lines=lines)
         products = {
             product.pk: product
-            for product in public_product_queryset().filter(
-                pk__in=[line.product_id for line in lines]
+            for product in with_public_product_capacity(
+                public_product_queryset(detail=True, contract_version=version).filter(
+                    pk__in=[line.product_id for line in lines]
+                )
             )
         }
         result = []
         for line in lines:
             product = products.get(line.product_id)
             reason = None
-            if product is None:
+            if product is None or product.sale_mode != line.sale_mode_snapshot:
                 reason = "unavailable"
+                product = None
+            elif line.sale_mode_snapshot == SaleMode.WEIGHT and not (
+                product.min_order_quantity <= line.quantity <= MAX_BASE_QUANTITY
+            ):
+                reason = "quantity_out_of_range"
             elif product.available_quantity < line.quantity:
                 reason = "out_of_stock" if product.available_quantity == 0 else "insufficient_stock"
             result.append(
                 {
                     "product_id": str(line.product_id),
                     "quantity": line.quantity,
+                    **({"sale_mode": line.sale_mode_snapshot} if version == 2 else {}),
                     "name": line.name_snapshot,
                     "reason": reason,
                     "product": public_product_payload(
-                        product, request, query.validated_data["locale"], detail=True
+                        product,
+                        request,
+                        query.validated_data["locale"],
+                        detail=True,
+                        contract_version=version,
                     )
                     if product
                     else None,
                 }
             )
-        return no_store(Response({"data": {"lines": result}}))
+        return no_store(Response({"data": {"order_id": str(order.pk), "lines": result}}))
 
 
-class AdminStoreOrderListView(APIView):
+class AdminStoreOrderListView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
+    def finalize_response(self, request, response, *args, **kwargs):
+        return no_store(super().finalize_response(request, response, *args, **kwargs))
+
     def get(self, request):
-        query = StoreOrderQuerySerializer(data=request.query_params.dict())
+        contract_version = commerce_contract(request)
+        if "creation_key" in request.query_params:
+            return self.recover_creation(request)
+
+        query = AdminStoreOrderQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
-        rows = StoreOrder.objects.all()
-        if requested_status := query.validated_data.get("status"):
-            rows = rows.filter(status=requested_status)
+        now = timezone.now()
+        rows = StoreOrder.objects.filter(
+            order_list_status_q(query.validated_data.get("status"), now=now)
+        )
+        if user_id := query.validated_data.get("user_id"):
+            rows = rows.filter(buyer_user_id=user_id)
         if payment_status := query.validated_data.get("payment_status"):
             rows = rows.filter(payment_status=payment_status)
+        if source := query.validated_data.get("source"):
+            rows = rows.filter(source=source)
+        if query.validated_data["overdue"]:
+            rows = rows.filter(overdue_order_q(now=now))
         if search := query.validated_data["search"]:
             rows = rows.filter(
                 Q(reference_code__icontains=search)
                 | Q(recipient_name_snapshot__icontains=search)
-                | Q(phone_e164_snapshot__icontains=search)
+                | phone_search(search, "phone_e164_snapshot")
             )
         rows = rows.order_by(
-            {
-                "created_desc": "-created_at",
-                "created_asc": "created_at",
-                "deadline_asc": "expires_at",
-                "total_desc": "-total_vnd",
-            }[query.validated_data["sort"]],
-            "id",
+            *sort_ordering(
+                query.validated_data["sort"],
+                ADMIN_STORE_ORDER_SORT_COLUMNS,
+                nullable={"delivery_date"},
+            )
         )
         page = query.validated_data["page"]
         page_size = query.validated_data["page_size"]
         total = rows.count()
-        rows = order_list_queryset(rows)[(page - 1) * page_size : page * page_size]
+        rows = order_list_page(
+            rows,
+            page=page,
+            page_size=page_size,
+            now=now,
+            contract_version=contract_version,
+            admin=True,
+        )
         return no_store(
             Response(
                 {
-                    "data": [order_payload(item, request=request) for item in rows],
+                    "data": [
+                        order_payload(
+                            item, admin_list=True, with_payment=False, request=request, now=now
+                        )
+                        for item in rows
+                    ],
                     "meta": {"page": page, "page_size": page_size, "total": total},
                 }
             )
         )
 
+    def post(self, request):
+        serializer = AdminStoreOrderCreateSerializer(
+            data=request.data, context={"commerce_contract": commerce_contract(request)}
+        )
+        serializer.is_valid(raise_exception=True)
+        try:
+            receipt, created = create_admin_store_order(
+                actor=request.user, payload=serializer.validated_data
+            )
+        except StoreOrderError as error:
+            return store_error(error)
+        return store_creation_response(request, receipt, created=created)
 
-class AdminStoreOrderDetailView(APIView):
+    def recover_creation(self, request):
+        query = AdminCreationQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        if len(request.query_params.getlist("creation_key")) != 1:
+            raise ValidationError({"creation_key": "Provide this parameter once."})
+        receipt = find_creation_receipt(
+            actor=request.user, action=CREATION_ACTION, key=query.validated_data["creation_key"]
+        )
+        if receipt is None:
+            return store_error(StoreOrderError("create_receipt_not_found"))
+        return store_creation_response(request, receipt, created=False)
+
+
+def store_creation_response(request, receipt, *, created):
+    meta = creation_receipt_meta(receipt, replayed=not created)
+    if receipt.resource_id is None:
+        meta["action_receipt"]["resource_id"] = None
+        return no_store(Response({"data": {"closed": True}, "meta": meta}))
+    order = get_object_or_404(
+        StoreOrder.objects.select_related("admin_creation_receipt"),
+        pk=receipt.resource_id,
+        admin_creation_receipt=receipt,
+    )
+    return no_store(
+        Response(
+            {"data": order_payload(order, admin=True, request=request), "meta": meta},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+    )
+
+
+class AdminStoreOrderCloseCreationView(StoreAPIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request):
+        commerce_contract(request)
+        serializer = StoreActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        receipt = close_admin_store_order_creation(actor=request.user, **serializer.validated_data)
+        return store_creation_response(request, receipt, created=False)
+
+
+class AdminStoreOrderQuoteView(StoreAPIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request):
+        serializer = AdminStoreOrderQuoteSerializer(
+            data=request.data, context={"commerce_contract": commerce_contract(request)}
+        )
+        serializer.is_valid(raise_exception=True)
+        try:
+            quote = quote_admin_store_order(actor=request.user, payload=serializer.validated_data)
+        except StoreOrderError as error:
+            return store_error(error)
+        return no_store(Response({"data": quote}))
+
+
+class AdminStoreOrderFarmOptionsView(StoreAPIView):
+    """Farms that can fill the lines of an order being drafted, from today's batches."""
+
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request):
+        serializer = AdminStoreOrderFarmOptionsSerializer(
+            data=request.data, context={"commerce_contract": commerce_contract(request)}
+        )
+        serializer.is_valid(raise_exception=True)
+        try:
+            options = admin_store_order_farm_options(payload=serializer.validated_data)
+        except StoreOrderError as error:
+            return store_error(error)
+        return no_store(Response({"data": options}))
+
+
+class AdminStoreOrderDetailView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
     def get(self, request, order_id):
-        order = get_object_or_404(StoreOrder.objects.prefetch_related("lines"), pk=order_id)
-        expire_order_if_needed(order.pk)
+        rows = StoreOrder.objects.select_related("admin_creation_receipt")
+        now = timezone.now()
+        prefill = request.query_params.get("prefill") == "1"
+        if prefill:
+            # Copying an order must leave the source order and its reservations alone.
+            rows = rows.annotate(csa_reselection_overdue=overdue_csa_order_filter(now=now))
+        # A missing or deleted order answers with the code clients reconcile against.
+        order = rows.get(pk=order_id)
+        require_order_contract(order, commerce_contract(request))
+        if not prefill:
+            reconcile_csa_order(order_id, now=now)
+            order = rows.get(pk=order_id)
+        data = order_payload(order, admin=True, request=request, now=now)
+        data["buyer_user_id"] = str(order.buyer_user_id) if order.buyer_user_id else None
+        return no_store(Response({"data": data}))
+
+
+class AdminStoreOrderShareView(StoreAPIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    @sensitive_variables("share_token")
+    def post(self, request, order_id):
+        StrictSerializer(data=request.data).is_valid(raise_exception=True)
+        try:
+            share_token = get_or_create_store_order_share_token(order_id)
+        except StoreOrder.DoesNotExist:
+            return store_error(StoreOrderError("store_order_not_found"))
+        return no_store(Response({"data": {"share_token": share_token}}))
+
+
+def _admin_action_response(request, order, *, action, idempotency_key, data=None):
+    # The service has applied the operation or validated its replay fingerprint.
+    # Confirm it from the persisted ledger, scoped to this exact action.
+    try:
+        persisted = StoreOrderAction.objects.values("order_id", "action", "idempotency_key").get(
+            order_id=order.pk, action=action, idempotency_key=idempotency_key
+        )
+    except StoreOrderAction.DoesNotExist:
         return no_store(
             Response(
-                {
-                    "data": order_payload(
-                        StoreOrder.objects.get(pk=order.pk), admin=True, request=request
-                    )
-                }
+                {"errors": [{"code": "store_action_receipt_unavailable"}]},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+        )
+    receipt = {
+        "order_id": str(persisted["order_id"]),
+        "action": persisted["action"],
+        "idempotency_key": str(persisted["idempotency_key"]),
+    }
+    return no_store(
+        Response(
+            {
+                "data": (
+                    order_payload(order, request=request, admin=True) if data is None else data
+                ),
+                "meta": {"action_receipt": receipt},
+            }
+        )
+    )
+
+
+class AdminStoreOrderActionView(StoreAPIView):
+    """One Admin action on an order: validate, run the service, answer with its receipt."""
+
+    permission_classes = [IsWebsiteAdmin]
+    serializer_class = StoreActionSerializer
+    action = ""
+
+    def run(self, **kwargs):
+        raise NotImplementedError
+
+    def post(self, request, order_id):
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            order = self.run(
+                order_id=order_id,
+                contract_version=commerce_contract(request),
+                actor=request.user,
+                **serializer.validated_data,
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
+        return _admin_action_response(
+            request,
+            order,
+            action=self.action,
+            idempotency_key=serializer.validated_data["idempotency_key"],
         )
 
 
-class AdminStoreOrderApproveView(APIView):
-    permission_classes = [IsWebsiteAdmin]
+class AdminStoreOrderConfirmView(AdminStoreOrderActionView):
+    action = "confirm"
 
-    def post(self, request, order_id):
-        serializer = StoreApproveSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = approve_store_order(
-                order_id=order_id,
-                actor=request.user,
-                idempotency_key=serializer.validated_data["idempotency_key"],
-                allocations=serializer.validated_data["allocations"],
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            if isinstance(error, StoreOrder.DoesNotExist):
-                error = StoreOrderError("store_order_not_found")
-            return store_error(error)
-        return no_store(Response({"data": order_payload(order, request=request, admin=True)}))
+    def run(self, **kwargs):
+        return confirm_store_order(**kwargs)
+
+
+class AdminStoreOrderPrepareView(AdminStoreOrderActionView):
+    serializer_class = StorePrepareSerializer
+    action = "prepare"
+
+    def run(self, **kwargs):
+        return prepare_store_order(**kwargs)
+
+
+class AdminStoreOrderStartDeliveryView(AdminStoreOrderActionView):
+    action = "start_delivery"
+
+    def run(self, **kwargs):
+        return start_store_delivery(**kwargs)
+
+
+class AdminStoreOrderDeliverView(AdminStoreOrderActionView):
+    action = "deliver"
+
+    def run(self, **kwargs):
+        return deliver_store_order(**kwargs)
+
+
+class AdminStoreOrderRecordPaymentView(AdminStoreOrderActionView):
+    serializer_class = StoreRecordPaymentSerializer
+    action = "record_payment"
+
+    def run(self, **kwargs):
+        return record_store_payment(**kwargs)
+
+
+class AdminStoreOrderCancelView(AdminStoreOrderActionView):
+    serializer_class = StoreCancelSerializer
+    action = "cancel"
+
+    def run(self, **kwargs):
+        return cancel_store_order(**kwargs)
+
+
+class AdminStoreOrderEditNoteView(AdminStoreOrderActionView):
+    serializer_class = StoreEditNoteSerializer
+    action = "edit_note"
+
+    def run(self, **kwargs):
+        return edit_store_order_note(**kwargs)
+
+
+class AdminStoreOrderDeliveryDateView(AdminStoreOrderActionView):
+    serializer_class = StoreDeliveryDateSerializer
+    action = "change_delivery_date"
+
+    def run(self, **kwargs):
+        return change_store_delivery_date(**kwargs)
 
 
 class GuestLookupThrottle(SimpleRateThrottle):
@@ -507,15 +911,13 @@ class GuestLookupThrottle(SimpleRateThrottle):
         return "10/min"
 
 
-class PublicStoreOrderLookupView(APIView):
+class PublicStoreOrderLookupView(StoreAPIView):
     permission_classes = [AllowAny]
     throttle_classes = [GuestLookupThrottle]
 
     def post(self, request):
         serializer = StoreGuestLookupSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        from memberships.phones import InvalidPhoneNumber, normalize_vietnam_phone
-
         try:
             phone = normalize_vietnam_phone(serializer.validated_data["phone_number"])
         except InvalidPhoneNumber:
@@ -527,15 +929,14 @@ class PublicStoreOrderLookupView(APIView):
         ).first()
         if order is None:
             return store_error(StoreOrderError("store_order_not_found"))
-        expire_order_if_needed(order.pk)
-        order.refresh_from_db()
+        reconcile_public_order_lookup(order, request)
         token = secrets.token_urlsafe(32)
         StoreGuestLookupSession.objects.create(
             order=order,
             token_hash=hashlib.sha256(token.encode()).hexdigest(),
             expires_at=timezone.now() + timedelta(minutes=15),
         )
-        response = no_store(Response({"data": order_payload(order, request=request)}))
+        response = public_order_response(order, request)
         response.set_cookie(
             "nfv_store_lookup",
             token,
@@ -548,27 +949,81 @@ class PublicStoreOrderLookupView(APIView):
         return response
 
 
-class PublicStoreOrderLookupCurrentView(APIView):
+def _lookup_session(request):
+    token = request.COOKIES.get("nfv_store_lookup", "")
+    return (
+        StoreGuestLookupSession.objects.select_related("order")
+        .filter(
+            token_hash=hashlib.sha256(token.encode()).hexdigest() if token else "",
+            expires_at__gt=timezone.now(),
+            order__deleted_at__isnull=True,
+        )
+        .first()
+    )
+
+
+class PublicStoreOrderLookupCancelView(StoreAPIView):
+    """A guest who looked an order up may cancel it while it is still waiting for review."""
+
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        if error_response := public_store_scope_error(request):
+            return error_response
+        serializer = StoreLookupCancelSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        session = _lookup_session(request)
+        if session is None:
+            return store_error(StoreOrderError("store_order_not_found"))
+        try:
+            order = cancel_looked_up_store_order(
+                order_id=session.order_id,
+                contract_version=commerce_contract(request),
+                idempotency_key=serializer.validated_data["idempotency_key"],
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
+        return public_order_response(order, request)
+
+
+class PublicStoreOrderLookupCurrentView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        token = request.COOKIES.get("nfv_store_lookup", "")
-        session = (
-            StoreGuestLookupSession.objects.select_related("order")
-            .filter(
-                token_hash=hashlib.sha256(token.encode()).hexdigest() if token else "",
-                expires_at__gt=timezone.now(),
-            )
-            .first()
-        )
+        session = _lookup_session(request)
         if session is None:
             return store_error(StoreOrderError("store_order_not_found"))
-        expire_order_if_needed(session.order_id)
-        session.order.refresh_from_db()
-        return no_store(Response({"data": order_payload(session.order, request=request)}))
+        reconcile_public_order_lookup(session.order, request)
+        return public_order_response(session.order, request)
 
 
-class PublicStoreOrderDetailView(APIView):
+@method_decorator(sensitive_post_parameters(), name="dispatch")
+class PublicStoreOrderShareView(StoreAPIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    parser_classes = [JSONParser]
+    throttle_classes = [GuestLookupThrottle]
+
+    @sensitive_variables("serializer", "share_token", "order")
+    def post(self, request):
+        serializer = StoreOrderShareSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        share_token = serializer.validated_data["share_token"]
+        try:
+            order = get_shared_store_order(share_token)
+            reconcile_public_order_lookup(order, request)
+        except StoreOrder.DoesNotExist:
+            return store_error(StoreOrderError("store_order_not_found"))
+        except StoreOrderError as error:
+            return store_error(error)
+        return public_order_response(order, request)
+
+
+class PublicStoreOrderDetailView(StoreAPIView):
     permission_classes = [AllowAny]
 
     def get(self, request, order_id):
@@ -582,91 +1037,30 @@ class PublicStoreOrderDetailView(APIView):
                 order,
                 user=request.user,
                 guest_token=request.headers.get("X-Store-Access-Token", ""),
+                contract_version=commerce_contract(request),
             )
-        except (StoreOrderError, CouponError) as error:
+        except StoreOrderError as error:
             return store_error(error)
-        expire_order_if_needed(order.pk)
-        order.refresh_from_db()
+        reconcile_csa_order(order.pk)
+        order.refresh_from_db(from_queryset=StoreOrder.objects.all())
         return no_store(Response({"data": order_payload(order, request=request)}))
 
 
-class AdminStoreOrderCancelView(APIView):
-    permission_classes = [IsWebsiteAdmin]
+class AdminStoreOrderDeleteView(StoreAPIView):
+    """Soft-delete an Admin-created order. Afterwards every read of it is a 404."""
 
-    def post(self, request, order_id):
-        serializer = StoreCancelSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = cancel_store_order(
-                order_id=order_id,
-                actor=request.user,
-                idempotency_key=serializer.validated_data["idempotency_key"],
-                reason=serializer.validated_data["reason"],
-                reconciliation_note=serializer.validated_data["reconciliation_note"],
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return no_store(Response({"data": order_payload(order, request=request, admin=True)}))
-
-
-class AdminStoreOrderRecordPaymentView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def post(self, request, order_id):
-        serializer = StoreRecordPaymentSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = record_store_payment(
-                order_id=order_id,
-                actor=request.user,
-                idempotency_key=serializer.validated_data["idempotency_key"],
-                note=serializer.validated_data["note"],
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return no_store(Response({"data": order_payload(order, request=request, admin=True)}))
-
-
-class AdminStoreOrderRefundView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def post(self, request, order_id):
-        serializer = StoreRefundSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = refund_store_order(
-                order_id=order_id,
-                actor=request.user,
-                **serializer.validated_data,
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return no_store(Response({"data": order_payload(order, request=request, admin=True)}))
-
-
-class AdminStoreOrderDeliverView(APIView):
     permission_classes = [IsWebsiteAdmin]
 
     def post(self, request, order_id):
         serializer = StoreActionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        key = serializer.validated_data["idempotency_key"]
         try:
-            order = deliver_store_order(
+            order = delete_store_order(
                 order_id=order_id,
+                contract_version=commerce_contract(request),
                 actor=request.user,
-                idempotency_key=serializer.validated_data["idempotency_key"],
+                idempotency_key=key,
             )
         except (StoreOrder.DoesNotExist, StoreOrderError) as error:
             return store_error(
@@ -674,26 +1068,10 @@ class AdminStoreOrderDeliverView(APIView):
                 if isinstance(error, StoreOrderError)
                 else StoreOrderError("store_order_not_found")
             )
-        return no_store(Response({"data": order_payload(order, request=request, admin=True)}))
-
-
-class AdminStoreOrderRestockView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def post(self, request, order_id):
-        serializer = StoreRestockSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            order = restock_store_order(
-                order_id=order_id,
-                actor=request.user,
-                idempotency_key=serializer.validated_data["idempotency_key"],
-                allocations=serializer.validated_data["allocations"],
-            )
-        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
-            return store_error(
-                error
-                if isinstance(error, StoreOrderError)
-                else StoreOrderError("store_order_not_found")
-            )
-        return no_store(Response({"data": order_payload(order, request=request, admin=True)}))
+        return _admin_action_response(
+            request,
+            order,
+            action="delete",
+            idempotency_key=key,
+            data={"id": str(order.pk), "deleted": True},
+        )

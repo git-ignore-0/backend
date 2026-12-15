@@ -6,20 +6,30 @@ import pytest
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
-from farms.models import Farm, FarmProduct, FarmProductStockBatch, LegacyFarmWeeklySupply
 from tests.test_store_orders import store_product as store_product
 
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("missing", [True, False])
-def test_legacy_archive_repair_preserves_current_stock_and_existing_history(store_product, missing):
+def test_legacy_archive_repair_preserves_current_stock_and_existing_history(
+    store_product, missing, empty_user_csa_schema_reverse
+):
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     parent = ("farms", "0003_replace_weekly_supply_with_stock_batches")
     repair = ("farms", "0004_repair_missing_legacy_supply_table")
     try:
+        # The frozen Farm cutover predates U03. Restore that ownership schema
+        # while CSA tables are empty, before testing repair/reapply history.
+        executor.migrate([("memberships", "0045_farm_stock_assignment")])
+        executor = MigrationExecutor(connection)
         executor.migrate([parent])
-        offer = FarmProduct.objects.get(product=store_product)
+        historical = executor.loader.project_state([parent]).apps
+        Farm = historical.get_model("farms", "Farm")
+        FarmProduct = historical.get_model("farms", "FarmProduct")
+        FarmProductStockBatch = historical.get_model("farms", "FarmProductStockBatch")
+        LegacyFarmWeeklySupply = historical.get_model("farms", "LegacyFarmWeeklySupply")
+        offer = FarmProduct.objects.get(product_id=store_product.pk)
         legacy = LegacyFarmWeeklySupply.objects.create(
             farm_product=offer,
             week_start=date(2026, 10, 26),

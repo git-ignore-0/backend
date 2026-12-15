@@ -1,6 +1,9 @@
 from rest_framework import serializers
 
+from config.sorting import sort_choices
 from content.models import MediaAsset
+from identity.models import AccountStatus
+from memberships.models import MembershipStatus
 from referrals.models import PointDirection, RedemptionStatus, Referral
 
 
@@ -19,8 +22,57 @@ class PageQuerySerializer(serializers.Serializer):
     page = serializers.IntegerField(min_value=1, default=1)
 
 
-class AdminUserQuerySerializer(PageQuerySerializer):
+class AdminPageQuerySerializer(StrictSerializer):
+    page = serializers.IntegerField(min_value=1, max_value=10_000, default=1)
+
+    def to_internal_value(self, data):
+        if hasattr(data, "getlist"):
+            repeated = {
+                key: "Provide this parameter once." for key in data if len(data.getlist(key)) > 1
+            }
+            if repeated:
+                raise serializers.ValidationError(repeated)
+            # Query values are API scalars, not HTML form fields. Keep explicit
+            # blanks for normal DRF validation instead of treating them as absent.
+            data = data.dict()
+        return super().to_internal_value(data)
+
+
+# Public column name -> field.
+ADMIN_USER_SORT_COLUMNS = {"name": "name", "created": "date_joined"}
+
+
+class AdminUserQuerySerializer(AdminPageQuerySerializer):
+    sort = serializers.ChoiceField(
+        choices=sort_choices(ADMIN_USER_SORT_COLUMNS), default="created_desc"
+    )
     search = serializers.CharField(max_length=254, allow_blank=True, default="")
+    status = serializers.ChoiceField(choices=AccountStatus.choices, allow_blank=True, default="")
+    has_csa_membership = serializers.ChoiceField(choices=("true", "false"), required=False)
+    include_csa = serializers.ChoiceField(choices=("true", "false"), default="false")
+    csa_status = serializers.ChoiceField(choices=MembershipStatus.choices, required=False)
+    locale = serializers.ChoiceField(choices=("vi", "en"), required=False)
+
+    def validate(self, attrs):
+        if attrs["include_csa"] != "true":
+            errors = {
+                key: "Requires include_csa=true."
+                for key in ("csa_status", "locale")
+                if key in attrs
+            }
+            if errors:
+                raise serializers.ValidationError(errors)
+        if "csa_status" in attrs and attrs.get("has_csa_membership") == "false":
+            raise serializers.ValidationError(
+                {"csa_status": "Contradicts has_csa_membership=false."}
+            )
+        return attrs
+
+
+class AdminUserDetailQuerySerializer(AdminPageQuerySerializer):
+    # Detail has no pagination; old invited_page is intentionally rejected.
+    page = None
+    locale = serializers.ChoiceField(choices=("vi", "en"), default="vi")
 
 
 class LocalePageQuerySerializer(PageQuerySerializer):
@@ -41,6 +93,7 @@ class ReferralCodeSerializer(serializers.Serializer):
 
 
 class PointTransactionWriteSerializer(serializers.Serializer):
+    idempotency_key = serializers.UUIDField(required=False)
     direction = serializers.ChoiceField(choices=PointDirection.choices)
     amount = serializers.IntegerField(min_value=1)
     message = serializers.CharField(max_length=240, trim_whitespace=True)

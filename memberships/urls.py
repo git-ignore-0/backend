@@ -1,6 +1,8 @@
 from django.urls import path
 from rest_framework.routers import SimpleRouter
 
+from memberships import csa_configuration_views as configurations
+from memberships import csa_round_views as rounds
 from memberships import views
 
 router = SimpleRouter(trailing_slash=False, use_regex_path=False)
@@ -16,12 +18,41 @@ router.register(
     basename="admin-csa-purchase-request",
 )
 router.register("admin/memberships", views.AdminMembershipViewSet, basename="admin-membership")
-router.register("admin/csa-customers", views.AdminCSACustomerViewSet, basename="admin-csa-customer")
-router.register(
-    "admin/membership-usage", views.AdminUsageViewSet, basename="admin-membership-usage"
-)
 
 urlpatterns = [
+    path("admin/csa-round-configurations", configurations.AdminRoundConfigurations.as_view()),
+    path(
+        "admin/csa-round-configurations/<uuid:configuration_id>",
+        configurations.AdminRoundConfiguration.as_view(),
+    ),
+    path(
+        "admin/csa-round-configurations/<uuid:configuration_id>/rounds",
+        configurations.AdminConfigurationOccurrences.as_view(),
+    ),
+    path(
+        "admin/csa-round-configurations/<uuid:configuration_id>/publish",
+        configurations.AdminPublishRoundConfiguration.as_view(),
+    ),
+    path(
+        "admin/csa-round-configurations/<uuid:configuration_id>/stop",
+        configurations.AdminStopRoundConfiguration.as_view(),
+    ),
+    path("admin/csa-rounds", rounds.AdminRounds.as_view()),
+    path("admin/csa-rounds/<uuid:round_id>", rounds.AdminRound.as_view()),
+    path(
+        "admin/csa-rounds/<uuid:round_id>/companion-delivery",
+        rounds.AdminRoundCompanionDelivery.as_view(),
+    ),
+    path("admin/csa-rounds/<uuid:round_id>/publish", rounds.AdminRoundPublish.as_view()),
+    path("admin/csa-rounds/<uuid:round_id>/cancel", rounds.AdminRoundCancel.as_view()),
+    path("admin/csa-rounds/<uuid:round_id>/selections", rounds.AdminRoundSelections.as_view()),
+    path("admin/csa-selections/<uuid:selection_id>/reopen", rounds.AdminReopen.as_view()),
+    path("admin/csa-selections/<uuid:selection_id>/events", rounds.AdminSelectionEvents.as_view()),
+    path("csa-rounds", rounds.MemberRounds.as_view()),
+    path("csa-rounds/<uuid:round_id>", rounds.MemberRound.as_view()),
+    path("csa-rounds/<uuid:round_id>/products", rounds.MemberProducts.as_view()),
+    path("csa-rounds/<uuid:round_id>/selection", rounds.MemberSelection.as_view()),
+    path("csa-selections/<uuid:selection_id>/confirm", rounds.MemberConfirm.as_view()),
     path("admin/csa-terms", views.AdminCSATermsListView.as_view()),
     path("admin/csa-terms/<uuid:document_id>", views.AdminCSATermsDetailView.as_view()),
     path(
@@ -76,9 +107,11 @@ urlpatterns = [
     path("public/membership-packages", views.PublicPackageListView.as_view()),
     path("public/csa-terms", views.PublicCSATermsView.as_view()),
     path("csa-voucher-preview", views.CSAVoucherPreviewView.as_view()),
+    path("csa-purchase-requests", views.SelfCSAPurchaseRequestListView.as_view()),
+    path("csa-purchase-requests/<str:request_code>", views.SelfCSAPurchaseRequestView.as_view()),
     path(
-        "public/csa-payment-quotes",
-        views.PublicCSAPaymentQuoteView.as_view(),
+        "csa-purchase-requests/<str:request_code>/cancel",
+        views.SelfCSAPurchaseRequestCancelView.as_view(),
     ),
     path(
         "public/csa-purchase-requests",
@@ -87,10 +120,6 @@ urlpatterns = [
     path(
         "public/csa-purchase-requests/<uuid:request_id>/confirm-payment",
         views.PublicCSAPurchasePaymentConfirmView.as_view(),
-    ),
-    path(
-        "public/csa-purchase-requests/confirm-transfer",
-        views.PublicCSAPaymentQuoteConfirmView.as_view(),
     ),
     path(
         "public/csa-contract-tracker/lookup",

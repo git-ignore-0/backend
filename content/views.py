@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
+from django.db.models.deletion import ProtectedError, RestrictedError
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -12,7 +13,6 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from content.models import (
-    ContentAuditLog,
     ExternalLink,
     MediaAsset,
     SiteSettings,
@@ -33,6 +33,7 @@ from content.serializers import (
     TestimonialActionSerializer,
     TestimonialUpdateSerializer,
     TestimonialWriteSerializer,
+    TrackerFarmDeleteSerializer,
     TrackerFarmReorderSerializer,
     TrackerFarmUpdateSerializer,
     TrackerFarmWriteSerializer,
@@ -73,6 +74,7 @@ from content.services import (
     update_testimonial,
     update_tracker_farm,
 )
+from farms.models import Farm
 
 
 def get_site_settings():
@@ -153,7 +155,9 @@ class AdminSessionView(APIView):
             {
                 "data": {
                     "id": str(request.user.pk),
-                    "email": request.user.email,
+                    "email": request.user.email or None,
+                    "email_verified": request.user.email_verified,
+                    "login_phone_number": request.user.login_phone_number,
                     "name": request.user.name,
                     "locale": request.user.locale,
                     "roles": list(request.user.groups.values_list("name", flat=True)),
@@ -302,6 +306,15 @@ class PublicTrackerFarmListView(APIView):
         return response
 
 
+def admin_tracker_write_payload(profile, request):
+    try:
+        return admin_tracker_farm_payload(profile, request)
+    except (Farm.DoesNotExist, MediaAsset.DoesNotExist):
+        # The profile's shared Farm or image may have been removed after commit.
+        current = get_object_or_404(tracker_farm_queryset(), pk=profile.pk)
+        return admin_tracker_farm_payload(current, request)
+
+
 class AdminTrackerFarmListView(APIView):
     permission_classes = [IsWebsiteAdmin]
 
@@ -318,7 +331,7 @@ class AdminTrackerFarmListView(APIView):
             raise ValidationError(error.message_dict) from error
         return admin_no_store(
             Response(
-                {"data": admin_tracker_farm_payload(farm, request)},
+                {"data": admin_tracker_write_payload(farm, request)},
                 status=status.HTTP_201_CREATED,
             )
         )
@@ -340,6 +353,8 @@ class AdminTrackerFarmDetailView(APIView):
                 expected_version=expected_version,
                 data=data,
             )
+        except (Farm.DoesNotExist, TrackerFarm.DoesNotExist) as error:
+            raise NotFound from error
         except TrackerFarmVersionConflict:
             return admin_no_store(
                 Response(
@@ -349,11 +364,32 @@ class AdminTrackerFarmDetailView(APIView):
             )
         except DjangoValidationError as error:
             raise ValidationError(error.message_dict) from error
-        return admin_no_store(Response({"data": admin_tracker_farm_payload(farm, request)}))
+        return admin_no_store(Response({"data": admin_tracker_write_payload(farm, request)}))
 
     def delete(self, request, farm_id):
-        get_object_or_404(TrackerFarm, pk=farm_id)
-        delete_tracker_farm(farm_id=farm_id, actor=request.user)
+        serializer = TrackerFarmDeleteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            delete_tracker_farm(
+                farm_id=farm_id,
+                actor=request.user,
+                expected_version=serializer.validated_data["version"],
+            )
+        except (Farm.DoesNotExist, TrackerFarm.DoesNotExist) as error:
+            raise NotFound from error
+        except TrackerFarmVersionConflict:
+            return admin_no_store(
+                Response(
+                    {"errors": [{"code": "version_conflict"}]}, status=status.HTTP_409_CONFLICT
+                )
+            )
+        except (ProtectedError, RestrictedError):
+            return admin_no_store(
+                Response(
+                    {"errors": [{"code": "farm_delete_protected"}]},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            )
         return admin_no_store(Response(status=status.HTTP_204_NO_CONTENT))
 
 
@@ -807,30 +843,3 @@ class AdminTrackerFarmMediaDetailView(APIView):
                 )
             )
         return admin_no_store(Response(status=status.HTTP_204_NO_CONTENT))
-
-
-class AdminDashboardView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
-    def get(self, request):
-        now = timezone.now()
-        return Response(
-            {
-                "data": {
-                    "upcoming": published_queryset().filter(end_at__gt=now).count(),
-                    "drafts": WorkshopRevision.objects.filter(is_draft=True).count(),
-                    "incomplete_translations": WorkshopTranslation.objects.filter(
-                        revision__is_draft=True, is_ready=False
-                    ).count(),
-                    "recent_activity": [
-                        {
-                            "action": item.action,
-                            "entity_type": item.entity_type,
-                            "entity_id": item.entity_id,
-                            "created_at": item.created_at.isoformat(),
-                        }
-                        for item in ContentAuditLog.objects.all()[:10]
-                    ],
-                }
-            }
-        )

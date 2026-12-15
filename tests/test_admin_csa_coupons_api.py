@@ -12,10 +12,10 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentPlan,
     MembershipPaymentPlanInstallment,
-    QuotaPolicy,
 )
 
 BASE = "/api/v1/admin/csa-coupons"
+VOUCHERS = "/api/v1/admin/vouchers"
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def admin_client(active_user, access_token):
 
 @pytest.fixture
 def catalog():
-    package = MembershipPackage.objects.create(name="CSA", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="CSA")
     option = MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=400_000
     )
@@ -124,6 +124,32 @@ def test_admin_permission_and_crud(admin_client, catalog):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("scope", ["csa", "store", "both"])
+def test_create_voucher_with_cms_scope(admin_client, scope):
+    body = payload(application_scope=scope, payment_types=[], installment_counts=[])
+    if scope == "store":
+        for field in ("package_ids", "price_option_ids", "payment_types", "installment_counts"):
+            del body[field]
+    created = admin_client.post(VOUCHERS, body, format="json")
+    assert created.status_code == 201, created.json()
+    data = created.json()["data"]
+    assert data["application_scope"] == scope
+    assert CSACoupon.objects.get(pk=data["id"]).application_scope == scope
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "scope,code",
+    [("unknown", "coupon_invalid_scope"), ("store", "coupon_csa_conditions_not_allowed")],
+)
+def test_create_rejects_bad_scope_or_csa_conditions_on_store(admin_client, scope, code):
+    created = admin_client.post(VOUCHERS, payload(application_scope=scope), format="json")
+    assert created.status_code == 400
+    assert created.json()["errors"][0]["code"] == code
+    assert not CSACoupon.objects.exists()
+
+
+@pytest.mark.django_db
 def test_coupon_admin_requires_website_admin(active_user, access_token):
     access_token.scope = "profile email content:manage"
     access_token.save(update_fields=["scope"])
@@ -200,7 +226,7 @@ def test_admin_validation_errors(admin_client, changes, code):
 @pytest.mark.django_db
 def test_admin_date_scope_duplicate_and_filter(admin_client, catalog):
     package, option, _plan = catalog
-    wrong_package = MembershipPackage.objects.create(name="Other", quota_policy=QuotaPolicy.EXPIRE)
+    wrong_package = MembershipPackage.objects.create(name="Other")
     invalid_scope = admin_client.post(
         BASE,
         payload(package_ids=[str(wrong_package.pk)], price_option_ids=[str(option.pk)]),

@@ -17,6 +17,7 @@ from reportlab.lib.enums import TA_CENTER
 from reportlab.pdfbase import pdfmetrics
 
 import memberships.terms as terms_catalog
+from config.phones import normalize_vietnam_phone
 from identity.models import AccountStatus, User
 from memberships.contract_pdf_templates import _CheckedBox, _terms_story, build_pdf_styles
 from memberships.contract_pdfs import (
@@ -32,20 +33,19 @@ from memberships.contract_pdfs import (
     get_contract_pdf_storage,
     render_contract_pdf,
 )
+from memberships.contract_provider import NFV_PROVIDER_V1, NFV_PROVIDER_V2
 from memberships.contracts import CSAContractSnapshot, create_manual_contract
 from memberships.models import (
     CSAContractStatus,
     CSAContractTermsAcceptanceMethod,
-    CSACustomer,
     Membership,
     MembershipPackage,
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     MembershipStatus,
-    QuotaPolicy,
 )
-from memberships.phones import normalize_vietnam_phone
 from memberships.terms import CSA_TERMS_V1, CSA_TERMS_V2, get_csa_terms
+from tests.csa_helpers import create_csa_user
 
 
 def _pdf_text(content):
@@ -150,14 +150,13 @@ def contract(db, contract_snapshot):
     package = MembershipPackage.objects.create(
         name="Live package name",
         description="Live description",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,
         duration_months=3,
         monthly_price_vnd=500_000,
     )
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         name="Live customer name",
         phone_e164=contract_snapshot.phone_e164,
         province_code="66",
@@ -165,7 +164,7 @@ def contract(db, contract_snapshot):
         address="Live address",
     )
     membership = Membership.objects.create(
-        customer=customer,
+        user=customer,
         package=package,
         price_option=option,
         package_name_snapshot=contract_snapshot.package_name,
@@ -173,7 +172,6 @@ def contract(db, contract_snapshot):
         monthly_price_vnd_snapshot=500_000,
         total_price_vnd_snapshot=contract_snapshot.amount,
         duration_months_snapshot=contract_snapshot.duration_months,
-        quota_policy_snapshot=QuotaPolicy.ROLLOVER,
         farmbrite_order_reference=f"ORDER-{uuid.uuid4()}",
         farmbrite_order_reference_key=f"order-{uuid.uuid4()}",
         start_date=contract_snapshot.start_date,
@@ -218,6 +216,10 @@ def test_renders_valid_vietnamese_and_english_pdfs_from_contract_snapshot(contra
     assert "10/09/2026" in vi_text
     assert "09/10/2026" in vi_text
     assert "Nguyễn Văn An" in vi_text
+    assert contract.phone_e164_snapshot == "+84912345678"
+    for text in (vi_text, en_text):
+        assert "0912345678" in text and "0988158285" in text
+        assert "+84912345678" not in text
     assert "123 Đường Vườn Rau, Bến Tre" in vi_text
     assert "Vietcombank" in vi_text
     assert "123456789" in vi_text
@@ -377,7 +379,6 @@ def test_pdf_only_contains_selected_package_not_live_catalog(contract):
     MembershipPackage.objects.create(
         name="Gói catalog không được chọn",
         description="Must not appear in PDF",
-        quota_policy=QuotaPolicy.EXPIRE,
     )
 
     text, _pages = _pdf_text(render_contract_pdf(contract, "vi", pdf_version=1))
@@ -403,22 +404,16 @@ def test_same_snapshot_produces_stable_pdf_hash_and_does_not_mutate_snapshot(con
 
 @pytest.mark.django_db
 def test_live_data_and_current_terms_changes_do_not_change_pdf(contract, monkeypatch):
-    user = User.objects.create_user(
-        email="live-member@example.com",
-        name="Live user before change",
-        password="StrongPassword12",
-        status=AccountStatus.ACTIVE,
-    )
-    contract.membership.customer.user = user
-    contract.membership.customer.save(update_fields=["user", "updated_at"])
+    user = contract.membership.user
     before = render_contract_pdf(contract, "vi", pdf_version=1)
     membership = contract.membership
     user.name = "Tên User live đã đổi"
     user.email = "changed-live-member@example.com"
     user.save(update_fields=["name", "email", "updated_at"])
-    membership.customer.name = "Tên live đã đổi"
-    membership.customer.address = "Địa chỉ live đã đổi"
-    membership.customer.save(update_fields=["name", "address", "updated_at"])
+    membership.user.name = "Tên live đã đổi"
+    membership.user.shipping_address.address = "Địa chỉ live đã đổi"
+    membership.user.save(update_fields=["name", "updated_at"])
+    membership.user.shipping_address.save(update_fields=["address", "updated_at"])
     membership.package.name = "Tên package live đã đổi"
     membership.package.save(update_fields=["name", "updated_at"])
     MembershipPaymentSettings.objects.bulk_create(
@@ -498,8 +493,21 @@ def test_active_generation_is_idempotent(contract, private_storage):
 
 
 @pytest.mark.django_db
-def test_revoked_pdf_preserves_original_and_updates_current(contract, private_storage):
-    generate_contract_documents(contract, storage=private_storage)
+@pytest.mark.parametrize(
+    ("provider_version", "provider_phone", "member_phone"),
+    [
+        # d18b776 renders the provider literal and the unchanged canonical member snapshot.
+        (NFV_PROVIDER_V1, "(+84) 988.158.285", "+84912345678"),
+        (NFV_PROVIDER_V2, "0988158285", "0912345678"),
+    ],
+)
+def test_revoked_pdf_preserves_original_and_updates_current(
+    contract, private_storage, provider_version, provider_phone, member_phone
+):
+    if contract.provider_version != provider_version:
+        type(contract).objects.filter(pk=contract.pk).update(provider_version=provider_version)
+    active = generate_contract_documents(contract, storage=private_storage)
+    assert generate_contract_documents(contract, storage=private_storage) == active
     contract.refresh_from_db()
     original_keys = (
         contract.original_pdf_vi_storage_key,
@@ -544,6 +552,25 @@ def test_revoked_pdf_preserves_original_and_updates_current(contract, private_st
     assert contract.pdf_vi_storage_key != contract.original_pdf_vi_storage_key
     assert contract.pdf_en_storage_key != contract.original_pdf_en_storage_key
     assert contract.pdf_vi_sha256 != contract.original_pdf_vi_sha256
+    assert contract.phone_e164_snapshot == "+84912345678"
+    for label, original, revoked in (
+        (
+            "Điện thoại",
+            (active.vi_storage_key, active.vi_sha256),
+            (documents.vi_storage_key, documents.vi_sha256),
+        ),
+        (
+            "Phone",
+            (active.en_storage_key, active.en_sha256),
+            (documents.en_storage_key, documents.en_sha256),
+        ),
+    ):
+        for key, digest in (original, revoked):
+            with private_storage.open(key, "rb") as stored:
+                content = stored.read()
+            assert hashlib.sha256(content).hexdigest() == digest
+            text = _normalized_pdf_text(content)
+            assert text.index(f"{label}: {provider_phone}") < text.index(f"{label}: {member_phone}")
     with private_storage.open(contract.pdf_vi_storage_key, "rb") as stored:
         revoked_content = stored.read()
     revoked_text, _pages = _pdf_text(revoked_content)
@@ -592,7 +619,7 @@ def test_revoked_pdf_preserves_original_and_updates_current(contract, private_st
     contract.refresh_from_db()
 
     repeated = generate_revoked_contract_documents(contract, storage=private_storage)
-    assert repeated.version == 2
+    assert repeated == documents
     with private_storage.open(contract.pdf_vi_storage_key, "rb") as stored:
         current_text, _pages = _pdf_text(stored.read())
     assert "Khách hàng yêu cầu thu hồi" in current_text

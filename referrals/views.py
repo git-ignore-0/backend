@@ -1,7 +1,9 @@
+from allauth.account.models import EmailAddress
 from django.db import transaction
-from django.db.models import Case, F, IntegerField, Q, Sum, Value, When
-from django.db.models.functions import Coalesce
+from django.db.models import Exists, OuterRef, Prefetch, Q
+from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -10,20 +12,40 @@ from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from commerce.models import StoreOrder
+from commerce.shipping import admin_shipping_address_payload
+from config.phones import phone_search
+from config.sorting import sort_ordering
 from content.permissions import IsWebsiteAdmin
 from content.serializers import media_payload
 from content.services import audit, store_reward_image
-from identity.models import User
+from identity.admin_api import (
+    AdminAccountAPIView,
+    AdminAccountPasswordAPIView,
+    create_admin_user,
+)
+from identity.admin_services import (
+    admin_account_actions,
+    can_edit_account_details,
+    is_protected_account_target,
+    lock_admin_accounts,
+)
+from identity.models import INTERNAL_TEXT_FIELDS, AccountStatus, User
+from memberships.models import Membership
+from memberships.summaries import csa_summaries_for, with_csa_representative
 from referrals.models import (
-    PointDirection,
     PointTransaction,
     RedemptionRequest,
     Referral,
+    ReferralAccount,
     Reward,
     RewardTranslation,
 )
 from referrals.serializers import (
+    ADMIN_USER_SORT_COLUMNS,
+    AdminPageQuerySerializer,
     AdminRedemptionQuerySerializer,
+    AdminUserDetailQuerySerializer,
     AdminUserQuerySerializer,
     LocalePageQuerySerializer,
     PageQuerySerializer,
@@ -36,6 +58,7 @@ from referrals.serializers import (
     RewardWriteSerializer,
 )
 from referrals.services import (
+    IdempotencyConflict,
     InvalidPointTransaction,
     RedemptionError,
     RedemptionTransitionConflict,
@@ -44,13 +67,14 @@ from referrals.services import (
     RewardNotFound,
     RewardReorderConflict,
     SelfReferral,
+    adjust_points,
     assign_referrer,
     complete_redemption,
-    create_point_transaction,
     create_redemption,
     ensure_referral_account,
     mark_redemption_contacted,
     point_balance,
+    point_balance_expression,
     reject_redemption,
     reorder_rewards,
 )
@@ -190,7 +214,7 @@ def admin_redemption_payload(item: RedemptionRequest, *, detail=False) -> dict:
             "id": str(item.user_id),
             "name": item.user.name,
             "email": item.user.email,
-            "phone": user_phone(item.user),
+            "phone": user_phone(item.user) or item.user.login_phone_number or "",
         },
     }
     if detail:
@@ -403,54 +427,70 @@ class SelfRedemptionViewSet(viewsets.ViewSet):
         )
 
 
-def balance_expression():
-    return Coalesce(
-        Sum(
-            Case(
-                When(
-                    point_transactions__direction=PointDirection.CREDIT,
-                    then=F("point_transactions__amount"),
-                ),
-                When(
-                    point_transactions__direction=PointDirection.DEBIT,
-                    then=-F("point_transactions__amount"),
-                ),
-                default=Value(0),
-                output_field=IntegerField(),
-            )
-        ),
-        0,
-    )
-
-
 def admin_user_csa_fields(user):
+    # Historical MemberProfile location only, never canonical assignment input.
     profile = getattr(user, "member_profile", None)
     return {
         "province_code": profile.province_code if profile else "",
         "ward_code": profile.ward_code if profile else "",
         "address": profile.address if profile else "",
-        "has_csa_customer": hasattr(user, "csa_customer"),
+        "has_csa_membership": user.has_csa_membership,
     }
 
 
-class AdminUserListView(APIView):
-    permission_classes = [IsWebsiteAdmin]
+class AdminUserListView(AdminAccountPasswordAPIView):
+    def post(self, request):
+        return create_admin_user(request)
 
     def get(self, request):
         query = AdminUserQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
         search = query.validated_data["search"].strip()
-        queryset = User.objects.select_related("member_profile", "csa_customer").annotate(
-            points_balance=balance_expression()
+        queryset = (
+            User.objects.select_related("member_profile")
+            .defer(*INTERNAL_TEXT_FIELDS)
+            .annotate(
+                points_balance=point_balance_expression(relation="point_transactions"),
+                has_csa_membership=Exists(Membership.objects.filter(user_id=OuterRef("pk"))),
+            )
+            .prefetch_related(
+                Prefetch(
+                    "emailaddress_set",
+                    queryset=EmailAddress.objects.filter(verified=True).only("user_id", "email"),
+                    to_attr="verified_addresses",
+                )
+            )
         )
         if search:
+            legacy_phone = (
+                Q(login_phone_number__isnull=True) | Q(login_phone_number="")
+            ) & phone_search(search, "member_profile__phone_number", legacy_presentation=True)
             queryset = queryset.filter(
                 Q(name__icontains=search)
                 | Q(email__icontains=search)
-                | Q(member_profile__phone_number__icontains=search)
+                | phone_search(search, "login_phone_number")
+                | legacy_phone
             )
-        queryset = queryset.order_by("-date_joined", "-id")
+        if account_status := query.validated_data["status"]:
+            queryset = queryset.filter(status=account_status)
+        if has_csa_membership := query.validated_data.get("has_csa_membership"):
+            queryset = queryset.filter(has_csa_membership=has_csa_membership == "true")
+        include_csa = query.validated_data["include_csa"] == "true"
+        as_of = timezone.localdate() if include_csa else None
+        if include_csa:
+            queryset = with_csa_representative(
+                queryset, as_of=as_of, csa_status=query.validated_data.get("csa_status")
+            )
+        queryset = queryset.order_by(
+            *sort_ordering(query.validated_data["sort"], ADMIN_USER_SORT_COLUMNS)
+        )
         items, meta = paginate(queryset, query.validated_data["page"], page_size=ADMIN_PAGE_SIZE)
+        items = list(items)
+        summaries = (
+            csa_summaries_for(items, as_of=as_of, locale=query.validated_data.get("locale", "vi"))
+            if include_csa
+            else {}
+        )
         return no_store(
             Response(
                 {
@@ -459,8 +499,15 @@ class AdminUserListView(APIView):
                             "id": str(user.pk),
                             "name": user.name,
                             "email": user.email,
-                            "phone": user_phone(user),
+                            "login_phone_number": user.login_phone_number,
+                            "email_verified": user.email_verified,
+                            "phone": user.login_phone_number or user_phone(user),
                             **admin_user_csa_fields(user),
+                            **(
+                                {"csa_summary": summaries.get(user.csa_membership_id)}
+                                if include_csa
+                                else {}
+                            ),
                             "status": user.status,
                             "date_joined": user.date_joined.isoformat(),
                             "points_balance": user.points_balance,
@@ -473,55 +520,88 @@ class AdminUserListView(APIView):
         )
 
 
-def admin_user_payload(user, invited_page: int = 1) -> tuple[dict, dict]:
+def admin_user_payload(user, *, actor, csa_summary) -> dict:
     account = ensure_referral_account(user)
     source = Referral.objects.select_related("referrer").filter(referee=user).first()
-    invited, invited_meta = paginate(
-        Referral.objects.filter(referrer=user).select_related("referee"),
-        invited_page,
-        page_size=ADMIN_PAGE_SIZE,
+    email_verified = user.email_verified
+    can_edit_details = can_edit_account_details(user, actor=actor)
+    shipping_address = (
+        getattr(user, "shipping_address", None)
+        if user.status not in {AccountStatus.DELETION_REQUESTED, AccountStatus.ANONYMIZED}
+        else None
     )
-    profile = getattr(user, "member_profile", None)
-    return (
-        {
-            "id": str(user.pk),
-            "name": user.name,
-            "email": user.email,
-            "phone": profile.phone_number if profile else "",
-            **admin_user_csa_fields(user),
-            "date_joined": user.date_joined.isoformat(),
-            "status": user.status,
-            "referral_code": account.code,
-            "referrer": safe_user(source.referrer) if source else None,
-            "source": "referred" if source else "organic",
-            "invited_count": invited_meta["total"],
-            "invited_users": [
-                {
-                    "id": str(item.referee_id),
-                    "name": item.referee.name,
-                    "email": item.referee.email,
-                    "status": item.referee.status,
-                    "referred_at": item.created_at.isoformat(),
-                }
-                for item in invited
-            ],
-            "points_balance": point_balance(user),
-        },
-        invited_meta,
-    )
+    return {
+        "id": str(user.pk),
+        "name": user.name,
+        "email": user.email,
+        "login_phone_number": user.login_phone_number,
+        "email_verified": email_verified,
+        "phone": user.login_phone_number or user_phone(user),
+        **admin_user_csa_fields(user),
+        "account_actions": admin_account_actions(user, actor=actor, email_verified=email_verified),
+        **{field: getattr(user, field) for field in INTERNAL_TEXT_FIELDS},
+        "can_edit_shipping_address": can_edit_details,
+        "can_edit_internal_texts": can_edit_details,
+        "shipping_address": admin_shipping_address_payload(shipping_address)
+        if shipping_address
+        else None,
+        "date_joined": user.date_joined.isoformat(),
+        "status": user.status,
+        "referral_code": account.code,
+        "referrer": safe_user(source.referrer) if source else None,
+        "source": "referred" if source else "organic",
+        "invited_count": Referral.objects.filter(referrer=user).count(),
+        "store_order_count": StoreOrder.objects.filter(buyer_user_id=user.pk).count(),
+        "csa_summary": csa_summary,
+        "points_balance": point_balance(user),
+    }
 
 
-class AdminUserDetailView(APIView):
-    permission_classes = [IsWebsiteAdmin]
-
+class AdminUserDetailView(AdminAccountAPIView):
     def get(self, request, user_id):
-        query = PageQuerySerializer(data={"page": request.query_params.get("invited_page", 1)})
+        query = AdminUserDetailQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
+        as_of = timezone.localdate()
         user = get_object_or_404(
-            User.objects.select_related("member_profile", "csa_customer"), pk=user_id
+            with_csa_representative(
+                User.objects.select_related("member_profile", "shipping_address").annotate(
+                    has_csa_membership=Exists(Membership.objects.filter(user_id=OuterRef("pk")))
+                ),
+                as_of=as_of,
+            ),
+            pk=user_id,
         )
-        data, invited_meta = admin_user_payload(user, query.validated_data["page"])
-        return no_store(Response({"data": data, "meta": {"invited": invited_meta}}))
+        summaries = csa_summaries_for([user], as_of=as_of, locale=query.validated_data["locale"])
+        data = admin_user_payload(
+            user, actor=request.user, csa_summary=summaries.get(user.csa_membership_id)
+        )
+        return no_store(Response({"data": data}))
+
+
+class AdminInvitedUsersView(AdminAccountAPIView):
+    def get(self, request, user_id):
+        query = AdminPageQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        user = get_object_or_404(User.objects.only("id"), pk=user_id)
+        rows = Referral.objects.filter(referrer_id=user.pk).select_related("referee")
+        items, meta = paginate(rows, query.validated_data["page"], page_size=ADMIN_PAGE_SIZE)
+        return no_store(
+            Response(
+                {
+                    "data": [
+                        {
+                            "id": str(item.referee_id),
+                            "name": item.referee.name,
+                            "email": item.referee.email,
+                            "status": item.referee.status,
+                            "referred_at": item.created_at.isoformat(),
+                        }
+                        for item in items
+                    ],
+                    "meta": meta,
+                }
+            )
+        )
 
 
 class AdminPointHistoryView(APIView):
@@ -543,45 +623,82 @@ class AdminPointHistoryView(APIView):
                         }
                         for item in items
                     ],
-                    "meta": {**meta, "balance": point_balance(user)},
+                    "meta": {
+                        **meta,
+                        "balance": point_balance(user),
+                        "can_adjust_points": not is_protected_account_target(
+                            user, actor=request.user
+                        ),
+                    },
                 }
             )
         )
 
+    @transaction.atomic
     def post(self, request, user_id):
-        user = get_object_or_404(User, pk=user_id)
+        get_object_or_404(User.objects.only("id"), pk=user_id)
         serializer = PointTransactionWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+
+        # Ledger writers take the ReferralAccount before inserts check the User FKs.
+        # Locking the target User first can deadlock with redemptions or store rewards.
+        get_object_or_404(ReferralAccount.objects.select_for_update(), user_id=user_id)
         try:
-            item, balance = create_point_transaction(
+            actor, user = lock_admin_accounts(
+                actor=request.user, user_id=user_id, shared_actor=True
+            )
+        except User.DoesNotExist as error:
+            raise Http404 from error
+        if is_protected_account_target(user, actor=actor):
+            return no_store(
+                Response(
+                    {"errors": [{"code": "account_target_protected"}]},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            )
+        try:
+            item, balance, created = adjust_points(
                 user=user,
-                actor=request.user,
+                actor=actor,
                 direction=data["direction"],
                 amount=data["amount"],
                 message=data["message"],
                 related_referral=data.get("related_referral_id"),
+                idempotency_key=data.get("idempotency_key"),
+            )
+        except IdempotencyConflict as error:
+            return no_store(
+                Response({"errors": [{"code": error.code}]}, status=status.HTTP_409_CONFLICT)
             )
         except InvalidPointTransaction as error:
             return no_store(
                 Response(
-                    {"errors": [{"code": "invalid_point_transaction", "detail": str(error)}]},
+                    {"errors": [{"code": error.code, "detail": str(error)}]},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             )
-        return no_store(
-            Response(
-                {
-                    "data": {
-                        "transaction": {
-                            **transaction_payload(item),
-                            "actor": safe_user(item.actor) if item.actor else None,
-                        },
-                        "balance": balance,
-                    }
+        payload = {
+            "data": {
+                "transaction": {
+                    **transaction_payload(item),
+                    "actor": safe_user(item.actor) if item.actor else None,
                 },
-                status=status.HTTP_201_CREATED,
-            )
+                "balance": balance,
+            }
+        }
+        if item.manual_idempotency_key is not None:
+            payload["meta"] = {
+                "idempotent_replay": not created,
+                "action_receipt": {
+                    "action": "adjust_points",
+                    "user_id": str(item.user_id),
+                    "transaction_id": str(item.pk),
+                    "idempotency_key": str(item.manual_idempotency_key),
+                },
+            }
+        return no_store(
+            Response(payload, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
         )
 
 
@@ -713,9 +830,13 @@ class AdminRedemptionViewSet(viewsets.ViewSet):
         queryset = redemption_queryset()
         search = data["search"].strip()
         if search:
+            profile_phone = phone_search(
+                search, "user__member_profile__phone_number", legacy_presentation=True
+            )
             queryset = queryset.filter(
                 Q(user__email__icontains=search)
-                | Q(user__member_profile__phone_number__icontains=search)
+                | phone_search(search, "user__login_phone_number")
+                | profile_phone
             )
         if data["status"]:
             queryset = queryset.filter(status=data["status"])

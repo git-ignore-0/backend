@@ -429,3 +429,35 @@ class ContentAuditLog(models.Model):
 
     def __str__(self):
         return f"{self.action} · {self.entity_type}:{self.entity_id}"
+
+
+class AdminCreationReceipt(models.Model):
+    class Action(models.TextChoices):
+        PRODUCT = "create_product"
+        CSA_CONFIGURATION = "create_csa_configuration"
+        FARM_STOCK_BATCHES = "create_farm_stock_batches"
+        FARM_PRODUCT_LINKS = "link_farm_products"
+        FARM_PRODUCT_READD = "readd_farm_product"
+        REMOVE_FARM_PRODUCTS = "remove_farm_products"
+        STORE_ORDER = "create_store_order"
+
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    action = models.CharField(max_length=32, choices=Action)
+    key = models.UUIDField(editable=False)
+    request_fingerprint = models.CharField(max_length=64, editable=False)
+    # Retain the original resource identity when the application record is deleted.
+    resource_id = models.UUIDField(null=True, editable=False)
+    # Farm bulk operations retain the Farm identity and committed item count.
+    created_count = models.PositiveIntegerField(null=True, editable=False)
+    # Re-add retains its Farm and Product scope even if the source is later deleted.
+    resource_scope = models.JSONField(null=True, editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["actor", "action", "key"], name="content_creation_actor_action_key"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.action}:{self.resource_id}"

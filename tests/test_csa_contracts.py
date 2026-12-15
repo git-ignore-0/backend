@@ -10,6 +10,7 @@ from django.db import close_old_connections, connection
 from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 
+from config.phones import normalize_vietnam_phone
 from identity.models import AccountStatus, User
 from memberships.contracts import (
     CSAContractConflict,
@@ -25,7 +26,6 @@ from memberships.models import (
     CSAContractSource,
     CSAContractStatus,
     CSAContractTermsAcceptanceMethod,
-    CSACustomer,
     CSAPurchaseRequest,
     CSAPurchaseRequestStatus,
     CSATermsClause,
@@ -35,10 +35,9 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     MembershipStatus,
-    QuotaPolicy,
 )
-from memberships.phones import normalize_vietnam_phone
 from memberships.terms import publish_csa_terms
+from tests.csa_helpers import create_csa_user
 
 
 @pytest.fixture
@@ -56,7 +55,6 @@ def package_and_option():
     package = MembershipPackage.objects.create(
         name="Gói CSA hợp đồng",
         description="Rau theo mùa",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     option = MembershipPackagePriceOption.objects.create(
         package=package,
@@ -68,7 +66,7 @@ def package_and_option():
 
 def create_membership(package, option, *, phone="0912345678", reference=None):
     reference = reference or f"ORDER-{uuid.uuid4()}"
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         name="Nguyễn Văn An",
         phone_e164=normalize_vietnam_phone(phone),
         province_code="66",
@@ -76,7 +74,7 @@ def create_membership(package, option, *, phone="0912345678", reference=None):
         address="123 Đường Vườn Rau",
     )
     return Membership.objects.create(
-        customer=customer,
+        user=customer,
         package=package,
         price_option=option,
         package_name_snapshot="Gói CSA hợp đồng",
@@ -84,7 +82,6 @@ def create_membership(package, option, *, phone="0912345678", reference=None):
         monthly_price_vnd_snapshot=500_000,
         total_price_vnd_snapshot=1_500_000,
         duration_months_snapshot=3,
-        quota_policy_snapshot=QuotaPolicy.ROLLOVER,
         farmbrite_order_reference=reference,
         farmbrite_order_reference_key=reference.lower(),
         start_date=date(2026, 10, 1),
@@ -99,15 +96,15 @@ def snapshot_for(
     *,
     acceptance_method=CSAContractTermsAcceptanceMethod.IN_STORE,
 ):
-    customer = membership.customer
+    customer = membership.user
     return CSAContractSnapshot(
         member_name=customer.name,
-        phone_e164=customer.phone_e164,
+        phone_e164=customer.login_phone_number,
         email=None,
         zalo_whatsapp=None,
-        province_code=customer.province_code,
-        ward_code=customer.ward_code,
-        address=customer.address,
+        province_code=customer.shipping_address.province_code,
+        ward_code=customer.shipping_address.ward_code,
+        address=customer.shipping_address.address,
         package_name=membership.package_name_snapshot,
         price_option_name="3 months",
         duration_months=membership.duration_months_snapshot,
@@ -132,11 +129,12 @@ def snapshot_for(
 
 def approved_purchase_for(membership):
     request = CSAPurchaseRequest.objects.create(
-        phone_e164=membership.customer.phone_e164,
-        name_snapshot=membership.customer.name,
-        province_code_snapshot=membership.customer.province_code,
-        ward_code_snapshot=membership.customer.ward_code,
-        address_snapshot=membership.customer.address,
+        user=membership.user,
+        phone_e164=membership.user.login_phone_number,
+        name_snapshot=membership.user.name,
+        province_code_snapshot=membership.user.shipping_address.province_code,
+        ward_code_snapshot=membership.user.shipping_address.ward_code,
+        address_snapshot=membership.user.shipping_address.address,
         package=membership.package,
         price_option=membership.price_option,
         package_name_snapshot=membership.package_name_snapshot,
@@ -151,7 +149,6 @@ def approved_purchase_for(membership):
         transfer_content=f"CSA-{uuid.uuid4().hex[:12].upper()}",
         payment_config_version=1,
         status=CSAPurchaseRequestStatus.APPROVED,
-        customer=membership.customer,
         membership=membership,
     )
     return request
@@ -173,7 +170,7 @@ def test_online_contract_uses_purchase_request_code(package_and_option):
     assert isinstance(contract.pk, uuid.UUID)
     assert contract.reference_code == purchase.request_code
     assert contract.source == CSAContractSource.ONLINE
-    assert contract.membership.customer == membership.customer
+    assert contract.membership.user == membership.user
     assert contract.purchase_request == purchase
 
 
@@ -260,8 +257,7 @@ def test_purchase_request_cannot_have_two_contracts(package_and_option):
     second_membership = create_membership(*package_and_option, phone="0987654321")
 
     purchase.membership = second_membership
-    purchase.customer = second_membership.customer
-    purchase.save(update_fields=["membership", "customer", "updated_at"])
+    purchase.save(update_fields=["membership", "updated_at"])
     with pytest.raises(CSAContractConflict):
         create_online_contract(
             membership_id=second_membership.pk,
@@ -328,7 +324,8 @@ def test_manual_contract_uses_the_current_published_terms(package_and_option, ac
     )
 
     snapshot = build_manual_contract_snapshot(
-        customer=membership.customer,
+        user=membership.user,
+        shipping_address=membership.user.shipping_address,
         membership=membership,
         payment_settings=payment_settings,
     )
@@ -361,9 +358,10 @@ def test_contract_snapshot_is_unchanged_after_live_data_changes(package_and_opti
     package.save(update_fields=["name", "updated_at"])
     option.monthly_price_vnd = 900_000
     option.save(update_fields=["monthly_price_vnd", "updated_at"])
-    membership.customer.name = "Tên khách mới"
-    membership.customer.address = "Địa chỉ mới"
-    membership.customer.save(update_fields=["name", "address", "updated_at"])
+    membership.user.name = "Tên khách mới"
+    membership.user.shipping_address.address = "Địa chỉ mới"
+    membership.user.save(update_fields=["name", "updated_at"])
+    membership.user.shipping_address.save(update_fields=["address", "updated_at"])
     MembershipPaymentSettings.objects.filter(pk="default").update(account_number="987654321")
     contract.refresh_from_db()
 
@@ -541,20 +539,18 @@ def test_concurrent_contract_creation_maps_duplicate_to_domain_error(package_and
 
 
 @pytest.mark.django_db(transaction=True)
-def test_contract_migration_does_not_backfill_legacy_memberships():
+def test_contract_migration_does_not_backfill_legacy_memberships(empty_user_csa_schema_reverse):
     migrate_from = ("memberships", "0013_csapurchaserequest_guest_token_hash")
     migrate_to = ("memberships", "0014_csacontract")
-    migrate_latest = (
-        "memberships",
-        "0018_remove_csapurchaserequest_memberships_csa_purchase_status_valid_and_more",
-    )
     executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
     try:
         executor.migrate([migrate_from])
-        old = executor.loader.project_state([migrate_from]).apps
+        old = MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
         Package = old.get_model("memberships", "MembershipPackage")
         PriceOption = old.get_model("memberships", "MembershipPackagePriceOption")
         Customer = old.get_model("memberships", "CSACustomer")
+        LegacyUser = old.get_model("identity", "User")
         LegacyMembership = old.get_model("memberships", "Membership")
         package = Package.objects.create(name="Legacy package", quota_policy="expire")
         option = PriceOption.objects.create(
@@ -564,6 +560,9 @@ def test_contract_migration_does_not_backfill_legacy_memberships():
             active_duration_key=3,
         )
         customer = Customer.objects.create(
+            user=LegacyUser.objects.create(
+                name="Legacy member", status="active", is_active=True, password="!"
+            ),
             name="Legacy member",
             phone_e164="+84912345678",
             province_code="66",
@@ -589,8 +588,43 @@ def test_contract_migration_does_not_backfill_legacy_memberships():
 
         executor = MigrationExecutor(connection)
         executor.migrate([migrate_to])
-        migrated = executor.loader.project_state([migrate_to]).apps
+        migrated = (
+            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
+        )
         assert migrated.get_model("memberships", "Membership").objects.count() == 1
         assert migrated.get_model("memberships", "CSAContract").objects.count() == 0
     finally:
-        MigrationExecutor(connection).migrate([migrate_latest])
+        MigrationExecutor(connection).migrate(latest)
+
+
+@pytest.mark.django_db
+def test_phone_only_customer_contract_keeps_missing_email_out_of_pdf(package_and_option):
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    from memberships.contract_pdfs import render_contract_pdf
+
+    membership = create_membership(*package_and_option)
+    customer = membership.user
+    snapshot = build_manual_contract_snapshot(
+        user=customer,
+        shipping_address=customer.shipping_address,
+        membership=membership,
+        payment_settings=MembershipPaymentSettings(
+            bank_bin="970436",
+            bank_name="Vietcombank",
+            account_number="123456789",
+            account_name="NFV",
+        ),
+    )
+    contract = create_manual_contract(membership_id=membership.pk, snapshot=snapshot)
+
+    assert snapshot.email is None and contract.email_snapshot is None
+    assert contract.phone_e164_snapshot == customer.login_phone_number
+    for locale in ("vi", "en"):
+        pdf = PdfReader(BytesIO(render_contract_pdf(contract, locale, pdf_version=1)))
+        content = "\n".join(page.extract_text() for page in pdf.pages)
+        assert "None" not in content
+        assert "Email" in content
+        assert "Nguyễn Văn An" in content

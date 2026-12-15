@@ -16,8 +16,14 @@ msgstr "Chọn ngôn ngữ"
 msgid "Full name"
 msgstr "Họ và tên"
 
+msgid "Your full name"
+msgstr "Họ và tên của bạn"
+
 msgid "Referral code"
 msgstr "Mã giới thiệu"
+
+msgid "Enter referral code"
+msgstr "Nhập mã giới thiệu"
 
 msgid "Enter a valid referral code."
 msgstr "Hãy nhập mã giới thiệu hợp lệ."
@@ -79,11 +85,26 @@ msgstr "Thông tin này được dùng chung trên các dịch vụ của Natura
 msgid "Save changes"
 msgstr "Lưu thay đổi"
 
+msgid "Personal profile"
+msgstr "Hồ sơ cá nhân"
+
+msgid "Sign-in and security"
+msgstr "Đăng nhập và bảo mật"
+
+msgid "Add phone number"
+msgstr "Thêm số điện thoại"
+
+msgid "Add recovery email"
+msgstr "Thêm email khôi phục"
+
 msgid "Account security"
 msgstr "Bảo mật tài khoản"
 
-msgid "Profile updated."
-msgstr "Đã cập nhật thông tin."
+msgid "Changes saved"
+msgstr "Đã lưu thay đổi"
+
+msgid "Close notification"
+msgstr "Đóng thông báo"
 
 msgid "Remember me"
 msgstr "Ghi nhớ đăng nhập"
@@ -203,6 +224,16 @@ msgid "Password"
 msgstr "Mật khẩu"
 
 msgid "Password (again)"
+msgstr "Nhập lại mật khẩu"
+
+msgid "Enter your password"
+msgstr "Nhập mật khẩu"
+
+#, python-format
+msgid "At least %(length)d characters"
+msgstr "Tối thiểu %(length)d ký tự"
+
+msgid "Re-enter your password"
 msgstr "Nhập lại mật khẩu"
 
 msgid "Remember Me"
@@ -331,9 +362,6 @@ msgstr "Xác minh email"
 msgid "Confirm that <strong>%(email)s</strong> is your email address."
 msgstr "Xác nhận <strong>%(email)s</strong> là địa chỉ email của bạn."
 
-msgid "Verify and activate"
-msgstr "Xác minh và kích hoạt"
-
 msgid "This verification link is invalid or has expired."
 msgstr "Liên kết xác minh không hợp lệ hoặc đã hết hạn."
 
@@ -343,8 +371,8 @@ msgstr "Kiểm tra email của bạn"
 msgid "One more step"
 msgstr "Còn một bước"
 
-msgid "We sent you a verification link. Open it to activate your account."
-msgstr "Chúng tôi đã gửi liên kết xác minh. Hãy mở liên kết đó để kích hoạt tài khoản."
+msgid "We sent you a verification link. Open it to verify your email."
+msgstr "Chúng tôi đã gửi liên kết xác minh. Hãy mở liên kết đó để xác minh email."
 
 msgid "If you do not see the email, check your spam folder or request a new verification email."
 msgstr "Nếu không thấy email, hãy kiểm tra thư mục Spam hoặc yêu cầu gửi lại email xác minh."
@@ -438,6 +466,15 @@ msgstr "Dùng một tài khoản cho website và diễn đàn Natural Farming Vi
 msgid "Forgot password?"
 msgstr "Quên mật khẩu?"
 
+msgid "Add and verify your email address so you can recover your password when needed."
+msgstr "Hãy bổ sung và xác minh email để có thể khôi phục mật khẩu khi cần."
+
+msgid "Verify your email address so you can recover your password when needed."
+msgstr "Hãy xác minh email để có thể khôi phục mật khẩu khi cần."
+
+msgid "If you have forgotten your password, please contact an administrator for help."
+msgstr "Nếu bạn đã quên mật khẩu, vui lòng liên hệ quản trị viên để được hỗ trợ."
+
 msgid "Create account"
 msgstr "Tạo tài khoản"
 
@@ -452,6 +489,9 @@ msgstr "Đặt lại mật khẩu"
 
 msgid "Enter your email and we will send you a password reset link."
 msgstr "Nhập email và chúng tôi sẽ gửi cho bạn liên kết đặt lại mật khẩu."
+
+msgid "We will send a password reset link to your email address."
+msgstr "Chúng tôi sẽ gửi liên kết đặt lại mật khẩu đến email của bạn."
 
 msgid "Send reset link"
 msgstr "Gửi liên kết"
@@ -533,6 +573,9 @@ msgstr "Không thể cấp quyền"
 msgid "The authorization request is invalid or has expired. Please return to the application and try again."
 msgstr "Yêu cầu cấp quyền không hợp lệ hoặc đã hết hạn. Vui lòng quay lại ứng dụng và thử lại."
 
+msgid "The authorization request is invalid or has expired."
+msgstr "Yêu cầu cấp quyền không hợp lệ hoặc đã hết hạn."
+
 msgid "Read your stable identity and public profile"
 msgstr "Đọc mã định danh ổn định và hồ sơ công khai của bạn"
 
@@ -554,11 +597,11 @@ msgstr "Xác minh địa chỉ email của bạn"
 msgid "You created a shared account for the Natural Farming Vietnam website and forum."
 msgstr "Bạn đã tạo tài khoản dùng chung cho website và diễn đàn Natural Farming Vietnam."
 
-msgid "Enter this verification code in the browser to activate your account:"
-msgstr "Nhập mã xác minh này vào trình duyệt để kích hoạt tài khoản:"
+msgid "Enter this verification code in the browser to verify your email:"
+msgstr "Nhập mã xác minh này vào trình duyệt để xác minh email:"
 
-msgid "Open the link below to verify your email and activate your account:"
-msgstr "Mở liên kết bên dưới để xác minh email và kích hoạt tài khoản:"
+msgid "Open the link below to verify your email:"
+msgstr "Mở liên kết bên dưới để xác minh email:"
 
 msgid "If you did not create this account, you can safely ignore this email."
 msgstr "Nếu bạn không tạo tài khoản này, bạn có thể bỏ qua email này."
@@ -581,6 +624,9 @@ msgstr "Quay lại website"
 msgid "Back to account"
 msgstr "Quay lại tài khoản"
 
+msgid "Back to application"
+msgstr "Quay lại ứng dụng"
+
 msgid "Request another reset link"
 msgstr "Yêu cầu liên kết đặt lại khác"
 
@@ -589,3 +635,119 @@ msgstr "Mật khẩu mới đã sẵn sàng. Hãy đăng nhập lại để ti�
 
 msgid "Current Password"
 msgstr "Mật khẩu hiện tại"
+
+msgid "Phone number or email"
+msgstr "Số điện thoại hoặc email"
+
+msgid "Enter your phone number or email"
+msgstr "Nhập số điện thoại hoặc email"
+
+msgid "Login phone number"
+msgstr "Số điện thoại đăng nhập"
+
+msgid "This phone number is already in use."
+msgstr "Số điện thoại này đã được sử dụng."
+
+msgid "Enter a valid Vietnamese phone number."
+msgstr "Hãy nhập số điện thoại Việt Nam hợp lệ."
+
+msgid ""
+"Account details changed or are already in use. Check your details and try "
+"again."
+msgstr ""
+"Thông tin tài khoản đã thay đổi hoặc đã được sử dụng. Hãy kiểm tra và thử "
+"lại."
+
+msgid "Current password"
+msgstr "Mật khẩu hiện tại"
+
+msgid "Account identifier added."
+msgstr "Đã bổ sung thông tin đăng nhập."
+
+msgid "This identifier is already in use. Reload and try again."
+msgstr "Thông tin đăng nhập này đã được sử dụng. Hãy tải lại và thử lại."
+
+msgid "Email records are inconsistent. Contact an administrator."
+msgstr "Dữ liệu email không nhất quán. Hãy liên hệ quản trị viên."
+
+msgid "This account is unavailable."
+msgstr "Tài khoản hiện không thể sử dụng."
+
+msgid "This identifier is already set and cannot be changed here."
+msgstr "Thông tin đăng nhập này đã có và không thể thay đổi tại đây."
+
+msgid "The current password is incorrect."
+msgstr "Mật khẩu hiện tại không đúng."
+
+msgid "This identifier is already in use."
+msgstr "Thông tin đăng nhập này đã được sử dụng."
+
+msgid "Complete your account"
+msgstr "Hoàn tất tài khoản"
+
+msgid ""
+"Your account is active. Email verification is optional for Core access and "
+"required for email recovery and the forum."
+msgstr ""
+"Tài khoản đang hoạt động. Email đã xác minh không bắt buộc để dùng Core, "
+"nhưng cần cho khôi phục mật khẩu qua email và diễn đàn."
+
+msgid "No email address"
+msgstr "Chưa có email"
+
+msgid "No login phone number"
+msgstr "Chưa có số điện thoại đăng nhập"
+
+msgid "Not verified"
+msgstr "Chưa xác minh"
+
+msgid "Resend verification email"
+msgstr "Gửi lại email xác minh"
+
+msgid ""
+"If you do not have a verified email address, contact an administrator for "
+"help."
+msgstr ""
+"Nếu chưa có email đã xác minh, hãy liên hệ quản trị viên để được hỗ trợ."
+
+msgid "Your account has been created. You are now signed in."
+msgstr "Tài khoản đã được tạo. Bạn đã đăng nhập."
+
+msgid "You can sign in to continue."
+msgstr "Bạn có thể đăng nhập để tiếp tục."
+
+msgid "If you provided an email address, check your inbox for a verification link."
+msgstr "Nếu bạn đã nhập email, hãy kiểm tra hộp thư để tìm liên kết xác minh."
+
+msgid "We could not send the verification email. Try sending it again later."
+msgstr "Không gửi được email xác minh. Vui lòng thử gửi lại sau."
+
+msgid "Email (optional)"
+msgstr "Email (không bắt buộc)"
+
+msgid "Contact phone number"
+msgstr "Số điện thoại liên hệ"
+
+msgid "Profile"
+msgstr "Hồ sơ"
+
+msgid "Change"
+msgstr "Thay đổi"
+
+msgid "Sign-in session"
+msgstr "Phiên đăng nhập"
+
+msgid "Decline"
+msgstr "Từ chối"
+
+msgid "Don't have an account?"
+msgstr "Chưa có tài khoản?"
+
+msgid "Application"
+msgstr "Ứng dụng"
+
+msgid "Send verification link"
+msgstr "Gửi link xác minh"
+
+msgid "Check your inbox and open the verification link."
+msgstr "Kiểm tra hộp thư và mở link xác minh."

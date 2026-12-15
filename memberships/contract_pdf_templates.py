@@ -12,6 +12,8 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import Flowable, Paragraph, Spacer, Table, TableStyle
 
+from memberships.contract_provider import NFV_PROVIDER_V2
+
 _LABELS = {
     "vi": {
         "title": "Natural Farming Vietnam — Phiếu Đăng Ký & Thỏa Thuận CSA",
@@ -42,7 +44,7 @@ _LABELS = {
         "quota_item": "Nhóm sản phẩm",
         "quota_amount": "Hạn mức",
         "quota_unit": "Đơn vị",
-        "quota_rollover": "Hạn mức chưa sử dụng được cộng dồn theo chính sách gói.",
+        "quota_rollover": "Hạn mức chưa sử dụng được cộng dồn sang các kỳ sau trong thời hạn gói.",
         "quota_expire": "Hạn mức không sử dụng trong kỳ sẽ hết hiệu lực.",
         "quota_unknown": "Định mức sản phẩm được áp dụng theo snapshot của gói đã chọn.",
         "months": "tháng",
@@ -128,7 +130,7 @@ _LABELS = {
         "quota_item": "Product group",
         "quota_amount": "Quota",
         "quota_unit": "Unit",
-        "quota_rollover": "Quota may roll over according to the selected plan policy.",
+        "quota_rollover": "Unused quota rolls over to later periods within the package term.",
         "quota_expire": "Unused quota expires at the end of each period.",
         "quota_unknown": "Product quota follows the snapshot of the selected plan.",
         "months": "months",
@@ -316,7 +318,8 @@ def _quota_story(quota, labels, locale, styles):
                 styles,
             ),
         ]
-    policy = quota.get("policy") if isinstance(quota, dict) else None
+    # Contracts signed before the policy was dropped still carry one; later ones always roll over.
+    policy = (quota.get("policy") if isinstance(quota, dict) else None) or "rollover"
     return [
         Paragraph(escape(labels["quota"]), styles["subsection"]),
         Paragraph(escape(labels.get(f"quota_{policy}", labels["quota_unknown"])), styles["body"]),
@@ -537,6 +540,10 @@ def _confirmation_table(contract, provider, labels, styles):
 
 
 def build_contract_story(*, contract, locale, provider, payment, terms, styles, version=None, **_):
+    member_phone = contract.phone_e164_snapshot
+    # V2 fixes the presentation of the canonical +84 snapshot for future rerenders.
+    if contract.provider_version == NFV_PROVIDER_V2 and member_phone.startswith("+84"):
+        member_phone = f"0{member_phone[3:]}"
     labels = _LABELS[locale]
     status_label = labels["revoked"] if contract.status == "revoked" else labels["active"]
     story = [
@@ -590,7 +597,7 @@ def build_contract_story(*, contract, locale, provider, payment, terms, styles, 
             *_plain_rows(
                 [
                     (labels["member"], contract.member_name_snapshot),
-                    (labels["phone"], contract.phone_e164_snapshot),
+                    (labels["phone"], member_phone),
                     (labels["email"], contract.email_snapshot),
                     (labels["zalo"], contract.zalo_whatsapp_snapshot),
                     (labels["address"], contract.address_snapshot),

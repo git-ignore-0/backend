@@ -150,11 +150,9 @@ def build_contract_version_snapshot(*, contract, reason, actor) -> dict:
 def issue_contract_version(*, contract_id, reason, actor, storage=None):
     """Publish both locales atomically in DB and return keys for outer rollback compensation."""
 
-    contract = (
-        CSAContract.objects.select_for_update()
-        .select_related("purchase_request")
-        .get(pk=contract_id)
-    )
+    # Lock the base row only; a nullable purchase join would acquire earlier
+    # Request locks after Membership/Contract and invert payment approval order.
+    contract = CSAContract.objects.select_for_update().get(pk=contract_id)
     if contract.current_version_id:
         number = contract.current_version.version_number + 1
     elif reason == CSAContractVersionReason.ISSUED and contract.pdf_generated_at is None:

@@ -4,9 +4,12 @@ from datetime import datetime, time
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Sum, Value
+from django.db.models.fields.json import KT
+from django.db.models.functions import Replace
 from django.utils import timezone
 
+from identity.locks import lock_user_for_shared_read
 from identity.models import AuditLog
 from memberships.coupons import CouponError, calculate_coupon_discount, normalize_coupon_code
 from memberships.models import (
@@ -19,6 +22,24 @@ from memberships.models import (
     MembershipStatus,
 )
 from memberships.pricing import parse_whole_vnd
+
+PAYMENT_CONFIRMED_ACTION = "csa_payment.confirmed"
+
+
+def has_unmatched_payment_confirmation(*, start, end):
+    """An audit event can reveal a missing installment, never date or price it."""
+    # The audit JSON contains canonical UUIDs. Both supported databases store
+    # UUIDField keys as 32 hex digits. Keep the indexed payment key untouched.
+    events = AuditLog.objects.filter(
+        action=PAYMENT_CONFIRMED_ACTION, created_at__gte=start, created_at__lt=end
+    ).alias(payment_key=Replace(KT("context__payment_id"), Value("-"), Value("")))
+    confirmed = CSAPurchasePayment.objects.filter(
+        pk=OuterRef("payment_key"),
+        status=CSAPurchasePaymentStatus.CONFIRMED,
+        confirmed_at__isnull=False,
+        amount_paid__isnull=False,
+    )
+    return events.filter(~Exists(confirmed)).exists()
 
 
 class CSAPaymentError(ValueError):
@@ -336,7 +357,7 @@ def confirm_locked_csa_payment(*, payment, amount_paid, actor, note="") -> CSAPu
     payment.save()
     AuditLog.objects.create(
         user=actor,
-        action="csa_payment.confirmed",
+        action=PAYMENT_CONFIRMED_ACTION,
         context={
             "payment_id": str(payment.pk),
             "request_id": str(payment.purchase_request_id) if payment.purchase_request_id else None,
@@ -358,6 +379,8 @@ def confirm_csa_payment(*, request_id, installment_sequence, amount_paid, actor,
     documents = None
     try:
         with transaction.atomic():
+            if actor is not None:
+                lock_user_for_shared_read(actor.pk)
             try:
                 item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
             except CSAPurchaseRequest.DoesNotExist as error:
@@ -414,6 +437,8 @@ def reject_csa_payment(*, request_id, installment_sequence, reason, actor):
     reason = str(reason or "").strip()
     if not reason:
         raise CSAPaymentStateConflict("Payment rejection reason is required")
+    if actor is not None:
+        lock_user_for_shared_read(actor.pk)
     try:
         item = CSAPurchaseRequest.objects.select_for_update().get(pk=request_id)
     except CSAPurchaseRequest.DoesNotExist as error:

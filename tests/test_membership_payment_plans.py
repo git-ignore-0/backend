@@ -11,17 +11,17 @@ from memberships.models import (
     MembershipPaymentPlan,
     MembershipPaymentPlanInstallment,
     MembershipPaymentType,
-    QuotaPolicy,
 )
 from memberships.payment_plans import (
     PaymentPlanValidationError,
     validate_payment_plan_configuration,
 )
+from tests.db_assertions import rejected_by_check
 
 
 @pytest.fixture
 def price_option():
-    package = MembershipPackage.objects.create(name="CSA", quota_policy=QuotaPolicy.EXPIRE)
+    package = MembershipPackage.objects.create(name="CSA")
     return MembershipPackagePriceOption.objects.create(
         package=package, duration_months=3, monthly_price_vnd=1_000_000
     )
@@ -199,9 +199,15 @@ def test_database_constraints_allow_historical_plan_duplicates(price_option):
     duplicate_type.name = "Another full payment"
     duplicate_type.save()
     assert MembershipPaymentPlan.objects.filter(price_option=price_option).count() == 4
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        MembershipPaymentPlan.objects.filter(price_option=price_option).order_by("pk"),
+        "membership_plan_total_positive",
+    ):
         make_plan(price_option, total=0).save()
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        MembershipPaymentPlan.objects.filter(price_option=price_option).order_by("pk"),
+        "membership_plan_type_count_valid",
+    ):
         make_plan(price_option, count=2).save()
     first = MembershipPaymentPlanInstallment.objects.create(
         payment_plan=full, sequence=1, amount=Decimal("3000000"), cycle_count=3
@@ -211,11 +217,15 @@ def test_database_constraints_allow_historical_plan_duplicates(price_option):
         MembershipPaymentPlanInstallment.objects.create(
             payment_plan=full, sequence=1, amount=Decimal("1"), cycle_count=1
         )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        full.installments.filter(sequence=2), "membership_plan_installment_amount_positive"
+    ):
         MembershipPaymentPlanInstallment.objects.create(
             payment_plan=full, sequence=2, amount=Decimal("0"), cycle_count=1
         )
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_by_check(
+        full.installments.filter(sequence=2), "membership_plan_cycle_count_positive"
+    ):
         MembershipPaymentPlanInstallment.objects.create(
             payment_plan=full, sequence=2, amount=Decimal("1"), cycle_count=0
         )

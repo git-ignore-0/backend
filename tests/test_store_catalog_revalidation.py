@@ -1,5 +1,6 @@
 from decimal import Decimal
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import Group
@@ -11,9 +12,10 @@ from commerce.services import schedule_store_revalidation, update_category, upda
 from content.models import MediaAsset, TrackerFarm
 from content.services import update_tracker_farm
 from farms.models import Farm, FarmProduct
-from farms.services import update_farm, update_farm_product
+from farms.services import update_farm
 from memberships.models import Product as MembershipProduct
 from memberships.models import ProductTranslation as MembershipProductTranslation
+from tests.farm_source_helpers import readd_source, remove_source
 
 
 def category_with_product(*, slug="vegetables", product_slug="tomato", quota_group=None):
@@ -42,7 +44,7 @@ def category_with_product(*, slug="vegetables", product_slug="tomato", quota_gro
         retail_price_vnd=40_000,
         csa_quota_cost=1 if quota_group else 0,
         primary_image=image,
-        is_active=True,
+        status="active",
         is_published=True,
     )
     ProductTranslation.objects.bulk_create(
@@ -135,8 +137,8 @@ def test_category_update_revalidates_all_details_without_loading_every_product_s
                 unit_label_vi="kg",
                 unit_label_en="kg",
                 retail_price_vnd=40_000,
+                status="discontinued",
                 is_active=False,
-                is_published=False,
             )
             for index in range(24)
         ]
@@ -195,7 +197,7 @@ def test_legacy_tracker_update_revalidates_linked_store_products(
 
 
 @pytest.mark.django_db
-def test_farm_presentation_and_offer_status_revalidate_only_linked_product(
+def test_farm_presentation_and_source_lifecycle_revalidate_only_linked_product(
     active_user, django_capture_on_commit_callbacks
 ):
     _category, product = category_with_product()
@@ -206,7 +208,7 @@ def test_farm_presentation_and_offer_status_revalidate_only_linked_product(
         location_en="Da Lat",
         is_active=True,
     )
-    FarmProduct.objects.create(farm=farm, product=product, is_active=True)
+    source = FarmProduct.objects.create(farm=farm, product=product)
 
     with patch("commerce.services.request_frontend_revalidation") as request_revalidation:
         with django_capture_on_commit_callbacks(execute=True):
@@ -223,11 +225,27 @@ def test_farm_presentation_and_offer_status_revalidate_only_linked_product(
 
         request_revalidation.reset_mock()
         with django_capture_on_commit_callbacks(execute=True):
-            update_farm_product(
+            removed = remove_source(
                 farm_id=farm.pk,
                 product_id=product.pk,
-                is_active=False,
+                expected_link_id=source.pk,
+                expected_version=source.version,
                 actor=active_user,
+            )
+        assert request_revalidation.call_args.args[0] == [
+            "store-product:tomato",
+            "store-products",
+        ]
+
+        request_revalidation.reset_mock()
+        with django_capture_on_commit_callbacks(execute=True):
+            readd_source(
+                farm_id=farm.pk,
+                product_id=product.pk,
+                expected_link_id=removed.pk,
+                expected_version=removed.version,
+                actor=active_user,
+                idempotency_key=uuid4(),
             )
         assert request_revalidation.call_args.args[0] == [
             "store-product:tomato",

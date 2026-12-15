@@ -1,17 +1,16 @@
 import calendar
 from datetime import date
-from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.db.models.functions import Round
 from django.utils import timezone
 
 from commerce.models import ShippingAddress
-from commerce.shipping import active_shipping_area
+from commerce.shipping import active_shipping_area, shipping_recipient_details
+from identity.locks import lock_user_for_shared_read
 from identity.models import AuditLog, User
-from members.administrative_units import province_exists, ward_choices
 from memberships.contract_pdfs import (
     delete_contract_documents,
     generate_revoked_contract_documents,
@@ -26,7 +25,6 @@ from memberships.models import (
     CSAContract,
     CSAContractStatus,
     CSAContractVersionReason,
-    CSACustomer,
     CSAPurchasePayment,
     CSAPurchaseRequest,
     Membership,
@@ -39,19 +37,11 @@ from memberships.models import (
     MembershipPaymentSettings,
     MembershipProductSnapshot,
     MembershipStatus,
-    MembershipUsageAllocation,
-    MembershipUsageLine,
-    MembershipUsageOrder,
-    MembershipUsageReversal,
     Product,
     ProductTranslation,
-    QuotaPolicy,
-    UsageOrderStatus,
 )
 from memberships.payments import confirm_locked_csa_payment, paid_cycle_count, payment_due_at
-from memberships.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from memberships.pricing import calculate_total_price_vnd
-from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
 
 class MembershipError(ValueError):
@@ -64,10 +54,6 @@ class PackageUnavailable(MembershipError):
 
 class PriceOptionUnavailable(MembershipError):
     code = "price_option_unavailable"
-
-
-class ActiveMembershipExists(MembershipError):
-    code = "active_membership_exists"
 
 
 class DuplicateFarmbriteOrderReference(MembershipError):
@@ -94,22 +80,6 @@ class QuotaError(MembershipError):
     code = "invalid_quota_usage"
 
 
-class ProductNotInMembership(QuotaError):
-    code = "product_not_in_membership"
-
-
-class InsufficientQuota(QuotaError):
-    code = "insufficient_quota"
-
-
-class UsageIdempotencyConflict(QuotaError):
-    code = "usage_idempotency_conflict"
-
-
-class UsageUndoConflict(QuotaError):
-    code = "usage_undo_conflict"
-
-
 class MembershipNotRevocable(MembershipError):
     code = "membership_not_revocable"
 
@@ -118,310 +88,74 @@ class MembershipPaymentSettingsUnavailable(MembershipError):
     code = "membership_payment_settings_unavailable"
 
 
-class UsageIntegrityConflict(QuotaError):
-    code = "usage_integrity_conflict"
+class MembershipUserRequired(MembershipError):
+    code = "membership_user_required"
 
 
-class CSACustomerError(ValueError):
-    code = "invalid_csa_customer"
+class MembershipUserUnavailable(MembershipError):
+    code = "membership_user_unavailable"
 
 
-class DuplicateCSACustomerUser(CSACustomerError):
-    code = "csa_customer_user_exists"
-
-
-class DuplicateCSACustomerPhone(CSACustomerError):
-    code = "csa_customer_phone_exists"
-
-
-class CSACustomerPhoneInvalid(CSACustomerError):
-    code = "invalid_csa_customer_phone"
-
-
-class CSACustomerPhoneRequired(CSACustomerError):
-    code = "csa_customer_phone_required"
-
-
-class CSACustomerNameRequired(CSACustomerError):
-    code = "csa_customer_name_required"
-
-
-class CSACustomerProvinceRequired(CSACustomerError):
-    code = "csa_customer_province_required"
-
-
-class CSACustomerWardRequired(CSACustomerError):
-    code = "csa_customer_ward_required"
-
-
-class CSACustomerAddressRequired(CSACustomerError):
-    code = "csa_customer_address_required"
-
-
-class CSACustomerAddressInvalid(CSACustomerError):
-    code = "invalid_csa_customer_address"
-
-
-class CSACustomerIncomplete(CSACustomerError):
-    code = "csa_customer_incomplete"
-
-
-class CSACustomerShippingAddressUnavailable(CSACustomerError):
-    code = "csa_customer_shipping_address_unavailable"
-
-
-class CSACustomerShippingAreaUnsupported(CSACustomerError):
-    code = "csa_customer_shipping_area_unsupported"
-
-
-class CSACustomerRequiredForMembership(CSACustomerError):
-    code = "csa_customer_required_for_membership"
+class MembershipShippingAddressUnavailable(MembershipError):
+    code = "membership_shipping_address_unavailable"
 
 
 class MembershipOverlap(MembershipError):
     code = "membership_overlap"
 
 
-def _required_name(name) -> str:
-    value = (name or "").strip()
-    if not value:
-        raise CSACustomerNameRequired("Customer name is required")
-    return value
-
-
-def _normalized_required_phone(phone) -> str:
-    if phone is None or not str(phone).strip():
-        raise CSACustomerPhoneRequired("Phone number is required")
+def lock_membership_assignment_user(*, user_id, actor=None):
+    """Replace the old owner mutex; lock actor FK readers in UUID order too."""
+    if not user_id:
+        raise MembershipUserRequired("A User owner is required")
+    user = None
     try:
-        return normalize_vietnam_phone(str(phone))
-    except InvalidPhoneNumber as error:
-        raise CSACustomerPhoneInvalid(str(error)) from error
+        for account_id in sorted({str(user_id), *([str(actor.pk)] if actor else [])}):
+            if account_id == str(user_id):
+                user = User.objects.select_for_update().get(pk=user_id)
+            else:
+                lock_user_for_shared_read(account_id)
+    except (User.DoesNotExist, ValidationError, ValueError) as error:
+        raise MembershipUserUnavailable("Membership owner is unavailable") from error
+    if not user.can_access_core():
+        raise MembershipUserUnavailable("Membership owner is unavailable")
+    return user
 
 
-def _validated_required_address(*, province_code="", ward_code="", address="") -> dict:
-    province_code = (province_code or "").strip()
-    ward_code = (ward_code or "").strip()
-    address = (address or "").strip()
-    if not province_code:
-        raise CSACustomerProvinceRequired("Province is required")
-    if not ward_code:
-        raise CSACustomerWardRequired("Ward is required")
-    if not address:
-        raise CSACustomerAddressRequired("Detailed address is required")
-    if not province_exists(province_code):
-        raise CSACustomerAddressInvalid("Province code is invalid")
-    valid_wards = {code for code, _name in ward_choices(province_code, "vi")}
-    if ward_code not in valid_wards:
-        raise CSACustomerAddressInvalid("Ward code does not belong to province")
-    return {
-        "province_code": province_code,
-        "ward_code": ward_code,
-        "address": address,
-    }
-
-
-def _validated_supported_address(*, province_code="", ward_code="", address="") -> dict:
-    delivery_address = _validated_required_address(
-        province_code=province_code,
-        ward_code=ward_code,
-        address=address,
-    )
-    if (
-        active_shipping_area(
-            province_code=delivery_address["province_code"],
-            ward_code=delivery_address["ward_code"],
-        )
-        is None
-    ):
-        raise CSACustomerShippingAreaUnsupported("Shipping area is not supported")
-    return delivery_address
-
-
-@transaction.atomic
-def create_csa_customer_for_user(
-    *, user, name=None, phone=None, province_code="", ward_code="", address=""
-) -> CSACustomer:
-    user = User.objects.select_for_update().get(pk=user.pk)
-    if CSACustomer.objects.select_for_update().filter(user=user).exists():
-        raise DuplicateCSACustomerUser("User already has a CSA customer")
-    customer_name = _required_name(name)
-    normalized_phone = _normalized_required_phone(phone)
-    delivery_address = _validated_required_address(
-        province_code=province_code,
-        ward_code=ward_code,
-        address=address,
-    )
+def _locked_supported_shipping_address(user):
+    """Use canonical contact/address without importing any legacy profile."""
     try:
-        with transaction.atomic():
-            return CSACustomer.objects.create(
-                user=user,
-                name=customer_name,
-                phone_e164=normalized_phone,
-                **delivery_address,
-            )
-    except IntegrityError as error:
-        if normalized_phone and CSACustomer.objects.filter(phone_e164=normalized_phone).exists():
-            raise DuplicateCSACustomerPhone(
-                "Phone number already belongs to a CSA customer"
-            ) from error
-        raise DuplicateCSACustomerUser("User already has a CSA customer") from error
-
-
-def _create_managed_csa_customer(
-    *, customer_name, normalized_phone, delivery_address
-) -> CSACustomer:
-    try:
-        with transaction.atomic():
-            return CSACustomer.objects.create(
-                name=customer_name,
-                phone_e164=normalized_phone,
-                **delivery_address,
-            )
-    except IntegrityError as error:
-        raise DuplicateCSACustomerPhone("Phone number already belongs to a CSA customer") from error
-
-
-@transaction.atomic
-def create_managed_csa_customer(
-    *, name, phone, province_code="", ward_code="", address=""
-) -> CSACustomer:
-    return _create_managed_csa_customer(
-        customer_name=_required_name(name),
-        normalized_phone=_normalized_required_phone(phone),
-        delivery_address=_validated_required_address(
-            province_code=province_code,
-            ward_code=ward_code,
-            address=address,
-        ),
-    )
-
-
-@transaction.atomic
-def create_supported_managed_csa_customer(
-    *, name, phone, province_code="", ward_code="", address=""
-) -> CSACustomer:
-    return _create_managed_csa_customer(
-        customer_name=_required_name(name),
-        normalized_phone=_normalized_required_phone(phone),
-        delivery_address=_validated_supported_address(
-            province_code=province_code,
-            ward_code=ward_code,
-            address=address,
-        ),
-    )
-
-
-@transaction.atomic
-def update_csa_customer(
-    *, customer, name=..., phone=..., province_code=..., ward_code=..., address=...
-) -> CSACustomer:
-    customer = CSACustomer.objects.select_for_update().get(pk=customer.pk)
-    if name is not ...:
-        customer.name = _required_name(name)
-    if phone is not ...:
-        customer.phone_e164 = _normalized_required_phone(phone)
-    if (
-        province_code is not ...
-        and (province_code or "").strip()
-        and (province_code or "").strip() != customer.province_code
-        and ward_code is ...
-    ):
-        raise CSACustomerWardRequired("Ward is required when province changes")
-    delivery_address = _validated_required_address(
-        province_code=customer.province_code if province_code is ... else province_code,
-        ward_code=customer.ward_code if ward_code is ... else ward_code,
-        address=customer.address if address is ... else address,
-    )
-    for field, value in delivery_address.items():
-        setattr(customer, field, value)
-    try:
-        with transaction.atomic():
-            customer.save(
-                update_fields=[
-                    "name",
-                    "phone_e164",
-                    "province_code",
-                    "ward_code",
-                    "address",
-                    "updated_at",
-                ]
-            )
-    except IntegrityError as error:
-        raise DuplicateCSACustomerPhone("Phone number already belongs to a CSA customer") from error
-    return customer
-
-
-def ensure_csa_customer_complete(customer: CSACustomer) -> None:
-    try:
-        _required_name(customer.name)
-        _normalized_required_phone(customer.phone_e164)
-        _validated_required_address(
-            province_code=customer.province_code,
-            ward_code=customer.ward_code,
-            address=customer.address,
-        )
-    except CSACustomerError as error:
-        raise CSACustomerIncomplete(
-            "Complete the CSA customer before assigning a package"
-        ) from error
-
-
-@transaction.atomic
-def link_csa_customer_to_user(*, customer, user, actor) -> CSACustomer:
-    user = User.objects.select_for_update().get(pk=user.pk)
-    customer = CSACustomer.objects.select_for_update().get(pk=customer.pk)
-    if customer.user_id:
-        raise DuplicateCSACustomerUser("CSA customer is already linked to a user")
-    if CSACustomer.objects.select_for_update().filter(user=user).exists():
-        raise DuplicateCSACustomerUser("User already has a CSA customer")
-    try:
-        shipping_address = ShippingAddress.objects.select_for_update().get(user=user)
+        address = ShippingAddress.objects.select_for_update().get(user=user)
     except ShippingAddress.DoesNotExist as error:
-        raise CSACustomerShippingAddressUnavailable(
-            "User does not have a supported shipping address"
+        raise MembershipShippingAddressUnavailable(
+            "A supported shipping address is required"
         ) from error
+    from commerce.serializers import ShippingLocationSerializer
+
+    contact = shipping_recipient_details(address, user=user)
+    location = ShippingLocationSerializer(
+        data={
+            "province_code": address.province_code,
+            "ward_code": address.ward_code,
+            "address": address.address,
+        }
+    )
+    if not location.is_valid() or not contact["recipient_name"] or not contact["phone_number"]:
+        raise MembershipShippingAddressUnavailable("A supported shipping address is required")
+    values = location.validated_data
     if (
-        active_shipping_area(
-            province_code=shipping_address.province_code,
-            ward_code=shipping_address.ward_code,
-        )
+        active_shipping_area(province_code=values["province_code"], ward_code=values["ward_code"])
         is None
     ):
-        raise CSACustomerShippingAddressUnavailable(
-            "User does not have a supported shipping address"
-        )
-    try:
-        delivery_address = _validated_required_address(
-            province_code=shipping_address.province_code,
-            ward_code=shipping_address.ward_code,
-            address=shipping_address.address,
-        )
-    except CSACustomerError as error:
-        raise CSACustomerShippingAddressUnavailable(
-            "User does not have a supported shipping address"
-        ) from error
-    customer.user = user
-    for field, value in delivery_address.items():
-        setattr(customer, field, value)
-    try:
-        with transaction.atomic():
-            customer.save(
-                update_fields=[
-                    "user",
-                    "province_code",
-                    "ward_code",
-                    "address",
-                    "updated_at",
-                ]
-            )
-    except IntegrityError as error:
-        raise DuplicateCSACustomerUser("User already has a CSA customer") from error
-    AuditLog.objects.create(
-        user=actor,
-        action="csa_customer.link_user",
-        context={"customer_id": str(customer.pk), "linked_user_id": str(user.pk)},
-    )
-    return customer
+        raise MembershipShippingAddressUnavailable("A supported shipping address is required")
+    return address, values
+
+
+def _lock_membership_actor(*, membership_id, actor):
+    """Take actor/owner shared locks before the Membership row, never after it."""
+    owner_id = Membership.objects.values_list("user_id", flat=True).get(pk=membership_id)
+    for account_id in sorted({str(owner_id), *([str(actor.pk)] if actor else [])}):
+        lock_user_for_shared_read(account_id)
 
 
 def add_months(value: date, months: int) -> date:
@@ -520,9 +254,9 @@ def sync_package_price_options(*, package: MembershipPackage, options: list[dict
 
 
 @transaction.atomic
-def assign_membership_to_customer(
+def assign_membership(
     *,
-    customer_id,
+    user_id=None,
     package_id,
     price_option_id,
     start_date: date | None = None,
@@ -531,17 +265,20 @@ def assign_membership_to_customer(
     purchase_request: CSAPurchaseRequest | None = None,
 ):
     reference, reference_key = normalize_farmbrite_order_reference(farmbrite_order_reference)
-    customer = CSACustomer.objects.select_for_update().get(pk=customer_id)
-    ensure_csa_customer_complete(customer)
+    user = lock_membership_assignment_user(user_id=user_id, actor=actor)
+    if purchase_request is None:
+        _locked_supported_shipping_address(user)
+    elif purchase_request.user_id != user.pk:
+        raise MembershipUserUnavailable("Purchase owner does not match Membership owner")
     today = timezone.localdate()
-    Membership.objects.filter(customer=customer, current_slot=True, end_date__lte=today).update(
+    Membership.objects.filter(user=user, current_slot=True, end_date__lte=today).update(
         status=MembershipStatus.ENDED, current_slot=None
     )
     existing_memberships = list(
         Membership.objects.select_for_update()
-        .filter(customer=customer)
+        .filter(user=user)
         .exclude(status=MembershipStatus.REVOKED)
-        .order_by("start_date", "id")
+        .order_by("-start_date", "id")
     )
     if start_date is None:
         future_boundaries = [
@@ -656,7 +393,7 @@ def assign_membership_to_customer(
     try:
         with transaction.atomic():
             membership = Membership.objects.create(
-                customer=customer,
+                user=user,
                 package=package,
                 price_option=price_option,
                 package_name_snapshot=package_name_snapshot,
@@ -681,7 +418,6 @@ def assign_membership_to_customer(
                     else "monthly"
                 ),
                 duration_months_snapshot=duration_months,
-                quota_policy_snapshot=package.quota_policy,
                 farmbrite_order_reference=reference,
                 farmbrite_order_reference_key=reference_key,
                 start_date=start_date,
@@ -728,31 +464,6 @@ def assign_membership_to_customer(
     return membership
 
 
-@transaction.atomic
-def assign_membership(
-    *,
-    package_id,
-    price_option_id,
-    start_date: date | None = None,
-    farmbrite_order_reference: str,
-    actor,
-    customer_id=None,
-    purchase_request: CSAPurchaseRequest | None = None,
-):
-    """Assign by canonical customer ID only; assignment never creates customers."""
-    if not customer_id:
-        raise CSACustomerRequiredForMembership("A CSA customer is required")
-    return assign_membership_to_customer(
-        customer_id=customer_id,
-        package_id=package_id,
-        price_option_id=price_option_id,
-        start_date=start_date,
-        farmbrite_order_reference=farmbrite_order_reference,
-        actor=actor,
-        purchase_request=purchase_request,
-    )
-
-
 def _locked_manual_payment_settings() -> MembershipPaymentSettings:
     try:
         payment_settings = MembershipPaymentSettings.objects.select_for_update().get(pk="default")
@@ -772,21 +483,17 @@ def assign_membership_with_contract(
     start_date: date | None = None,
     farmbrite_order_reference: str,
     actor,
-    customer_id=None,
+    user_id=None,
 ):
     """Admin assignment boundary: Membership, Contract, and PDFs succeed together."""
     storage = get_contract_pdf_storage()
     documents = None
     try:
         with transaction.atomic():
-            if not customer_id:
-                raise CSACustomerRequiredForMembership("A CSA customer is required")
-            customer = (
-                CSACustomer.objects.select_for_update().select_related("user").get(pk=customer_id)
-            )
-            ensure_csa_customer_complete(customer)
+            user = lock_membership_assignment_user(user_id=user_id, actor=actor)
+            shipping_address, _ = _locked_supported_shipping_address(user)
             membership = assign_membership(
-                customer_id=customer.pk,
+                user_id=user.pk,
                 package_id=package_id,
                 price_option_id=price_option_id,
                 start_date=start_date,
@@ -807,7 +514,8 @@ def assign_membership_with_contract(
             )
             payment_settings = _locked_manual_payment_settings()
             snapshot = build_manual_contract_snapshot(
-                customer=customer,
+                user=user,
+                shipping_address=shipping_address,
                 membership=membership,
                 payment_settings=payment_settings,
             )
@@ -816,7 +524,7 @@ def assign_membership_with_contract(
                 user=actor,
                 action="membership.assigned",
                 context={
-                    "customer_id": str(customer.pk),
+                    "user_id": str(user.pk),
                     "membership_id": str(membership.pk),
                     "contract_id": str(contract.pk),
                     "contract_reference_code": contract.reference_code,
@@ -835,12 +543,21 @@ def assign_membership_with_contract(
         raise
 
 
-def _create_cycle(membership: Membership, sequence: int) -> MembershipCycle:
+def _quota_cycle(membership: Membership, sequence: int) -> MembershipCycle:
     start = add_months(membership.start_date, sequence - 1)
     end = min(add_months(membership.start_date, sequence), membership.end_date)
-    cycle = MembershipCycle.objects.create(
-        membership=membership, sequence=sequence, start_date=start, end_date=end
+    return MembershipCycle(membership=membership, sequence=sequence, start_date=start, end_date=end)
+
+
+def _create_cycle(membership: Membership, sequence: int) -> MembershipCycle | None:
+    dates = _quota_cycle(membership, sequence)
+    cycle, created = MembershipCycle.objects.get_or_create(
+        membership=membership,
+        sequence=sequence,
+        defaults={"start_date": dates.start_date, "end_date": dates.end_date},
     )
+    if not created:
+        return None
     MembershipCycleQuota.objects.bulk_create(
         [
             MembershipCycleQuota(
@@ -859,10 +576,14 @@ def _create_cycle(membership: Membership, sequence: int) -> MembershipCycle:
 def sync_membership_status(membership: Membership, *, as_of: date | None = None) -> Membership:
     as_of = as_of or timezone.localdate()
     membership = Membership.objects.select_for_update().get(pk=membership.pk)
-    if membership.status == MembershipStatus.REVOKED:
+    if membership.status in {MembershipStatus.REVOKED, MembershipStatus.ENDED}:
         return membership
-    if membership.status == MembershipStatus.ENDED or membership.end_date <= as_of:
-        expected_status = MembershipStatus.ENDED
+    if membership.end_date <= as_of:
+        expected_status = (
+            MembershipStatus.FROZEN
+            if membership.extension_end_date and membership.extension_end_date >= as_of
+            else MembershipStatus.ENDED
+        )
         expected_slot = None
     elif membership.start_date <= as_of:
         expected_status = MembershipStatus.ACTIVE
@@ -878,18 +599,32 @@ def sync_membership_status(membership: Membership, *, as_of: date | None = None)
 
 
 @transaction.atomic
-def refresh_membership_statuses(*, as_of: date | None = None) -> None:
+def refresh_membership_statuses(*, as_of: date | None = None, user=None) -> None:
     as_of = as_of or timezone.localdate()
+    rows = Membership.objects.exclude(status=MembershipStatus.REVOKED)
+    if user is not None:
+        # Keep the transition predicates in a single UPDATE on MySQL. A joined
+        # owner filter can cause Django to preselect IDs and then update by IDs
+        # alone, overwriting a concurrent terminal revoke.
+        rows = rows.filter(user_id=user.pk)
     updated_at = timezone.now()
-    Membership.objects.filter(current_slot=True, end_date__lte=as_of).exclude(
-        status=MembershipStatus.REVOKED
-    ).update(status=MembershipStatus.ENDED, current_slot=None, updated_at=updated_at)
-    Membership.objects.filter(
+    # A renewal can need the preceding grants. Transition its row before the
+    # older terms, in the same order as quota writers.
+    rows.filter(
         current_slot=True,
         status=MembershipStatus.SCHEDULED,
         start_date__lte=as_of,
         end_date__gt=as_of,
     ).update(status=MembershipStatus.ACTIVE, updated_at=updated_at)
+    rows.filter(end_date__lte=as_of, extension_end_date__gte=as_of).exclude(
+        status=MembershipStatus.FROZEN,
+        current_slot__isnull=True,
+    ).update(status=MembershipStatus.FROZEN, current_slot=None, updated_at=updated_at)
+    rows.filter(end_date__lte=as_of).filter(
+        Q(extension_end_date__lt=as_of) | Q(extension_end_date__isnull=True)
+    ).exclude(status=MembershipStatus.ENDED, current_slot__isnull=True).update(
+        status=MembershipStatus.ENDED, current_slot=None, updated_at=updated_at
+    )
 
 
 def due_cycle_count(membership, *, as_of):
@@ -914,6 +649,58 @@ def due_cycle_count(membership, *, as_of):
     return due
 
 
+def _missing_quota_sequences(membership, *, as_of):
+    due = due_cycle_count(membership, as_of=as_of)
+    existing = set(membership.cycles.values_list("sequence", flat=True))
+    return [sequence for sequence in range(1, due + 1) if sequence not in existing]
+
+
+def _approved_before_start(membership):
+    if timezone.localdate(membership.activated_at) >= membership.start_date:
+        return False
+    request = getattr(membership, "purchase_request", None)
+    return request is None or (
+        request.approved_at is not None
+        and timezone.localdate(request.approved_at) < membership.start_date
+    )
+
+
+def _quota_sources(membership, *, product_ids=None):
+    """Use the original grants through uninterrupted renewals within each quota group."""
+    yield membership, product_ids
+    if not _approved_before_start(membership):
+        return
+    predecessors = {
+        item.end_date: item
+        for item in Membership.objects.select_related("purchase_request")
+        .filter(user_id=membership.user_id, end_date__lte=membership.start_date)
+        .exclude(status=MembershipStatus.REVOKED)
+    }
+    groups = set(membership.product_snapshots.values_list("product_id", flat=True))
+    if product_ids is not None:
+        groups.intersection_update(product_ids)
+    while groups and (previous := predecessors.get(membership.start_date)) is not None:
+        previous_groups = previous.product_snapshots.values_list("product_id", flat=True)
+        groups = groups.intersection(previous_groups)
+        if groups:
+            yield previous, groups
+        membership = previous
+        if not _approved_before_start(membership):
+            break
+
+
+def quota_term_ended(membership, *, as_of):
+    if membership.end_date > as_of:
+        return False
+    renewals = (
+        Membership.objects.filter(user_id=membership.user_id, start_date=membership.end_date)
+        .exclude(status=MembershipStatus.REVOKED)
+        .select_related("purchase_request")
+        .only("start_date", "activated_at", "purchase_request__approved_at")
+    )
+    return not any(_approved_before_start(renewal) for renewal in renewals)
+
+
 @transaction.atomic
 def ensure_due_cycles(
     membership: Membership, *, as_of: date | None = None
@@ -922,44 +709,120 @@ def ensure_due_cycles(
     membership = sync_membership_status(membership, as_of=as_of)
     if membership.status == MembershipStatus.REVOKED:
         return []
-    due = due_cycle_count(membership, as_of=as_of)
-    existing = {item.sequence: item for item in membership.cycles.all()}
     created = []
-    for sequence in range(1, due + 1):
-        if sequence not in existing:
-            created.append(_create_cycle(membership, sequence))
-    if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE:
-        from commerce.models import StoreQuotaReservation
+    if membership.start_date <= as_of:
+        for source, _groups in _quota_sources(membership):
+            for sequence in _missing_quota_sequences(source, as_of=as_of):
+                cycle = _create_cycle(source, sequence)
+                if cycle is not None and source.pk == membership.pk:
+                    created.append(cycle)
+    expire_ended_quota(membership, as_of=as_of)
+    return created
 
-        expiring = list(
-            MembershipCycleQuota.objects.select_for_update()
-            .filter(
-                cycle__membership=membership,
-                cycle__end_date__lte=as_of,
-                remaining_units__gt=0,
-            )
+
+def expire_ended_quota(
+    membership: Membership,
+    *,
+    quotas=None,
+    as_of: date | None = None,
+    exclude_order=None,
+) -> bool:
+    """Expire the points of a membership whose term is over; True when any were.
+
+    Points still held by a waiting Store order or an open CSA selection stay, because that
+    order or selection may yet be fulfilled. ``quotas`` limits the check to locked rows,
+    and ``exclude_order`` leaves out an order that is giving its holds back right now.
+    Callers hold the membership lock, so quota rows are always locked after it.
+    """
+    if not quota_forfeited(membership, as_of=as_of):
+        return False
+    from commerce.inventory import WAITING_STATES
+    from commerce.models import StoreQuotaReservation
+    from memberships.csa_rounds import reserved_quota
+
+    if quotas is None:
+        quotas = list(
+            MembershipCycleQuota.objects.select_for_update(of=("self",))
+            .filter(cycle__membership=membership, remaining_units__gt=0)
             .order_by("pk")
         )
-        held_by_quota = {
-            row["cycle_quota_id"]: row["total"]
-            for row in StoreQuotaReservation.objects.filter(
-                cycle_quota_id__in=[quota.pk for quota in expiring],
-                released_at__isnull=True,
-                consumed_at__isnull=True,
-                line__order__status__in=["payment_pending", "pending_review"],
-                line__order__expires_at__gt=timezone.now(),
-            )
-            .values("cycle_quota_id")
-            .annotate(total=Round(Sum("units"), precision=2))
-        }
-        for quota in expiring:
-            held = min(quota.remaining_units, held_by_quota.get(quota.pk, 0))
-            newly_expired = quota.remaining_units - held
-            if newly_expired:
-                quota.expired_units += newly_expired
-                quota.remaining_units = held
-                quota.save(update_fields=["expired_units", "remaining_units"])
-    return created
+    quota_ids = [quota.pk for quota in quotas]
+    reservations = StoreQuotaReservation.objects.filter(
+        cycle_quota_id__in=quota_ids,
+        released_at__isnull=True,
+        consumed_at__isnull=True,
+        line__order__status__in=WAITING_STATES,
+    )
+    if exclude_order is not None:
+        reservations = reservations.exclude(line__order=exclude_order)
+    store_held = {
+        row["cycle_quota_id"]: row["total"]
+        for row in reservations.values("cycle_quota_id").annotate(
+            total=Round(Sum("units"), precision=2)
+        )
+    }
+    csa_held = reserved_quota(quota_ids)
+    expired = False
+    for quota in quotas:
+        held = min(quota.remaining_units, store_held.get(quota.pk, 0) + csa_held.get(quota.pk, 0))
+        newly_expired = quota.remaining_units - held
+        if newly_expired:
+            quota.expired_units += newly_expired
+            quota.remaining_units = held
+            quota.save(update_fields=["expired_units", "remaining_units"])
+            expired = True
+    return expired
+
+
+def quota_forfeited(membership: Membership, *, as_of: date | None = None) -> bool:
+    """True when unused points can no longer be spent: the term is over and nothing extends it.
+
+    A renewal approved in time, or an Admin extension with a CSA selection still open,
+    keeps the points alive. This is the one rule for points that expire or come back.
+    """
+    from memberships.csa_rounds import preserve_expiring_quota
+
+    as_of = as_of or timezone.localdate()
+    return quota_term_ended(membership, as_of=as_of) and not preserve_expiring_quota(membership)
+
+
+def return_quota_units(quota: MembershipCycleQuota, units, *, forfeited: bool) -> None:
+    """Give points back to the cycle they came from; once forfeited they only expire."""
+    if forfeited:
+        quota.expired_units += units
+        quota.save(update_fields=["expired_units"])
+    else:
+        quota.remaining_units += units
+        quota.save(update_fields=["remaining_units"])
+
+
+def expire_ended_quota_batch(
+    *, as_of: date | None = None, batch_size: int = 100, dry_run: bool = False
+) -> int:
+    """Expire points of every ended membership, one membership per transaction."""
+    as_of = as_of or timezone.localdate()
+    candidates = (
+        Membership.objects.filter(end_date__lte=as_of, cycles__quotas__remaining_units__gt=0)
+        .exclude(status=MembershipStatus.REVOKED)
+        .values_list("pk", flat=True)
+        .distinct()
+        .order_by("pk")
+    )
+    count = 0
+    last = None
+    while True:
+        page = candidates if last is None else candidates.filter(pk__gt=last)
+        ids = list(page[:batch_size])
+        if not ids:
+            return count
+        for membership_id in ids:
+            with transaction.atomic():
+                membership = Membership.objects.select_for_update().get(pk=membership_id)
+                if expire_ended_quota(membership, as_of=as_of):
+                    count += 1
+                if dry_run:
+                    transaction.set_rollback(True)
+        last = ids[-1]
 
 
 def quota_availability_rows(
@@ -967,29 +830,44 @@ def quota_availability_rows(
     *,
     product_ids=None,
     current_order_id=None,
+    exclude_csa_selection=None,
     lock=False,
     as_of: date | None = None,
+    project_missing=False,
 ):
     """Return quota rows with effective Store holds and spendable balances."""
     as_of = as_of or timezone.localdate()
+    if membership.status == MembershipStatus.REVOKED or as_of < membership.start_date:
+        return []
+    from memberships.csa_rounds import preserve_expiring_quota, reserved_quota
+
+    if membership.end_date <= as_of and not preserve_expiring_quota(membership):
+        return []
+    sources = list(_quota_sources(membership, product_ids=product_ids))
+    matching = Q()
+    for source, groups in sources:
+        criteria = Q(cycle__membership=source)
+        if groups is not None:
+            criteria &= Q(product_snapshot__product_id__in=groups)
+        matching |= criteria
+
     rows = MembershipCycleQuota.objects
     if lock:
-        rows = rows.select_for_update()
-    rows = rows.filter(cycle__membership=membership).select_related("cycle", "product_snapshot")
-    if product_ids is not None:
-        rows = rows.filter(product_snapshot__product_id__in=product_ids)
-    if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE:
-        rows = rows.filter(cycle__start_date__lte=as_of, cycle__end_date__gt=as_of)
-    rows = list(rows.order_by("cycle__sequence", "id"))
+        rows = rows.select_for_update(of=("self",))
+    rows = list(
+        rows.filter(matching, cycle__start_date__lte=as_of)
+        .select_related("cycle", "product_snapshot")
+        .order_by("pk")
+    )
 
+    from commerce.inventory import WAITING_STATES
     from commerce.models import StoreQuotaReservation
 
     reservations = StoreQuotaReservation.objects.filter(
         cycle_quota_id__in=[row.pk for row in rows],
         released_at__isnull=True,
         consumed_at__isnull=True,
-        line__order__status__in=["payment_pending", "pending_review"],
-        line__order__expires_at__gt=timezone.now(),
+        line__order__status__in=WAITING_STATES,
     )
     reserved = {
         row["cycle_quota_id"]: row["total"]
@@ -997,6 +875,9 @@ def quota_availability_rows(
             total=Round(Sum("units"), precision=2)
         )
     }
+    csa_reserved = reserved_quota([row.pk for row in rows], exclude_selection=exclude_csa_selection)
+    for pk, amount in csa_reserved.items():
+        reserved[pk] = reserved.get(pk, 0) + amount
     current_reserved = {}
     if current_order_id is not None:
         current_reserved = {
@@ -1005,7 +886,7 @@ def quota_availability_rows(
             .values("cycle_quota_id")
             .annotate(total=Round(Sum("units"), precision=2))
         }
-    return [
+    result = [
         (
             row,
             reserved.get(row.pk, 0),
@@ -1018,209 +899,26 @@ def quota_availability_rows(
         )
         for row in rows
     ]
-
-
-def _normalized_usage_lines(lines: list[dict]) -> list[tuple[str, Decimal]]:
-    normalized = []
-    for item in lines:
-        try:
-            units = Decimal(str(item["units"]))
-        except (InvalidOperation, TypeError, ValueError) as error:
-            raise QuotaError(POINT_INPUT_ERROR) from error
-        if (
-            not units.is_finite()
-            or units <= 0
-            or units > Decimal("999999999999.99")
-            or not is_allowed_point_input(units)
-        ):
-            raise QuotaError(POINT_INPUT_ERROR)
-        normalized.append((str(item["product_id"]), units))
-    normalized.sort()
-    if not normalized:
-        raise QuotaError("Usage lines and positive units are required")
-    if len({product_id for product_id, _units in normalized}) != len(normalized):
-        raise QuotaError("Each product may appear only once")
-    return normalized
-
-
-def validate_usage_integrity(order: MembershipUsageOrder) -> None:
-    membership = order.membership
-    if order.customer_id != membership.customer_id:
-        raise UsageIntegrityConflict("Usage order customer does not match membership customer")
-    lines = list(
-        order.lines.select_related("product_snapshot").prefetch_related(
-            "allocations__cycle_quota__cycle"
-        )
-    )
-    if not lines:
-        raise UsageIntegrityConflict("Usage order has no lines")
-    for line in lines:
-        if line.product_snapshot.membership_id != order.membership_id:
-            raise UsageIntegrityConflict("Usage line product does not belong to membership")
-        allocations = list(line.allocations.all())
-        if not allocations or sum(item.units for item in allocations) != line.units:
-            raise UsageIntegrityConflict("Usage line allocations do not match deducted units")
-        for allocation in allocations:
-            quota = allocation.cycle_quota
-            if (
-                quota.cycle.membership_id != order.membership_id
-                or quota.product_snapshot_id != line.product_snapshot_id
-            ):
-                raise UsageIntegrityConflict("Usage allocation does not match its line")
-
-
-@transaction.atomic
-def create_usage_order(*, membership_id, actor, idempotency_key, lines: list[dict], note=""):
-    membership = (
-        Membership.objects.select_for_update().select_related("customer").get(pk=membership_id)
-    )
-    today = timezone.localdate()
-    membership = sync_membership_status(membership, as_of=today)
-    if membership.status != MembershipStatus.ACTIVE or not (
-        membership.start_date <= today < membership.end_date
-    ):
-        raise QuotaError("Membership is not active today")
-    requested = _normalized_usage_lines(lines)
-    existing = (
-        MembershipUsageOrder.objects.filter(membership=membership, idempotency_key=idempotency_key)
-        .prefetch_related("lines__product_snapshot")
-        .first()
-    )
-    if existing:
-        if existing.store_order_id is not None:
-            raise UsageIdempotencyConflict("Idempotency key belongs to a Store usage order")
-        validate_usage_integrity(existing)
-        existing_lines = sorted(
-            (str(line.product_snapshot.product_id), line.units) for line in existing.lines.all()
-        )
-        if existing_lines != requested or existing.note != note.strip():
-            raise UsageIdempotencyConflict(
-                "Idempotency key was used with a different usage payload"
-            )
-        return existing, False
-    ensure_due_cycles(membership, as_of=today)
-    membership.refresh_from_db()
-    if membership.status != MembershipStatus.ACTIVE or not (
-        membership.start_date <= today < membership.end_date
-    ):
-        raise QuotaError("Membership is not active today")
-    snapshots = {
-        str(item.product_id): item
-        for item in MembershipProductSnapshot.objects.filter(membership=membership)
-    }
-    for product_id, _units in requested:
-        if product_id not in snapshots:
-            raise ProductNotInMembership("Product is not included in this membership")
-    quotas = list(
-        MembershipCycleQuota.objects.select_for_update()
-        .filter(
-            cycle__membership=membership,
-            product_snapshot__product_id__in=[product_id for product_id, _units in requested],
-            remaining_units__gt=0,
-        )
-        .select_related("cycle", "product_snapshot")
-        .order_by("cycle__sequence", "id")
-    )
-    if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE:
-        quotas = [
-            quota for quota in quotas if quota.cycle.start_date <= today < quota.cycle.end_date
-        ]
-    by_product = {}
-    from commerce.models import StoreQuotaReservation
-
-    reserved_by_quota = {
-        row["cycle_quota_id"]: row["total"]
-        for row in StoreQuotaReservation.objects.filter(
-            cycle_quota_id__in=[quota.pk for quota in quotas],
-            released_at__isnull=True,
-            consumed_at__isnull=True,
-            line__order__status__in=["payment_pending", "pending_review"],
-            line__order__expires_at__gt=timezone.now(),
-        )
-        .values("cycle_quota_id")
-        .annotate(total=Round(Sum("units"), precision=2))
-    }
-    available_by_quota = {
-        quota.pk: max(0, quota.remaining_units - reserved_by_quota.get(quota.pk, 0))
-        for quota in quotas
-    }
-    for quota in quotas:
-        by_product.setdefault(str(quota.product_snapshot.product_id), []).append(quota)
-    if any(
-        sum(available_by_quota[q.pk] for q in by_product.get(pid, [])) < units
-        for pid, units in requested
-    ):
-        raise InsufficientQuota("Requested units exceed available quota")
-    order = MembershipUsageOrder.objects.create(
-        membership=membership,
-        customer=membership.customer,
-        idempotency_key=idempotency_key,
-        note=note.strip(),
-        created_by=actor,
-    )
-    for product_id, units in requested:
-        line = MembershipUsageLine.objects.create(
-            order=order, product_snapshot=snapshots[product_id], units=units
-        )
-        needed = units
-        for quota in by_product[product_id]:
-            allocated = min(needed, available_by_quota[quota.pk])
-            if not allocated:
+    if project_missing:
+        for source, groups in sources:
+            missing = _missing_quota_sequences(source, as_of=as_of)
+            if not missing:
                 continue
-            quota.remaining_units -= allocated
-            available_by_quota[quota.pk] -= allocated
-            quota.save(update_fields=["remaining_units"])
-            MembershipUsageAllocation.objects.create(line=line, cycle_quota=quota, units=allocated)
-            needed -= allocated
-            if not needed:
-                break
-    return order, True
-
-
-@transaction.atomic
-def undo_usage_order(*, order_id, actor, reason: str):
-    if not reason.strip():
-        raise UsageUndoConflict("An undo reason is required")
-    membership_id = (
-        MembershipUsageOrder.objects.only("membership_id").get(pk=order_id).membership_id
-    )
-    membership = Membership.objects.select_for_update().get(pk=membership_id)
-    if membership.status == MembershipStatus.REVOKED:
-        raise UsageUndoConflict("Usage cannot be undone for a revoked membership")
-    order = MembershipUsageOrder.objects.select_for_update().get(pk=order_id)
-    if order.store_order_id is not None:
-        raise UsageUndoConflict("Store usage can only be reversed by cancelling its Store order")
-    if (
-        order.status != UsageOrderStatus.APPLIED
-        or MembershipUsageReversal.objects.filter(order=order).exists()
-    ):
-        raise UsageUndoConflict("Usage order was already undone")
-    validate_usage_integrity(order)
-    allocations = list(
-        MembershipUsageAllocation.objects.filter(line__order=order)
-        .select_related("cycle_quota__cycle__membership")
-        .order_by("id")
-    )
-    quota_ids = [item.cycle_quota_id for item in allocations]
-    locked_quotas = {
-        item.pk: item
-        for item in MembershipCycleQuota.objects.select_for_update().filter(pk__in=quota_ids)
-    }
-    today = timezone.localdate()
-    for allocation in allocations:
-        quota = locked_quotas[allocation.cycle_quota_id]
-        membership = quota.cycle.membership
-        if membership.quota_policy_snapshot == QuotaPolicy.EXPIRE and quota.cycle.end_date <= today:
-            quota.expired_units += allocation.units
-            quota.save(update_fields=["expired_units"])
-        else:
-            quota.remaining_units += allocation.units
-            quota.save(update_fields=["remaining_units"])
-    MembershipUsageReversal.objects.create(order=order, actor=actor, reason=reason.strip())
-    order.status = UsageOrderStatus.REVERSED
-    order.reversed_at = timezone.now()
-    order.save(update_fields=["status", "reversed_at"])
-    return order
+            snapshots = source.product_snapshots.all()
+            if groups is not None:
+                snapshots = snapshots.filter(product_id__in=groups)
+            for sequence in missing:
+                cycle = _quota_cycle(source, sequence)
+                for snapshot in snapshots:
+                    units = snapshot.quota_units_per_cycle
+                    quota = MembershipCycleQuota(
+                        cycle=cycle,
+                        product_snapshot=snapshot,
+                        granted_units=units,
+                        remaining_units=units,
+                    )
+                    result.append((quota, 0, units, 0, units))
+    return sorted(result, key=lambda entry: (entry[0].cycle.start_date, entry[0].pk or 0))
 
 
 def revoke_membership(*, membership_id, reason: str, actor) -> Membership:
@@ -1232,6 +930,7 @@ def revoke_membership(*, membership_id, reason: str, actor) -> Membership:
     rejected_status = None
     try:
         with transaction.atomic():
+            _lock_membership_actor(membership_id=membership_id, actor=actor)
             membership = Membership.objects.select_for_update().get(pk=membership_id)
             membership = sync_membership_status(membership, as_of=timezone.localdate())
             if membership.status not in {MembershipStatus.SCHEDULED, MembershipStatus.ACTIVE}:

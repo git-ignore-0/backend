@@ -33,15 +33,14 @@ def test_repeating_same_transition_does_not_duplicate_event(active_user):
 
 
 @pytest.mark.django_db
-def test_unverified_identity_cannot_be_activated():
+def test_unverified_active_identity_remains_accessible():
     user = User.objects.create_user(
         email="unverified@example.com",
         name="Unverified",
         password="StrongPassword12",
     )
 
-    with pytest.raises(InvalidAccountTransition, match="Email verification"):
-        transition_account(user, AccountStatus.ACTIVE)
+    assert transition_account(user, AccountStatus.ACTIVE).can_access_core()
 
 
 @pytest.mark.django_db

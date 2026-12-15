@@ -1,7 +1,8 @@
 import secrets
 
 from django.db import IntegrityError, transaction
-from django.db.models import Case, F, IntegerField, Sum, When
+from django.db.models import BigIntegerField, Case, Sum, When
+from django.db.models.functions import Cast
 from django.utils import timezone
 
 from referrals.models import (
@@ -32,7 +33,11 @@ class SelfReferral(ValueError):
 
 
 class InvalidPointTransaction(ValueError):
-    pass
+    code = "invalid_point_transaction"
+
+
+class InsufficientAdjustmentPoints(InvalidPointTransaction):
+    code = "insufficient_points"
 
 
 class RedemptionError(ValueError):
@@ -122,18 +127,24 @@ def assign_referrer(*, referee, code: str) -> Referral:
         raise ReferralAlreadyAssigned("A referrer has already been assigned") from error
 
 
+def point_balance_expression(*, relation=None):
+    prefix = f"{relation}__" if relation else ""
+    direction = f"{prefix}direction"
+    # Cast before negating the unsigned amount column on MySQL.
+    amount = Cast(f"{prefix}amount", BigIntegerField())
+    return Sum(
+        Case(
+            When(**{direction: PointDirection.CREDIT}, then=amount),
+            When(**{direction: PointDirection.DEBIT}, then=-amount),
+            default=0,
+            output_field=BigIntegerField(),
+        ),
+        default=0,
+    )
+
+
 def point_balance(user) -> int:
-    result = user.point_transactions.aggregate(
-        balance=Sum(
-            Case(
-                When(direction=PointDirection.CREDIT, then=F("amount")),
-                When(direction=PointDirection.DEBIT, then=-F("amount")),
-                default=0,
-                output_field=IntegerField(),
-            )
-        )
-    )["balance"]
-    return result or 0
+    return user.point_transactions.aggregate(balance=point_balance_expression())["balance"]
 
 
 @transaction.atomic
@@ -163,6 +174,7 @@ def _create_locked_point_transaction(
     message: str,
     internal_note: str = "",
     related_referral=None,
+    manual_idempotency_key=None,
 ) -> PointTransaction:
     return PointTransaction.objects.create(
         user=user,
@@ -173,10 +185,10 @@ def _create_locked_point_transaction(
         message=message.strip()[:240],
         internal_note=internal_note,
         related_referral=related_referral,
+        manual_idempotency_key=manual_idempotency_key,
     )
 
 
-@transaction.atomic
 def create_point_transaction(
     *,
     user,
@@ -186,6 +198,21 @@ def create_point_transaction(
     message: str,
     related_referral=None,
 ) -> tuple[PointTransaction, int]:
+    item, balance, _ = adjust_points(
+        user=user,
+        actor=actor,
+        direction=direction,
+        amount=amount,
+        message=message,
+        related_referral=related_referral,
+    )
+    return item, balance
+
+
+@transaction.atomic
+def adjust_points(
+    *, user, actor, direction, amount, message, related_referral=None, idempotency_key=None
+):
     try:
         direction = PointDirection(direction)
     except ValueError as error:
@@ -203,20 +230,50 @@ def create_point_transaction(
 
     ReferralAccount.objects.select_for_update().get(user=user)
     balance = point_balance(user)
-    if direction == PointDirection.DEBIT and amount > balance:
-        raise InvalidPointTransaction("Insufficient point balance")
+    if idempotency_key is not None:
+        existing = PointTransaction.objects.filter(manual_idempotency_key=idempotency_key).first()
+        if existing:
+            if (
+                existing.user_id != user.pk
+                or existing.actor_id != (actor.pk if actor else None)
+                or existing.direction != direction
+                or existing.amount != amount
+                or existing.message != message.strip()[:240]
+                or existing.related_referral_id
+                != (related_referral.pk if related_referral else None)
+            ):
+                raise IdempotencyConflict("Idempotency key was used for a different adjustment")
+            return existing, balance, False
 
-    item = _create_locked_point_transaction(
-        user=user,
-        actor=actor,
-        direction=direction,
-        amount=amount,
-        template=PointTemplate.MANUAL_ADJUSTMENT,
-        message=message,
-        related_referral=related_referral,
-    )
+    if direction == PointDirection.DEBIT and amount > balance:
+        raise InsufficientAdjustmentPoints("Insufficient point balance")
+
+    try:
+        with transaction.atomic():
+            item = _create_locked_point_transaction(
+                user=user,
+                actor=actor,
+                direction=direction,
+                amount=amount,
+                template=PointTemplate.MANUAL_ADJUSTMENT,
+                message=message,
+                related_referral=related_referral,
+                manual_idempotency_key=idempotency_key,
+            )
+    except IntegrityError as error:
+        # Different targets have independent ledger locks, so only the global key constraint
+        # can arbitrate a collision between them.
+        if (
+            idempotency_key
+            and PointTransaction.objects.filter(manual_idempotency_key=idempotency_key).exists()
+        ):
+            raise IdempotencyConflict(
+                "Idempotency key was used for a different adjustment"
+            ) from error
+        raise
+
     updated_balance = balance + (amount if direction == PointDirection.CREDIT else -amount)
-    return item, updated_balance
+    return item, updated_balance, True
 
 
 def _reward_snapshot_names(reward: Reward) -> tuple[str, str]:

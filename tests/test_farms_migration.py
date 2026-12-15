@@ -15,7 +15,9 @@ def table_columns(table_name):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_existing_tracker_farm_moves_to_canonical_farm_without_losing_gallery():
+def test_existing_tracker_farm_moves_to_canonical_farm_without_losing_gallery(
+    empty_user_csa_schema_reverse,
+):
     old_node = ("content", "0019_tracker_farm_one_month_signup_count")
     new_node = ("content", "0020_tracker_farm_canonical_farm")
     executor = MigrationExecutor(connection)
@@ -122,7 +124,9 @@ def test_existing_tracker_farm_moves_to_canonical_farm_without_losing_gallery():
 
 
 @pytest.mark.django_db(transaction=True)
-def test_repair_migration_adds_missing_tracker_revision_without_losing_farm_data():
+def test_repair_migration_adds_missing_tracker_revision_without_losing_farm_data(
+    empty_user_csa_schema_reverse,
+):
     before_repair = ("content", "0020_tracker_farm_canonical_farm")
     repair = ("farms", "0002_repair_tracker_profile_revision")
     executor = MigrationExecutor(connection)
@@ -161,7 +165,9 @@ def test_repair_migration_adds_missing_tracker_revision_without_losing_farm_data
 
 
 @pytest.mark.django_db(transaction=True)
-def test_stock_batch_migration_preserves_weekly_history_and_converts_positive_supply():
+def test_stock_batch_migration_preserves_weekly_history_and_converts_positive_supply(
+    empty_user_csa_schema_reverse,
+):
     migrate_from = ("farms", "0002_repair_tracker_profile_revision")
     migrate_to = ("farms", "0003_replace_weekly_supply_with_stock_batches")
     executor = MigrationExecutor(connection)

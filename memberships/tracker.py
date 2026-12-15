@@ -100,15 +100,26 @@ def resolve_tracker_request(token) -> CSAPurchaseRequest:
 
 
 def lookup_tracker_request(*, reference_code: str, phone_e164: str) -> CSAPurchaseRequest:
+    return _lookup_tracker_request(
+        CSAPurchaseRequest.objects.filter(request_code=reference_code, phone_e164=phone_e164)
+    )
+
+
+def lookup_owned_tracker_request(*, reference_code: str, user_id) -> CSAPurchaseRequest:
+    return _lookup_tracker_request(
+        CSAPurchaseRequest.objects.filter(request_code=reference_code, user_id=user_id)
+    )
+
+
+def _lookup_tracker_request(queryset) -> CSAPurchaseRequest:
     item = (
-        CSAPurchaseRequest.objects.select_related(
+        queryset.select_related(
             "membership",
             "csa_contract",
             "csa_contract__membership",
             "csa_contract__current_version",
         )
         .prefetch_related("csa_contract__versions", "payments")
-        .filter(request_code=reference_code, phone_e164=phone_e164)
         .first()
     )
     if item is None:
@@ -136,7 +147,8 @@ def _available_pdf_locales(contract: CSAContract) -> list[str]:
     ]
 
 
-def tracker_request_payload(item: CSAPurchaseRequest) -> dict:
+def tracker_request_summary(item: CSAPurchaseRequest) -> dict:
+    """Fields every viewer of a request may see; reads no contract or document."""
     data = {
         "reference_code": item.request_code,
         "reference_type": "request",
@@ -153,8 +165,6 @@ def tracker_request_payload(item: CSAPurchaseRequest) -> dict:
         "payment_confirmed_at": (
             item.payment_confirmed_at.isoformat() if item.payment_confirmed_at else None
         ),
-        "contract": None,
-        "pdf_available": False,
     }
     if item.coupon_snapshot:
         coupon = item.coupon_snapshot
@@ -164,6 +174,19 @@ def tracker_request_payload(item: CSAPurchaseRequest) -> dict:
             "discount_amount": coupon["discount_amount"],
         }
         data["customer_payable_total"] = coupon["customer_payable_total"]
+    if item.status == CSAPurchaseRequestStatus.REJECTED:
+        data.update(
+            {
+                "rejection_reason": item.rejection_reason,
+                "rejected_at": item.rejected_at.isoformat() if item.rejected_at else None,
+                "refund_status": item.refund_status,
+            }
+        )
+    return data
+
+
+def tracker_request_payload(item: CSAPurchaseRequest, *, owner_lookup=False) -> dict:
+    data = {**tracker_request_summary(item), "contract": None, "pdf_available": False}
     if item.status == CSAPurchaseRequestStatus.APPROVED:
         contract = item.csa_contract
         locales = _available_pdf_locales(contract)
@@ -177,15 +200,11 @@ def tracker_request_payload(item: CSAPurchaseRequest) -> dict:
                 "versions": contract_versions_payload(contract),
                 "available_pdf_locales": locales,
                 "pdf_available": bool(locales),
-                "pdf_action": "/api/v1/public/csa-contract-tracker/contract/pdf",
-            }
-        )
-    elif item.status == CSAPurchaseRequestStatus.REJECTED:
-        data.update(
-            {
-                "rejection_reason": item.rejection_reason,
-                "rejected_at": item.rejected_at.isoformat() if item.rejected_at else None,
-                "refund_status": item.refund_status,
+                "pdf_action": (
+                    f"/api/v1/memberships/{item.membership_id}/contract/pdf"
+                    if owner_lookup
+                    else "/api/v1/public/csa-contract-tracker/contract/pdf"
+                ),
             }
         )
     return data

@@ -7,7 +7,7 @@ from allauth.account.models import EmailAddress
 from django.contrib.auth.models import Group
 from django.core.exceptions import FieldDoesNotExist
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db import close_old_connections, connection
 from django.db.models.deletion import ProtectedError
 from django.db.models.query import QuerySet
 from django.utils import timezone
@@ -38,6 +38,7 @@ from referrals.services import (
     point_balance,
     reject_redemption,
 )
+from tests.db_assertions import rejected_by_check
 
 
 def bearer_client(token):
@@ -360,8 +361,14 @@ def test_database_constraints_reject_invalid_redemption_states(active_user, rewa
         },
         {"refund_transaction": unrelated_credit},
     ]
-    for update in invalid_updates:
-        with pytest.raises(IntegrityError), transaction.atomic():
+    constraints = [
+        "referrals_redemption_status_valid",
+        "referrals_redemption_completed_consistent",
+        "referrals_redemption_rejected_consistent",
+        "referrals_redemption_rejected_consistent",
+    ]
+    for update, constraint in zip(invalid_updates, constraints, strict=True):
+        with rejected_by_check(RedemptionRequest.objects.filter(pk=item.pk), constraint):
             RedemptionRequest.objects.filter(pk=item.pk).update(**update)
 
 
@@ -701,6 +708,47 @@ def test_admin_reorders_rewards_atomically_and_rejects_manual_position(admin_api
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("login_phone", "contact_phone", "expected_phone", "search_queries"),
+    [
+        ("+84981234567", None, "+84981234567", ("0981234567", "098")),
+        (None, "+84 912 345 678", "+84 912 345 678", ("0912345678", "912345")),
+        ("+84981234567", "0912345678", "0912345678", ("0981234567", "0912345678")),
+        ("+84981234567", "", "+84981234567", ("0981234567",)),
+        (None, None, "", ()),
+    ],
+    ids=["phone-only", "contact-only", "both", "blank-contact", "no-phone"],
+)
+def test_admin_redemption_phone_prefers_contact_and_falls_back_to_login(
+    admin_api, reward, login_phone, contact_phone, expected_phone, search_queries
+):
+    user = User.objects.create_user(
+        email=None if login_phone and contact_phone is None else "reward@example.com",
+        login_phone_number=login_phone,
+        name="Reward member",
+        status=AccountStatus.ACTIVE,
+    )
+    if contact_phone is not None:
+        MemberProfile.objects.create(user=user, phone_number=contact_phone)
+    item, _balance = create_open_redemption(user, reward)
+    url = "/api/v1/admin/redemptions"
+
+    detail = admin_api.get(f"{url}/{item.pk}")
+    assert detail.status_code == 200
+    expected = {
+        "id": str(user.pk),
+        "name": user.name,
+        "email": user.email,
+        "phone": expected_phone,
+    }
+    assert detail.json()["data"]["user"] == expected
+    for search in ("", *search_queries):
+        response = admin_api.get(url, {"search": search})
+        assert response.status_code == 200
+        assert [row["user"] for row in response.json()["data"]] == [expected]
+
+
+@pytest.mark.django_db
 def test_admin_permissions_search_filter_pagination_actions_and_private_note(
     admin_api, access_token, active_user, reward
 ):
@@ -722,9 +770,20 @@ def test_admin_permissions_search_filter_pagination_actions_and_private_note(
     assert contacted.json()["data"]["redemption"]["status"] == "contacted"
     assert contacted.json()["data"]["redemption"]["internal_note"] == "Call after 5 PM"
 
-    searched = admin_api.get("/api/v1/admin/redemptions?search=912%20345&status=contacted")
-    assert searched.status_code == 200
-    assert searched.json()["data"][0]["id"] == str(item.pk)
+    canonical_user = create_active_user("canonical-reward@example.com")
+    canonical_user.login_phone_number = "+84981234567"
+    canonical_user.save(update_fields=["login_phone_number"])
+    canonical_item, _ = create_open_redemption(canonical_user, reward)
+    url = "/api/v1/admin/redemptions"
+    for query in ("0912345678", "912345", "redemption-search"):
+        searched = admin_api.get(url, {"search": query, "status": "contacted"})
+        assert searched.status_code == 200
+        assert [row["id"] for row in searched.json()["data"]] == [str(item.pk)]
+    for query in ("0981234567", "098", "234567"):
+        result = admin_api.get(url, {"search": query, "status": "pending"})
+        assert result.status_code == 200
+        assert [row["id"] for row in result.json()["data"]] == [str(canonical_item.pk)]
+    assert admin_api.get(url, {"search": "+84981234567"}).json()["data"] == []
     assert searched.json()["meta"]["page_size"] == 30
     for _index in range(30):
         RedemptionRequest.objects.create(

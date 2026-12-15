@@ -1,124 +1,102 @@
-from django.db.models import IntegerField, OuterRef, Prefetch, Q, Subquery, Sum, Value
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models import Prefetch
 from django.utils import timezone
 
+from commerce.catalog_filters import public_product_filter
+from commerce.contract import CommerceReadConflict, sale_configuration_fingerprint
+from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
-    PUBLIC_STORE_MAX_PRICE_VND,
     Category,
     Product,
-    StoreStockMovement,
-    StoreStockMovementKind,
-    StoreStockReservation,
+    ProductTranslation,
 )
+from commerce.sale_quantity import price_basis_quantity, purchase_quantity_bounds
 from content.serializers import media_payload
-from farms.models import FarmProduct, FarmProductStockBatch
+from farms.models import FarmProduct
 
 
-def _public_product_filter():
-    return (
-        Q(
-            is_active=True,
-            is_published=True,
-            retail_price_vnd__lte=PUBLIC_STORE_MAX_PRICE_VND,
-            category__is_active=True,
+def public_product_queryset(*, detail=False, contract_version=None):
+    return with_public_product_details(
+        Product.objects.filter(public_product_filter(contract_version=contract_version)),
+        detail=detail,
+    )
+
+
+def with_public_product_capacity(products):
+    items, _ = _read_products_with_capacity(products)
+    return items
+
+
+def public_product_capacity_page(products, *, page, page_size):
+    window = slice((page - 1) * page_size, page * page_size)
+    return _read_products_with_capacity(products, window=window)
+
+
+def _read_products_with_capacity(products, *, window=None):
+    for _ in range(2):
+        rows = products.all()
+        if window is None:
+            items = list(rows)
+            total = len(items)
+        else:
+            items = list(rows[window])
+            total = rows.count()
+            if len(items) != max(0, min(window.stop, total) - window.start):
+                continue
+        if not items:
+            return items, total
+        versions = {product.pk: product.version for product in items}
+        inventory = inventory_capacity(versions, now=timezone.now())
+        # Conversion increments the Product revision before new-mode stock can appear.
+        current_versions = dict(
+            Product.objects.filter(pk__in=versions).values_list("pk", "version")
         )
-        & (Q(category__parent__isnull=True) | Q(category__parent__is_active=True))
-        & (Q(category__parent__parent__isnull=True) | Q(category__parent__parent__is_active=True))
-    )
+        if current_versions == versions:
+            for product in items:
+                product.available_quantity = inventory.maximum(product.pk)
+            return items, total
+    raise CommerceReadConflict()
 
 
-def public_product_queryset():
-    current_date = timezone.localdate()
-    current_stock = (
-        FarmProductStockBatch.objects.filter(
-            farm_product__product_id=OuterRef("pk"),
-            farm_product__farm__is_active=True,
-            farm_product__is_active=True,
-            cancelled_at__isnull=True,
-            start_date__lte=current_date,
-            end_date__gte=current_date,
-        )
-        .values("farm_product__product_id")
-        .annotate(total=Sum("quantity_units"))
-        .values("total")[:1]
-    )
-    movement_base = StoreStockMovement.objects.filter(
-        batch__farm_product__product_id=OuterRef("pk"),
-        batch__farm_product__farm__is_active=True,
-        batch__farm_product__is_active=True,
-        batch__cancelled_at__isnull=True,
-        batch__start_date__lte=current_date,
-        batch__end_date__gte=current_date,
-    )
-    sold = (
-        movement_base.filter(kind=StoreStockMovementKind.SALE)
-        .values("batch__farm_product__product_id")
-        .annotate(total=Sum("quantity"))
-        .values("total")[:1]
-    )
-    restocked = (
-        movement_base.filter(kind=StoreStockMovementKind.RESTOCK)
-        .values("batch__farm_product__product_id")
-        .annotate(total=Sum("quantity"))
-        .values("total")[:1]
-    )
-    reserved = (
-        StoreStockReservation.objects.filter(
-            product_id=OuterRef("pk"),
-            released_at__isnull=True,
-            line__order__status__in=["payment_pending", "pending_review"],
-            line__order__expires_at__gt=timezone.now(),
-        )
-        .values("product_id")
-        .annotate(total=Sum("quantity"))
-        .values("total")[:1]
-    )
+def with_public_product_details(products, *, detail=False):
     active_suppliers = FarmProduct.objects.filter(
-        is_active=True, farm__is_active=True
+        removed_at__isnull=True, farm__is_active=True
     ).select_related("farm")
-    return (
-        Product.objects.filter(_public_product_filter())
-        .select_related(
-            "category",
-            "category__parent",
-            "category__parent__parent",
-            "primary_image",
-            "csa_quota_group",
-        )
-        .annotate(
-            available_quantity=Greatest(
-                Value(0),
-                Coalesce(Subquery(current_stock, output_field=IntegerField()), Value(0))
-                - Coalesce(Subquery(sold, output_field=IntegerField()), Value(0))
-                + Coalesce(Subquery(restocked, output_field=IntegerField()), Value(0))
-                - Coalesce(Subquery(reserved, output_field=IntegerField()), Value(0)),
-            )
-        )
-        .prefetch_related(
+    return products.select_related(
+        "category",
+        "category__parent",
+        "category__parent__parent",
+        "primary_image",
+        "csa_quota_group",
+    ).prefetch_related(
+        Prefetch(
             "translations",
-            "category__translations",
-            "csa_quota_group__translations",
-            Prefetch("farm_offers", queryset=active_suppliers, to_attr="public_farm_offers"),
-        )
+            queryset=ProductTranslation.objects.all()
+            if detail
+            else ProductTranslation.objects.defer("description", "description_document"),
+        ),
+        "category__translations",
+        "csa_quota_group__translations",
+        Prefetch("farm_offers", queryset=active_suppliers, to_attr="public_farm_offers"),
     )
 
 
-def public_category_queryset():
-    leaf_ids = set(public_product_queryset().values_list("category_id", flat=True).distinct())
+def public_category_queryset(*, contract_version=None):
+    leaf_ids = set(
+        Product.objects.filter(public_product_filter(contract_version=contract_version))
+        .order_by()
+        .values_list("category_id", flat=True)
+        .distinct()
+    )
     if not leaf_ids:
         return Category.objects.none()
-    categories = list(
-        Category.objects.filter(is_active=True)
-        .select_related("parent__parent")
-        .prefetch_related("translations")
+    active_parent_by_id = dict(
+        Category.objects.filter(is_active=True).order_by().values_list("id", "parent_id")
     )
-    by_id = {category.pk: category for category in categories}
     visible_ids = set()
     for category_id in leaf_ids:
-        category = by_id.get(category_id)
-        while category is not None and category.is_active:
-            visible_ids.add(category.pk)
-            category = category.parent
+        while category_id in active_parent_by_id and category_id not in visible_ids:
+            visible_ids.add(category_id)
+            category_id = active_parent_by_id[category_id]
     return Category.objects.filter(pk__in=visible_ids).prefetch_related("translations")
 
 
@@ -128,8 +106,8 @@ def _translation(item, locale):
     return selected, sorted(by_locale)
 
 
-def _ordered_public_categories():
-    categories = list(public_category_queryset())
+def _ordered_public_categories(*, contract_version=None):
+    categories = list(public_category_queryset(contract_version=contract_version))
     children = {}
     for category in categories:
         children.setdefault(category.parent_id, []).append(category)
@@ -160,8 +138,11 @@ def public_category_payload(category, locale):
     }
 
 
-def public_category_payloads(locale):
-    return [public_category_payload(category, locale) for category in _ordered_public_categories()]
+def public_category_payloads(locale, *, contract_version=None):
+    return [
+        public_category_payload(category, locale)
+        for category in _ordered_public_categories(contract_version=contract_version)
+    ]
 
 
 def _farm_name(farm, locale):
@@ -190,15 +171,35 @@ def _public_csa_quota_group_payload(product, locale):
     group = product.csa_quota_group
     if group is None or not group.is_active or product.csa_quota_cost <= 0:
         return None
+    return public_quota_group_payload(group, product.csa_quota_cost, locale)
+
+
+def public_quota_group_payload(group, cost, locale):
     translation, _available_locales = _translation(group, locale)
     return {
         "id": str(group.pk),
         "name": translation.name if translation else group.name,
-        "cost": product.csa_quota_cost,
+        "cost": cost,
     }
 
 
-def public_product_payload(product, request, locale, *, detail=False):
+def product_quantity_payload(product, *, available_quantity=None):
+    minimum, max_supported = purchase_quantity_bounds(product)
+    payload = {
+        "sale_mode": product.sale_mode,
+        "min_order_quantity": minimum,
+        "price_basis_quantity": price_basis_quantity(product.sale_mode),
+    }
+    if available_quantity is not None:
+        maximum = min(max_supported, available_quantity)
+        payload.update(
+            available_quantity=inventory_wire_quantity(available_quantity),
+            max_order_quantity=maximum if maximum >= minimum else 0,
+        )
+    return payload
+
+
+def public_product_payload(product, request, locale, *, detail=False, contract_version=1):
     translation, available_locales = _translation(product, locale)
     alternate_locale = "en" if translation.locale == "vi" else "vi"
     alternate = next(
@@ -223,9 +224,17 @@ def public_product_payload(product, request, locale, *, detail=False):
         "sku": product.sku,
         "name": translation.name,
         "alternate_name": alternate.name if alternate else None,
+        "subtitle": translation.subtitle,
         "short_description": translation.short_description,
         "retail_price_vnd": product.retail_price_vnd,
-        "available_quantity": product.available_quantity,
+        **(
+            {
+                **product_quantity_payload(product, available_quantity=product.available_quantity),
+                "sale_configuration_fingerprint": sale_configuration_fingerprint(product),
+            }
+            if contract_version == 2
+            else {"available_quantity": inventory_wire_quantity(product.available_quantity)}
+        ),
         "unit_size": str(product.unit_size),
         "unit_label": product.unit_label_vi if locale == "vi" else product.unit_label_en,
         "category": {
@@ -245,4 +254,5 @@ def public_product_payload(product, request, locale, *, detail=False):
     }
     if detail:
         result["description"] = translation.description
+        result["description_document"] = translation.description_document
     return result

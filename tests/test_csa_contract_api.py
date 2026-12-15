@@ -14,19 +14,18 @@ from identity.models import AccountStatus, User
 from memberships.models import (
     CSAContract,
     CSAContractStatus,
-    CSACustomer,
     MembershipPackage,
     MembershipPackageItem,
     MembershipPackagePriceOption,
     MembershipPaymentSettings,
     Product,
-    QuotaPolicy,
 )
 from memberships.services import (
     assign_membership,
     assign_membership_with_contract,
     revoke_membership,
 )
+from tests.csa_helpers import create_csa_user
 
 TEST_BANK = {"bin": "970436", "name": "Vietcombank"}
 
@@ -92,7 +91,6 @@ def contract(active_user):
     package = MembershipPackage.objects.create(
         name="CSA package",
         description="Seasonal produce",
-        quota_policy=QuotaPolicy.ROLLOVER,
     )
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=2)
     option = MembershipPackagePriceOption.objects.create(
@@ -100,7 +98,7 @@ def contract(active_user):
         duration_months=3,
         monthly_price_vnd=500_000,
     )
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         user=active_user,
         name=active_user.name,
         phone_e164="0901234567",
@@ -109,7 +107,7 @@ def contract(active_user):
         address="12 Orchard Road",
     )
     membership = assign_membership_with_contract(
-        customer_id=customer.pk,
+        user_id=customer.pk,
         package_id=package.pk,
         price_option_id=option.pk,
         start_date=timezone.localdate(),
@@ -161,7 +159,7 @@ def test_admin_reads_contract_and_membership_customer_summaries(admin_api, contr
     data = response.json()["data"]
     assert data["id"] == str(contract.pk)
     assert data["membership_id"] == str(contract.membership_id)
-    assert data["customer_id"] == str(contract.membership.customer_id)
+    assert data["user_id"] == str(contract.membership.user_id)
     assert data["status"] == CSAContractStatus.ACTIVE
     assert data["available_locales"] == ["vi", "en"]
     assert data["pdf_version"] == 1
@@ -174,16 +172,12 @@ def test_admin_reads_contract_and_membership_customer_summaries(admin_api, contr
     membership = admin_api.get(
         f"/api/v1/admin/memberships/{contract.membership_id}?locale=vi"
     ).json()["data"]
-    customer = admin_api.get(
-        f"/api/v1/admin/csa-customers/{contract.membership.customer_id}"
-    ).json()["data"]
     expected_summary = {
         "id": str(contract.pk),
         "reference_code": contract.reference_code,
         "status": contract.status,
     }
     assert membership["contract"] == expected_summary
-    assert customer["memberships"][0]["contract"] == expected_summary
 
 
 @pytest.mark.django_db
@@ -224,7 +218,7 @@ def test_pdf_endpoint_never_exposes_or_selects_original_pdf(admin_api, contract,
     revoke_membership(
         membership_id=contract.membership_id,
         reason="Cancelled",
-        actor=contract.membership.customer.user,
+        actor=contract.membership.user,
     )
     contract.refresh_from_db()
     assert contract.pdf_vi_sha256 != original_hash
@@ -302,7 +296,7 @@ def test_version_query_is_strict_and_scoped_to_owned_contract(
         == 404
     )
 
-    other_customer = CSACustomer.objects.create(
+    other_customer = create_csa_user(
         user=_other_user,
         name=_other_user.name,
         phone_e164="0987654321",
@@ -311,7 +305,7 @@ def test_version_query_is_strict_and_scoped_to_owned_contract(
         address="Another street",
     )
     other_membership = assign_membership_with_contract(
-        customer_id=other_customer.pk,
+        user_id=other_customer.pk,
         package_id=contract.membership.package_id,
         price_option_id=contract.membership.price_option_id,
         start_date=timezone.localdate(),
@@ -389,7 +383,7 @@ def test_missing_contract_and_legacy_membership_remain_safe(admin_api, contract,
     )
     assert missing.status_code == 404
 
-    customer = CSACustomer.objects.create(
+    customer = create_csa_user(
         name="Legacy customer",
         phone_e164="0912345678",
         province_code="66",
@@ -397,7 +391,7 @@ def test_missing_contract_and_legacy_membership_remain_safe(admin_api, contract,
         address="Store",
     )
     legacy = assign_membership(
-        customer_id=customer.pk,
+        user_id=customer.pk,
         package_id=contract.membership.package_id,
         price_option_id=contract.membership.price_option_id,
         start_date=timezone.localdate(),
@@ -526,12 +520,10 @@ def test_contract_gets_do_not_create_or_regenerate_records(self_api, contract):
     )
 
     assert self_api.get(self_detail_url(contract)).status_code == 200
-    vi_response = self_api.get(self_pdf_url(contract))
-    assert vi_response.status_code == 200
-    vi_response.close()
-    response = self_api.get(self_pdf_url(contract, "en"))
-    streamed_content(response)
-    response.close()
+    for locale in ("vi", "en"):
+        response = self_api.get(self_pdf_url(contract, locale))
+        assert response.status_code == 200
+        assert streamed_content(response).startswith(b"%PDF-")
     contract.refresh_from_db()
 
     assert (

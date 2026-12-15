@@ -10,12 +10,9 @@ router.register(
 router.register("admin/store-products", views.AdminProductViewSet, basename="admin-store-product")
 
 urlpatterns = [
-    path("store-voucher-preview", store_views.SelfStoreVoucherPreviewView.as_view()),
+    path("public/store-delivery-dates", store_views.PublicStoreDeliveryDatesView.as_view()),
+    path("public/store-quotes", store_views.PublicStoreQuoteView.as_view()),
     path("public/store-checkouts", store_views.PublicStoreCheckoutView.as_view()),
-    path(
-        "public/store-orders/<uuid:order_id>/report-transfer",
-        store_views.PublicStoreTransferReportView.as_view(),
-    ),
     path(
         "public/store-orders/<uuid:order_id>/cancel",
         store_views.PublicStoreOrderCancelView.as_view(),
@@ -30,40 +27,71 @@ urlpatterns = [
         store_views.PublicStoreOrderLookupCurrentView.as_view(),
     ),
     path(
+        "public/store-order-lookups/cancel",
+        store_views.PublicStoreOrderLookupCancelView.as_view(),
+    ),
+    path("public/store-order-shares/lookup", store_views.PublicStoreOrderShareView.as_view()),
+    path(
         "store-orders/<uuid:order_id>/buy-again",
         store_views.SelfStoreBuyAgainView.as_view(),
     ),
     path("store-orders", store_views.SelfStoreOrderListView.as_view()),
     path("store-orders/<uuid:order_id>", store_views.SelfStoreOrderDetailView.as_view()),
     path("admin/store-orders", store_views.AdminStoreOrderListView.as_view()),
+    path("admin/store-orders/quote", store_views.AdminStoreOrderQuoteView.as_view()),
+    path("admin/store-orders/farm-options", store_views.AdminStoreOrderFarmOptionsView.as_view()),
+    path(
+        "admin/store-orders/close-creation",
+        store_views.AdminStoreOrderCloseCreationView.as_view(),
+    ),
     path("admin/store-orders/<uuid:order_id>", store_views.AdminStoreOrderDetailView.as_view()),
     path(
-        "admin/store-orders/<uuid:order_id>/approve",
-        store_views.AdminStoreOrderApproveView.as_view(),
+        "admin/store-orders/<uuid:order_id>/share",
+        store_views.AdminStoreOrderShareView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/confirm",
+        store_views.AdminStoreOrderConfirmView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/prepare",
+        store_views.AdminStoreOrderPrepareView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/start-delivery",
+        store_views.AdminStoreOrderStartDeliveryView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/edit-note",
+        store_views.AdminStoreOrderEditNoteView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/delivery-date",
+        store_views.AdminStoreOrderDeliveryDateView.as_view(),
     ),
     path(
         "admin/store-orders/<uuid:order_id>/cancel",
         store_views.AdminStoreOrderCancelView.as_view(),
     ),
     path(
-        "admin/store-orders/<uuid:order_id>/record-payment",
-        store_views.AdminStoreOrderRecordPaymentView.as_view(),
+        "admin/store-orders/<uuid:order_id>/delete",
+        store_views.AdminStoreOrderDeleteView.as_view(),
     ),
     path(
-        "admin/store-orders/<uuid:order_id>/refund",
-        store_views.AdminStoreOrderRefundView.as_view(),
+        "admin/store-orders/<uuid:order_id>/record-payment",
+        store_views.AdminStoreOrderRecordPaymentView.as_view(),
     ),
     path(
         "admin/store-orders/<uuid:order_id>/deliver",
         store_views.AdminStoreOrderDeliverView.as_view(),
     ),
-    path(
-        "admin/store-orders/<uuid:order_id>/restock",
-        store_views.AdminStoreOrderRestockView.as_view(),
-    ),
     path("public/shipping-areas", views.PublicShippingAreaListView.as_view()),
     path("public/shipping-quotes", views.PublicShippingQuoteView.as_view()),
     path("shipping-address", views.SelfShippingAddressView.as_view()),
+    path(
+        "admin/users/<uuid:user_id>/shipping-address",
+        views.AdminUserShippingAddressView.as_view(),
+    ),
     path(
         "admin/shipping-settings/<str:province_code>",
         views.AdminShippingSettingsView.as_view(),

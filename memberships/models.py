@@ -1,26 +1,23 @@
 # ruff: noqa: DJ008
 import uuid
+from datetime import UTC, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
-from django.db.models.functions import Round, Trim, Upper
+from django.db.models.functions import Round, Trim, TruncDate, Upper
 
-from memberships.phones import InvalidPhoneNumber, normalize_vietnam_phone
+from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from memberships.pricing import calculate_total_price_vnd
-
-
-class QuotaPolicy(models.TextChoices):
-    EXPIRE = "expire", "Expire"
-    ROLLOVER = "rollover", "Rollover"
 
 
 class MembershipStatus(models.TextChoices):
     SCHEDULED = "scheduled", "Scheduled"
     ACTIVE = "active", "Active"
     ENDED = "ended", "Ended"
+    FROZEN = "frozen", "Frozen"
     REVOKED = "revoked", "Revoked"
 
 
@@ -197,34 +194,13 @@ TERMINAL_CSA_PURCHASE_REQUEST_STATUSES = [
     CSAPurchaseRequestStatus.REJECTED,
     CSAPurchaseRequestStatus.EXPIRED,
 ]
+CSA_PURCHASE_EXPIRY_ELAPSED = "request_expiry_elapsed"
+CSA_PURCHASE_CUSTOMER_CANCELLED = "customer_cancelled"
+CSA_PURCHASE_EXPIRED_REASONS = [CSA_PURCHASE_EXPIRY_ELAPSED, CSA_PURCHASE_CUSTOMER_CANCELLED]
 
 
 def generate_csa_purchase_request_code() -> str:
     return f"CSA-{uuid.uuid4().hex[:12].upper()}"
-
-
-class CSACustomer(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.OneToOneField(
-        settings.AUTH_USER_MODEL,
-        related_name="csa_customer",
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-    )
-    name = models.CharField(max_length=150)
-    phone_e164 = models.CharField(max_length=13, null=True, blank=True, unique=True)
-    province_code = models.CharField(max_length=2, blank=True)
-    ward_code = models.CharField(max_length=5, blank=True)
-    address = models.CharField(max_length=500, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["name", "id"]
-
-    def __str__(self) -> str:
-        return self.name
 
 
 class Product(models.Model):
@@ -270,19 +246,12 @@ class MembershipPackage(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=200)
     description = models.TextField(blank=True)
-    quota_policy = models.CharField(max_length=16, choices=QuotaPolicy.choices)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["name", "id"]
-        constraints = [
-            models.CheckConstraint(
-                condition=Q(quota_policy__in=QuotaPolicy.values),
-                name="memberships_package_policy_valid",
-            ),
-        ]
 
 
 class MembershipPackagePriceOption(models.Model):
@@ -633,6 +602,8 @@ class CSACoupon(models.Model):
 
 class CSAPurchaseRequest(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # Original purchaser provenance: retained settled guest history remains NULL.
+    # New purchases require a user at the service boundary.
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         related_name="csa_purchase_requests",
@@ -703,10 +674,6 @@ class CSAPurchaseRequest(models.Model):
     account_number_snapshot = models.CharField(max_length=19)
     account_name_snapshot = models.CharField(max_length=160)
     transfer_content = models.CharField(max_length=80, unique=True, editable=False)
-    quote_nonce = models.CharField(
-        max_length=64, unique=True, null=True, blank=True, editable=False
-    )
-    guest_token_hash = models.CharField(max_length=128, blank=True, editable=False)
     payment_config_version = models.PositiveIntegerField()
     terms_version = models.CharField(max_length=64, null=True, blank=True, editable=False)
     terms_locale = models.CharField(
@@ -770,13 +737,6 @@ class CSAPurchaseRequest(models.Model):
         on_delete=models.SET_NULL,
     )
     refund_note = models.CharField(max_length=1000, null=True, blank=True)
-    customer = models.ForeignKey(
-        CSACustomer,
-        related_name="purchase_requests",
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-    )
     membership = models.OneToOneField(
         "Membership",
         related_name="purchase_request",
@@ -819,8 +779,6 @@ class CSAPurchaseRequest(models.Model):
         "account_number_snapshot",
         "account_name_snapshot",
         "transfer_content",
-        "quote_nonce",
-        "guest_token_hash",
         "payment_config_version",
         "terms_version",
         "terms_locale",
@@ -854,6 +812,10 @@ class CSAPurchaseRequest(models.Model):
             models.UniqueConstraint(
                 fields=["phone_e164", "open_slot"],
                 name="memberships_csa_purchase_one_open_phone",
+            ),
+            models.UniqueConstraint(
+                fields=["user", "open_slot"],
+                name="memberships_csa_purchase_one_open_user",
             ),
             models.CheckConstraint(
                 condition=Q(status__in=CSAPurchaseRequestStatus.values),
@@ -951,8 +913,7 @@ class CSAPurchaseRequest(models.Model):
                         status=CSAPurchaseRequestStatus.EXPIRED,
                         expires_at__isnull=False,
                         expired_at__isnull=False,
-                        expired_reason="request_expiry_elapsed",
-                        customer__isnull=True,
+                        expired_reason__in=CSA_PURCHASE_EXPIRED_REASONS,
                         membership__isnull=True,
                         approved_at__isnull=True,
                         approved_by__isnull=True,
@@ -989,11 +950,7 @@ class CSAPurchaseRequest(models.Model):
             option = self.price_option
             if option.package_id != self.package_id:
                 errors["price_option"] = "Price option does not belong to the selected package."
-            if (
-                self._state.adding
-                and not self.quote_nonce
-                and (not self.package.is_active or not option.is_active)
-            ):
+            if self._state.adding and (not self.package.is_active or not option.is_active):
                 errors["price_option"] = "Package and price option must be active."
         terms_core = (
             self.terms_version,
@@ -1105,6 +1062,7 @@ class CSAPurchasePayment(models.Model):
     )
 
     class Meta:
+        indexes = [models.Index(fields=["confirmed_at"], name="csa_payment_confirmed_idx")]
         ordering = ["installment_sequence", "id"]
         constraints = [
             models.UniqueConstraint(
@@ -1249,7 +1207,9 @@ class MembershipPackageItem(models.Model):
 
 class Membership(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    customer = models.ForeignKey(CSACustomer, related_name="memberships", on_delete=models.PROTECT)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name="memberships", on_delete=models.PROTECT
+    )
     package = models.ForeignKey(
         MembershipPackage, related_name="memberships", on_delete=models.PROTECT
     )
@@ -1270,11 +1230,11 @@ class Membership(models.Model):
         default="monthly",
     )
     duration_months_snapshot = models.PositiveSmallIntegerField()
-    quota_policy_snapshot = models.CharField(max_length=16, choices=QuotaPolicy.choices)
     farmbrite_order_reference = models.CharField(max_length=120, unique=True)
     farmbrite_order_reference_key = models.CharField(max_length=240, unique=True, editable=False)
     start_date = models.DateField()
     end_date = models.DateField()
+    extension_end_date = models.DateField(null=True, blank=True)
     status = models.CharField(
         max_length=12, choices=MembershipStatus.choices, default=MembershipStatus.ACTIVE
     )
@@ -1334,7 +1294,11 @@ class Membership(models.Model):
                         current_slot=True,
                     )
                     | Q(
-                        status__in=[MembershipStatus.ENDED, MembershipStatus.REVOKED],
+                        status__in=[
+                            MembershipStatus.ENDED,
+                            MembershipStatus.REVOKED,
+                            MembershipStatus.FROZEN,
+                        ],
                         current_slot__isnull=True,
                     )
                 ),
@@ -1490,6 +1454,7 @@ class CSAContract(models.Model):
     )
 
     class Meta:
+        indexes = [models.Index(fields=["issued_at"], name="csa_contract_issued_idx")]
         ordering = ["-issued_at", "-id"]
         constraints = [
             models.CheckConstraint(
@@ -1915,6 +1880,13 @@ class MembershipCycleQuota(models.Model):
 
 
 class MembershipUsageOrder(models.Model):
+    csa_selection = models.ForeignKey(
+        "CSASelection",
+        null=True,
+        blank=True,
+        related_name="usage_history",
+        on_delete=models.PROTECT,
+    )
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     store_order = models.OneToOneField(
         "commerce.StoreOrder",
@@ -1926,7 +1898,6 @@ class MembershipUsageOrder(models.Model):
     membership = models.ForeignKey(
         Membership, related_name="usage_orders", on_delete=models.PROTECT
     )
-    customer = models.ForeignKey(CSACustomer, related_name="usage_orders", on_delete=models.PROTECT)
     idempotency_key = models.UUIDField()
     status = models.CharField(
         max_length=12, choices=UsageOrderStatus.choices, default=UsageOrderStatus.APPLIED
@@ -1945,7 +1916,6 @@ class MembershipUsageOrder(models.Model):
         ordering = ["-created_at", "-id"]
         indexes = [
             models.Index(fields=["membership", "-created_at"]),
-            models.Index(fields=["customer", "-created_at"]),
         ]
         constraints = [
             models.UniqueConstraint(
@@ -2018,8 +1988,17 @@ class MembershipUsageReversal(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class StoreVoucherWindow(models.Model):
+    """At most one minute of voucher request times per buyer, shared across workers."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, primary_key=True, related_name="+", on_delete=models.CASCADE
+    )
+    timestamps = models.JSONField(default=list)
+
+
 class CouponUsage(models.Model):
-    """One source per consumption; NULL slot permits reuse after release on MySQL."""
+    """One CSA purchase or Store order per use; NULL slot permits reuse after release on MySQL."""
 
     coupon = models.ForeignKey(CSACoupon, related_name="usages", on_delete=models.PROTECT)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT)
@@ -2041,10 +2020,8 @@ class CouponUsage(models.Model):
                 fields=["coupon", "user", "active_slot"], name="coupon_user_active_unique"
             ),
             models.CheckConstraint(
-                condition=(
-                    Q(purchase_request__isnull=False, store_order__isnull=True)
-                    | Q(purchase_request__isnull=True, store_order__isnull=False)
-                ),
+                condition=Q(purchase_request__isnull=False, store_order__isnull=True)
+                | Q(purchase_request__isnull=True, store_order__isnull=False),
                 name="coupon_usage_one_source",
             ),
             models.CheckConstraint(
@@ -2067,3 +2044,223 @@ class CouponUsage(models.Model):
                 name="coupon_usage_release_consistent",
             ),
         ]
+
+
+class CSARoundConfiguration(models.Model):
+    class Mode(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        AUTO = "auto", "Automatic publishing"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=200)
+    opens_at = models.DateTimeField()
+    closes_at = models.DateTimeField()
+    delivery_date = models.DateField()
+    draft_companion_delivery_enabled = models.BooleanField(default=False)
+    draft_companion_delivery_cutoff = models.DateTimeField(null=True, blank=True)
+    recurrence_mode = models.CharField(max_length=5, choices=Mode.choices, null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    next_week = models.PositiveIntegerField(default=1)
+    next_create_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    version = models.PositiveIntegerField(default=1)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(recurrence_mode__isnull=True)
+                | Q(recurrence_mode__in=["draft", "auto"]),
+                name="csa_configuration_mode_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(next_create_at__isnull=True)
+                | Q(
+                    recurrence_mode__isnull=False,
+                    published_at__isnull=False,
+                    cancelled_at__isnull=True,
+                ),
+                name="csa_configuration_can_generate",
+            ),
+            models.CheckConstraint(
+                condition=Q(next_week__gt=0), name="csa_configuration_week_positive"
+            ),
+        ]
+
+    @property
+    def status(self):
+        if self.cancelled_at is not None:
+            return "cancelled"
+        return "published" if self.published_at is not None else "draft"
+
+
+class CSARound(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sequence = models.PositiveIntegerField(unique=True)
+    name = models.CharField(max_length=200)
+    opens_at = models.DateTimeField()
+    closes_at = models.DateTimeField()
+    delivery_date = models.DateField()
+    companion_delivery_enabled = models.BooleanField(default=False)
+    companion_delivery_cutoff = models.DateTimeField(null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancellation_reason = models.TextField(blank=True, default="")
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="cancelled_csa_rounds",
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    configuration = models.ForeignKey(
+        CSARoundConfiguration, related_name="rounds", on_delete=models.PROTECT
+    )
+    recurrence_week = models.PositiveIntegerField()
+    version = models.PositiveIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["sequence"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(closes_at__gt=models.F("opens_at")), name="csa_round_open_before_close"
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    delivery_date__gt=TruncDate(
+                        models.F("closes_at") + timedelta(hours=7), tzinfo=UTC
+                    )
+                ),
+                name="csa_round_close_before_delivery",
+            ),
+            models.CheckConstraint(
+                condition=Q(companion_delivery_cutoff__isnull=True)
+                | Q(
+                    delivery_date__gt=TruncDate(
+                        models.F("companion_delivery_cutoff") + timedelta(hours=7), tzinfo=UTC
+                    )
+                ),
+                name="csa_companion_cutoff_before_delivery",
+            ),
+            models.CheckConstraint(
+                condition=Q(companion_delivery_enabled=False)
+                | Q(companion_delivery_cutoff__isnull=False),
+                name="csa_companion_enabled_has_cutoff",
+            ),
+            models.UniqueConstraint(
+                fields=["configuration", "recurrence_week"],
+                name="csa_round_unique_configuration_week",
+            ),
+        ]
+
+
+class CSASelection(models.Model):
+    class State(models.TextChoices):
+        SELECTING = "selecting", "Selecting"
+        LOCKED = "locked", "Locked"
+        RESELECTING = "reselecting", "Reselecting"
+        CONFIRMED = "confirmed", "Confirmed"
+        CANCELLED = "cancelled", "Cancelled"
+        DELIVERED = "delivered", "Delivered"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    round = models.ForeignKey(CSARound, related_name="selections", on_delete=models.PROTECT)
+    membership = models.ForeignKey(
+        Membership, related_name="csa_selections", on_delete=models.PROTECT
+    )
+    state = models.CharField(max_length=16, choices=State.choices, default=State.SELECTING)
+    order = models.OneToOneField(
+        "commerce.StoreOrder",
+        null=True,
+        blank=True,
+        related_name="csa_selection",
+        on_delete=models.PROTECT,
+    )
+    current_usage = models.OneToOneField(
+        MembershipUsageOrder,
+        null=True,
+        blank=True,
+        related_name="current_csa_selection",
+        on_delete=models.PROTECT,
+    )
+    reopen_until = models.DateTimeField(null=True, blank=True)
+    revision = models.PositiveIntegerField(default=0)
+    locale = models.CharField(max_length=2, default="vi")
+    address_snapshot = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["round", "membership"], name="csa_round_membership_unique"
+            )
+        ]
+
+
+class CSASelectionLine(models.Model):
+    selection = models.ForeignKey(CSASelection, related_name="lines", on_delete=models.CASCADE)
+    product = models.ForeignKey("commerce.Product", on_delete=models.PROTECT)
+    quantity = models.PositiveIntegerField()
+    snapshot = models.JSONField()
+
+    class Meta:
+        ordering = ["product_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["selection", "product"], name="csa_selection_product_unique"
+            ),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="csa_selection_qty_positive"),
+        ]
+
+
+class CSAStockHold(models.Model):
+    selection = models.ForeignKey(
+        CSASelection, related_name="stock_holds", on_delete=models.CASCADE
+    )
+    product = models.ForeignKey("commerce.Product", on_delete=models.PROTECT)
+    farm = models.ForeignKey(
+        "farms.Farm", null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    quantity = models.PositiveIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["selection", "product"], name="csa_stock_hold_unique"),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="csa_stock_hold_positive"),
+        ]
+
+
+class CSAQuotaHold(models.Model):
+    selection = models.ForeignKey(
+        CSASelection, related_name="quota_holds", on_delete=models.CASCADE
+    )
+    cycle_quota = models.ForeignKey(MembershipCycleQuota, on_delete=models.PROTECT)
+    units = models.DecimalField(max_digits=14, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["selection", "cycle_quota"], name="csa_quota_hold_unique"
+            ),
+            models.CheckConstraint(condition=Q(units__gt=0), name="csa_quota_hold_positive"),
+        ]
+
+
+class CSASelectionEvent(models.Model):
+    selection = models.ForeignKey(CSASelection, related_name="events", on_delete=models.PROTECT)
+    action = models.CharField(max_length=40)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    context = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+
+class CSARoundScheduleLock(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)

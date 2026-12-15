@@ -60,6 +60,7 @@ def make_product(
         retail_price_vnd=price,
         csa_quota_cost=2 if quota_group else 0,
         primary_image=image or make_image(slug),
+        status="active" if published else "draft" if active else "discontinued",
         is_active=active,
         is_published=published,
     )
@@ -126,17 +127,21 @@ def test_public_store_hides_non_public_products_and_inactive_ancestors():
 
 
 @pytest.mark.django_db
-def test_public_store_categories_include_only_usable_tree():
+@pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
+def test_public_store_categories_include_only_usable_tree(headers):
     client = APIClient()
     root = make_category("root", sort_order=2)
     branch = make_category("branch", parent=root, sort_order=1)
     leaf = make_category("leaf", parent=branch, sort_order=3)
     unused = make_category("unused", sort_order=0)
     make_product("tomato", leaf)
+    make_product("carrot", leaf)
 
-    response = client.get("/api/v1/public/store-categories?locale=en")
+    with CaptureQueriesContext(connection) as queries:
+        response = client.get("/api/v1/public/store-categories?locale=en", **headers)
 
     assert response.status_code == 200
+    assert len(queries) <= 4
     assert response.json() == {
         "data": [
             {
@@ -201,6 +206,7 @@ def test_public_store_list_returns_localized_card_contract():
         "sku": "TOMATO",
         "name": "VI tomato",
         "alternate_name": "EN tomato",
+        "subtitle": "",
         "short_description": "Mô tả ngắn",
         "retail_price_vnd": 45_000,
         "available_quantity": 0,
@@ -238,7 +244,7 @@ def test_public_store_list_returns_localized_card_contract():
 
 
 @pytest.mark.django_db
-def test_public_store_sums_only_current_stock_from_active_farms_and_links():
+def test_public_store_reports_highest_farm_capacity_from_current_stock():
     category = make_category("stocked-vegetables")
     product = make_product("stocked-tomato", category)
     today = timezone.localdate()
@@ -260,7 +266,12 @@ def test_public_store_sums_only_current_stock_from_active_farms_and_links():
             location_en="Da Lat",
             is_active=farm_active,
         )
-        relation = FarmProduct.objects.create(farm=farm, product=product, is_active=link_active)
+        relation = FarmProduct.objects.create(
+            farm=farm,
+            product=product,
+            is_active=link_active,
+            removed_at=None if link_active else timezone.now(),
+        )
         FarmProductStockBatch.objects.create(
             farm_product=relation,
             start_date=today + timedelta(days=start_offset),
@@ -285,8 +296,8 @@ def test_public_store_sums_only_current_stock_from_active_farms_and_links():
     assert detail.status_code == 200
     assert listed["Cache-Control"] == "private, no-store"
     assert detail["Cache-Control"] == "private, no-store"
-    assert listed.json()["data"][0]["available_quantity"] == 25
-    assert detail.json()["data"]["available_quantity"] == 25
+    assert listed.json()["data"][0]["available_quantity"] == 15
+    assert detail.json()["data"]["available_quantity"] == 15
 
 
 @pytest.mark.django_db
@@ -380,6 +391,34 @@ def test_public_store_rejects_invalid_or_unbounded_queries(query):
     response = APIClient().get(f"/api/v1/public/store-products{query}")
 
     assert response.status_code == 400
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("headers", [{}, {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}])
+def test_public_store_category_filter_keeps_only_the_selected_subtree(headers):
+    root = make_category("root")
+    branch = make_category("branch", parent=root)
+    leaf = make_category("leaf", parent=branch)
+    branch_leaf = make_category("branch-leaf", parent=branch)
+    sibling = make_category("sibling", parent=root)
+    outside = make_category("outside")
+    for category in (leaf, branch_leaf, sibling, outside):
+        make_product(f"{category.slug}-crop", category)
+    client = APIClient()
+
+    for category, expected_slugs in (
+        (root, {"leaf-crop", "branch-leaf-crop", "sibling-crop"}),
+        (branch, {"leaf-crop", "branch-leaf-crop"}),
+        (leaf, {"leaf-crop"}),
+    ):
+        response = client.get(
+            "/api/v1/public/store-products",
+            {"locale": "vi", "category_id": str(category.pk)},
+            **headers,
+        )
+        assert response.status_code == 200, response.json()
+        assert {item["slug"] for item in response.json()["data"]} == expected_slugs
+        assert response.json()["meta"]["total"] == len(expected_slugs)
 
 
 @pytest.mark.django_db

@@ -2,6 +2,7 @@
 
 import threading
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from django.contrib.auth.models import Group
@@ -16,18 +17,16 @@ from memberships.models import (
     MembershipPackagePriceOption,
     MembershipPaymentPlan,
     Product,
-    QuotaPolicy,
 )
 from memberships.payment_plans import PaymentPlanValidationError, set_admin_payment_plan_active
 from memberships.purchases import update_membership_payment_settings
 from memberships.terms import get_current_csa_terms
+from tests.csa_helpers import create_csa_user
 
 
 @pytest.fixture
 def option():
-    package = MembershipPackage.objects.create(
-        name="CSA", description="Vegetables", quota_policy=QuotaPolicy.EXPIRE
-    )
+    package = MembershipPackage.objects.create(name="CSA", description="Vegetables")
     product = Product.objects.create(name="Vegetables", unit_size=Decimal("1"))
     MembershipPackageItem.objects.create(package=package, product=product, quota_units=1)
     return MembershipPackagePriceOption.objects.create(
@@ -208,17 +207,15 @@ def test_used_plan_cannot_be_edited_or_deleted(
         direct_transfer_enabled=True,
     )
     terms = get_current_csa_terms("vi")
-    public = APIClient().post(
+    buyer = create_csa_user(name="Buyer", phone_e164="+84912345678", address="12 Main Street")
+    buyer_client = APIClient()
+    buyer_client.force_authenticate(buyer, token=SimpleNamespace(scope="profile email"))
+    public = buyer_client.post(
         "/api/v1/public/csa-purchase-requests",
         {
             "package_id": str(option.package_id),
             "price_option_id": str(option.pk),
             "payment_plan_id": plan_id,
-            "name": "Buyer",
-            "phone": "0912345678",
-            "province_code": "66",
-            "ward_code": "22015",
-            "address": "12 Main Street",
             "terms_accepted": True,
             "terms_version": terms["version"],
             "terms_hash": terms["hash"],

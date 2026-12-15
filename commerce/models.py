@@ -2,9 +2,18 @@ import uuid
 
 from django.conf import settings
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
+from django.db.models.lookups import Exact
+from django.utils import timezone
 
+from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
+from commerce.sale_quantity import STORE_CHECKOUT_MAX_QUANTITY as STORE_CHECKOUT_MAX_QUANTITY
+
+STORE_CHECKOUT_MAX_LINES = 50
+STORE_LEGACY_ALLOCATION_MAX_QUANTITY = 999_999
 PUBLIC_STORE_MAX_PRICE_VND = 1_000_000_000
+# Order clients use safe integer arithmetic even for VND serialized as strings.
+MAX_STORE_ORDER_AMOUNT_VND = 9_007_199_254_740_991
 
 
 class CatalogTreeLock(models.Model):
@@ -54,8 +63,8 @@ class ShippingAddress(models.Model):
         related_name="shipping_address",
         on_delete=models.CASCADE,
     )
-    recipient_name = models.CharField(max_length=200)
-    phone_number = models.CharField(max_length=32)
+    recipient_name = models.CharField(max_length=200, blank=True)
+    phone_number = models.CharField(max_length=32, blank=True)
     province_code = models.CharField(max_length=2)
     ward_code = models.CharField(max_length=5)
     address = models.CharField(max_length=500)
@@ -114,6 +123,15 @@ class CategoryTranslation(models.Model):
         return f"{self.category.slug} ({self.locale})"
 
 
+class ProductStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    ACTIVE = "active", "Active"
+    DISCONTINUED = "discontinued", "Discontinued"
+
+
+HISTORICAL_ORDER_PRODUCT_STATUSES = (ProductStatus.ACTIVE, ProductStatus.DISCONTINUED)
+
+
 class Product(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     category = models.ForeignKey(Category, related_name="products", on_delete=models.PROTECT)
@@ -126,6 +144,10 @@ class Product(models.Model):
     )
     sku = models.CharField(max_length=80, unique=True)
     slug = models.SlugField(max_length=180, unique=True)
+    sale_mode = models.CharField(
+        max_length=6, choices=SaleMode.choices, default=SaleMode.UNIT, db_default="unit"
+    )
+    min_order_quantity = models.PositiveIntegerField(null=True, blank=True)
     unit_size = models.DecimalField(max_digits=10, decimal_places=3)
     unit_label_vi = models.CharField(max_length=40)
     unit_label_en = models.CharField(max_length=40)
@@ -140,12 +162,32 @@ class Product(models.Model):
     )
     is_active = models.BooleanField(default=True)
     is_published = models.BooleanField(default=False)
+    # Legacy columns mirror status during rollout and rollback.
+    status = models.CharField(max_length=12, choices=ProductStatus, default=ProductStatus.DRAFT)
+    version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["-updated_at", "id"]
         constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(sale_mode=SaleMode.UNIT, min_order_quantity__isnull=True)
+                    | Q(
+                        sale_mode=SaleMode.WEIGHT,
+                        min_order_quantity__isnull=False,
+                        min_order_quantity__gte=1,
+                        min_order_quantity__lte=MAX_BASE_QUANTITY,
+                        csa_quota_group__isnull=True,
+                        csa_quota_cost=0,
+                        unit_size=1,
+                        unit_label_vi="kg",
+                        unit_label_en="kg",
+                    )
+                ),
+                name="commerce_product_sale_quantity",
+            ),
             models.CheckConstraint(
                 condition=Q(unit_size__gt=0), name="commerce_product_unit_positive"
             ),
@@ -163,6 +205,18 @@ class Product(models.Model):
                 condition=Q(is_published=False) | Q(is_active=True),
                 name="commerce_product_published_active",
             ),
+            models.CheckConstraint(
+                condition=Q(status__in=ProductStatus.values),
+                name="commerce_product_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status=ProductStatus.DRAFT, is_active=True, is_published=False)
+                    | Q(status=ProductStatus.ACTIVE, is_active=True, is_published=True)
+                    | Q(status=ProductStatus.DISCONTINUED, is_active=False, is_published=False)
+                ),
+                name="commerce_product_status_legacy_flags_match",
+            ),
         ]
 
     def __str__(self):
@@ -173,8 +227,10 @@ class ProductTranslation(models.Model):
     product = models.ForeignKey(Product, related_name="translations", on_delete=models.CASCADE)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     name = models.CharField(max_length=200)
+    subtitle = models.CharField(max_length=150, blank=True, default="", db_default="")
     short_description = models.CharField(max_length=800, blank=True)
     description = models.TextField(blank=True)
+    description_document = models.JSONField(null=True, blank=True)
 
     class Meta:
         ordering = ["locale", "id"]
@@ -193,10 +249,15 @@ class ProductTranslation(models.Model):
 
 
 class StoreOrderStatus(models.TextChoices):
-    PAYMENT_PENDING = "payment_pending", "Payment pending"
     PENDING_REVIEW = "pending_review", "Pending review"
+    # Confirmed by an Admin; stock is still only held until the quantities are prepared.
+    PREPARING = "preparing", "Preparing"
+    # Quantities prepared, stock taken and the total final.
     PENDING_DELIVERY = "pending_delivery", "Pending delivery"
+    SHIPPING = "shipping", "Shipping"
+    # Delivered and waiting for the Admin to confirm the payment collected on delivery.
     DELIVERED = "delivered", "Delivered"
+    COMPLETED = "completed", "Completed"
     CANCELLED = "cancelled", "Cancelled"
 
 
@@ -204,13 +265,71 @@ class StorePaymentStatus(models.TextChoices):
     NOT_REQUIRED = "not_required", "Not required"
     UNCONFIRMED = "unconfirmed", "Unconfirmed"
     RECEIVED = "received", "Received"
-    REFUND_REQUIRED = "refund_required", "Refund required"
+    # The order was cancelled after the payment arrived and the Admin paid it back.
     REFUNDED = "refunded", "Refunded"
+
+
+class StoreOrderSource(models.TextChoices):
+    """Who created the order; set once and never changed."""
+
+    CUSTOMER = "customer", "Customer"
+    ADMIN = "admin", "Admin"
+    CSA_ROUND = "csa_round", "CSA round"
+
+
+class StoreOrderInitialStatus(models.TextChoices):
+    """Where an Admin-created order starts; later transitions follow the usual lifecycle."""
+
+    PREPARING = "preparing", "Preparing"
+    DELIVERED = "delivered", "Delivered"
+
+
+class StorePaymentMethod(models.TextChoices):
+    BANK_TRANSFER = "bank_transfer", "Bank transfer"
+    CASH = "cash", "Cash"
 
 
 class StoreStockMovementKind(models.TextChoices):
     SALE = "sale", "Sale"
     RESTOCK = "restock", "Restock"
+
+
+class StoreStockMovementCause(models.TextChoices):
+    """Why a movement happened, when not by the plain order flow."""
+
+    NONE = "", "Order flow"
+    ORDER_DELETED = "order_deleted", "Order deleted"
+
+
+class VisibleStoreOrderManager(models.Manager):
+    """Orders an Admin has not deleted. Deleted orders stay for stock history only."""
+
+    def get_queryset(self):
+        return super().get_queryset().filter(deleted_at__isnull=True)
+
+
+class AllStoreOrderManager(models.Manager):
+    """Every order, deleted ones included."""
+
+
+def store_order_reference(rows, prefix):
+    """The order behind ``rows`` to name in a blocker, preferring one still shown.
+
+    ``prefix`` is the lookup path to the order ("order__" or "line__order__"). A deleted
+    order can still block, as stock history; it is flagged so clients do not link to it.
+    """
+    row = (
+        rows.order_by(F(f"{prefix}deleted_at").asc(nulls_first=True), "pk")
+        .values(f"{prefix}id", f"{prefix}reference_code", f"{prefix}deleted_at")
+        .first()
+    )
+    if row is None:
+        return None
+    return {
+        "id": str(row[f"{prefix}id"]),
+        "label": row[f"{prefix}reference_code"],
+        "deleted": row[f"{prefix}deleted_at"] is not None,
+    }
 
 
 class StoreOrder(models.Model):
@@ -226,6 +345,21 @@ class StoreOrder(models.Model):
     )
     create_idempotency_key = models.UUIDField(unique=True, editable=False)
     request_fingerprint = models.CharField(max_length=64, editable=False)
+    admin_creation_receipt = models.OneToOneField(
+        "content.AdminCreationReceipt", null=True, editable=False, on_delete=models.PROTECT
+    )
+    source = models.CharField(max_length=12, choices=StoreOrderSource.choices, editable=False)
+    # When the order was placed: now for customer orders, the admin-entered date otherwise.
+    placed_at = models.DateTimeField(default=timezone.now, editable=False)
+    # The status an Admin-created order started at; blank for the other sources.
+    admin_initial_status = models.CharField(
+        max_length=20, blank=True, choices=StoreOrderInitialStatus.choices, editable=False
+    )
+    # Chosen when the Admin confirms the payment collected on delivery.
+    payment_method = models.CharField(
+        max_length=20, blank=True, choices=StorePaymentMethod.choices, editable=False
+    )
+    admin_note = models.CharField(max_length=2000, blank=True, editable=False)
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
     phone_e164_snapshot = models.CharField(max_length=16)
@@ -235,38 +369,68 @@ class StoreOrder(models.Model):
     status = models.CharField(
         max_length=20,
         choices=StoreOrderStatus.choices,
-        default=StoreOrderStatus.PAYMENT_PENDING,
+        default=StoreOrderStatus.PENDING_REVIEW,
     )
     payment_status = models.CharField(
         max_length=20,
         choices=StorePaymentStatus.choices,
         default=StorePaymentStatus.UNCONFIRMED,
     )
-    coupon = models.ForeignKey(
-        "memberships.CSACoupon", null=True, blank=True, editable=False, on_delete=models.PROTECT
-    )
-    coupon_snapshot = models.JSONField(null=True, blank=True, editable=False)
-    discount_amount_vnd = models.PositiveBigIntegerField(default=0, editable=False)
+    # Current amounts: as ordered until the quantities are prepared, then as prepared.
     subtotal_vnd = models.PositiveBigIntegerField()
     shipping_fee_vnd = models.PositiveBigIntegerField()
     total_vnd = models.PositiveBigIntegerField()
+    # Amounts when the order was placed, kept to show "ordered -> prepared".
+    ordered_subtotal_vnd = models.PositiveBigIntegerField(editable=False)
+    ordered_total_vnd = models.PositiveBigIntegerField(editable=False)
+    # A discount code on the cash goods; its terms are kept to recompute at preparation.
+    coupon = models.ForeignKey(
+        "memberships.CSACoupon",
+        null=True,
+        blank=True,
+        related_name="store_orders",
+        on_delete=models.PROTECT,
+    )
+    coupon_snapshot = models.JSONField(null=True, blank=True, editable=False)
+    discount_amount_vnd = models.PositiveBigIntegerField(db_default=0, default=0)
+    ordered_discount_amount_vnd = models.PositiveBigIntegerField(
+        db_default=0, default=0, editable=False
+    )
+    delivery_date = models.DateField(null=True, blank=True)
+    shipping_benefit_snapshot = models.JSONField(null=True, blank=True, editable=False)
     shipping_discount_reason = models.CharField(max_length=80, blank=True)
-    bank_bin_snapshot = models.CharField(max_length=6, blank=True)
-    bank_name_snapshot = models.CharField(max_length=160, blank=True)
-    account_number_snapshot = models.CharField(max_length=19, blank=True)
-    account_name_snapshot = models.CharField(max_length=160, blank=True)
-    payment_config_version = models.PositiveIntegerField(null=True, blank=True)
-    transfer_content = models.CharField(max_length=80, unique=True, null=True, blank=True)
     guest_access_token_hash = models.CharField(max_length=64, blank=True, editable=False)
-    expires_at = models.DateTimeField(null=True, blank=True)
-    transfer_reported_at = models.DateTimeField(null=True, blank=True)
+    share_token = models.CharField(max_length=64, unique=True, null=True, editable=False)
     payment_received_at = models.DateTimeField(null=True, blank=True)
-    approved_at = models.DateTimeField(null=True, blank=True)
-    approved_by = models.ForeignKey(
+    payment_received_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
         blank=True,
-        related_name="store_orders_approved",
+        related_name="store_payments_received",
+        on_delete=models.SET_NULL,
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_confirmed",
+        on_delete=models.SET_NULL,
+    )
+    prepared_at = models.DateTimeField(null=True, blank=True)
+    prepared_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_prepared",
+        on_delete=models.SET_NULL,
+    )
+    shipping_at = models.DateTimeField(null=True, blank=True)
+    shipping_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_shipped",
         on_delete=models.SET_NULL,
     )
     delivered_at = models.DateTimeField(null=True, blank=True)
@@ -287,27 +451,106 @@ class StoreOrder(models.Model):
     )
     cancellation_reason = models.TextField(blank=True)
     reconciliation_note = models.TextField(blank=True)
-    refunded_at = models.DateTimeField(null=True, blank=True)
-    refunded_by = models.ForeignKey(
+    # Soft deletion of an Admin-created order: hidden everywhere, kept for stock history.
+    deleted_at = models.DateTimeField(null=True, blank=True, editable=False)
+    deleted_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
         blank=True,
-        related_name="store_orders_refunded",
+        editable=False,
+        related_name="deleted_store_orders",
         on_delete=models.SET_NULL,
     )
-    refund_amount_vnd = models.PositiveBigIntegerField(null=True, blank=True)
-    refund_note = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = VisibleStoreOrderManager()
+    # Sees deleted orders too: the delete service and stock history.
+    all_objects = AllStoreOrderManager()
+
     class Meta:
+        # Related lookups (line.order) still reach a deleted order.
+        base_manager_name = "all_objects"
         ordering = ["-created_at", "-id"]
         indexes = [
-            models.Index(fields=["status", "expires_at"], name="commerce_order_expiry_idx"),
+            models.Index(fields=["payment_received_at"], name="store_payment_received_idx"),
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
+            models.Index(fields=["placed_at", "id"], name="commerce_order_placed_idx"),
         ]
         constraints = [
+            models.CheckConstraint(
+                condition=Q(source__in=StoreOrderSource.values),
+                name="store_order_source_valid",
+            ),
+            models.CheckConstraint(
+                # Only Admin-created orders have a creation receipt and a starting status.
+                condition=(
+                    Q(source=StoreOrderSource.ADMIN, admin_creation_receipt__isnull=False)
+                    & ~Q(admin_initial_status="")
+                )
+                | (
+                    ~Q(source=StoreOrderSource.ADMIN)
+                    & Q(admin_creation_receipt__isnull=True, admin_initial_status="")
+                ),
+                name="store_order_admin_source_complete",
+            ),
+            models.CheckConstraint(
+                condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(total_vnd=0),
+                name="store_csa_round_order_free",
+            ),
+            models.CheckConstraint(
+                # The order keeps a copy of its round's delivery date (see csa_rounds).
+                condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(delivery_date__isnull=False),
+                name="store_csa_round_order_dated",
+            ),
+            models.CheckConstraint(
+                condition=Q(admin_initial_status__in=["", *StoreOrderInitialStatus.values]),
+                name="store_order_initial_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(payment_method__in=["", *StorePaymentMethod.values]),
+                name="store_order_payment_method_valid",
+            ),
+            models.CheckConstraint(
+                # A method is recorded exactly when payment was received, even if refunded after.
+                condition=(
+                    Q(
+                        payment_status__in=[
+                            StorePaymentStatus.RECEIVED,
+                            StorePaymentStatus.REFUNDED,
+                        ],
+                        payment_received_at__isnull=False,
+                    )
+                    & ~Q(payment_method="")
+                )
+                | (
+                    ~Q(
+                        payment_status__in=[
+                            StorePaymentStatus.RECEIVED,
+                            StorePaymentStatus.REFUNDED,
+                        ]
+                    )
+                    & Q(payment_method="")
+                ),
+                name="store_order_payment_method_when_received",
+            ),
+            models.CheckConstraint(
+                condition=~Q(payment_status=StorePaymentStatus.REFUNDED)
+                | Q(status=StoreOrderStatus.CANCELLED),
+                name="store_order_refunded_cancelled",
+            ),
+            models.CheckConstraint(
+                # Completed means nothing is left to collect.
+                condition=~Q(status=StoreOrderStatus.COMPLETED)
+                | Q(
+                    payment_status__in=[
+                        StorePaymentStatus.RECEIVED,
+                        StorePaymentStatus.NOT_REQUIRED,
+                    ]
+                ),
+                name="store_order_completed_settled",
+            ),
             models.CheckConstraint(
                 condition=Q(status__in=StoreOrderStatus.values),
                 name="commerce_store_order_status_valid",
@@ -316,24 +559,43 @@ class StoreOrder(models.Model):
                 condition=Q(payment_status__in=StorePaymentStatus.values),
                 name="commerce_store_payment_status_valid",
             ),
+            # Written as additions: MySQL fails an unsigned subtraction that goes negative.
             models.CheckConstraint(
-                condition=Q(
-                    total_vnd=models.F("subtotal_vnd")
-                    - models.F("discount_amount_vnd")
-                    + models.F("shipping_fee_vnd")
+                condition=Exact(
+                    models.F("total_vnd") + models.F("discount_amount_vnd"),
+                    models.F("subtotal_vnd") + models.F("shipping_fee_vnd"),
                 ),
                 name="commerce_store_order_total_exact",
             ),
             models.CheckConstraint(
                 condition=Q(
-                    discount_amount_vnd__gte=0, discount_amount_vnd__lte=models.F("subtotal_vnd")
+                    Exact(
+                        models.F("ordered_total_vnd") + models.F("ordered_discount_amount_vnd"),
+                        models.F("ordered_subtotal_vnd") + models.F("shipping_fee_vnd"),
+                    ),
+                    subtotal_vnd__lte=models.F("ordered_subtotal_vnd"),
+                ),
+                name="store_order_ordered_total_exact",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    discount_amount_vnd__lte=models.F("subtotal_vnd"),
+                    ordered_discount_amount_vnd__lte=models.F("ordered_subtotal_vnd"),
                 ),
                 name="store_discount_within_subtotal",
             ),
             models.CheckConstraint(
-                condition=(
-                    Q(coupon__isnull=True, coupon_snapshot__isnull=True, discount_amount_vnd=0)
-                    | Q(coupon__isnull=False, coupon_snapshot__isnull=False)
+                condition=Q(
+                    coupon__isnull=True,
+                    coupon_snapshot__isnull=True,
+                    discount_amount_vnd=0,
+                    ordered_discount_amount_vnd=0,
+                )
+                | Q(
+                    coupon__isnull=False,
+                    coupon_snapshot__isnull=False,
+                    buyer_user__isnull=False,
+                    source=StoreOrderSource.CUSTOMER,
                 ),
                 name="store_coupon_snapshot_complete",
             ),
@@ -341,6 +603,11 @@ class StoreOrder(models.Model):
 
     def __str__(self):
         return self.reference_code
+
+    @property
+    def has_no_stock_sources(self):
+        """Orders an Admin created as already delivered never touched Farm stock."""
+        return self.admin_initial_status == StoreOrderInitialStatus.DELIVERED
 
 
 class StoreOrderLine(models.Model):
@@ -350,9 +617,16 @@ class StoreOrderLine(models.Model):
     position = models.PositiveSmallIntegerField()
     sku_snapshot = models.CharField(max_length=80)
     name_snapshot = models.CharField(max_length=200)
+    # NULL identifies legacy lines that only captured the order language.
+    names_snapshot = models.JSONField(null=True, editable=False)
+    sale_mode_snapshot = models.CharField(
+        max_length=6, choices=SaleMode.choices, default=SaleMode.UNIT, db_default="unit"
+    )
     unit_size_snapshot = models.DecimalField(max_digits=10, decimal_places=3)
     unit_label_snapshot = models.CharField(max_length=40)
+    unit_labels_snapshot = models.JSONField(null=True, editable=False)
     unit_price_vnd_snapshot = models.PositiveBigIntegerField()
+    # Current quantities: as ordered until prepared, then as prepared (never more).
     quantity = models.PositiveIntegerField()
     quota_group = models.ForeignKey(
         "memberships.Product",
@@ -366,6 +640,11 @@ class StoreOrderLine(models.Model):
     quota_units = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     cash_quantity = models.PositiveIntegerField()
     cash_subtotal_vnd = models.PositiveBigIntegerField()
+    # As ordered, kept to show "ordered -> prepared".
+    ordered_quantity = models.PositiveIntegerField(editable=False)
+    ordered_quota_quantity = models.PositiveIntegerField(editable=False)
+    ordered_cash_quantity = models.PositiveIntegerField(editable=False)
+    ordered_cash_subtotal_vnd = models.PositiveBigIntegerField(editable=False)
 
     class Meta:
         ordering = ["position", "id"]
@@ -380,12 +659,35 @@ class StoreOrderLine(models.Model):
                 condition=Q(quantity__gt=0), name="commerce_order_line_qty_positive"
             ),
             models.CheckConstraint(
+                condition=(
+                    Q(sale_mode_snapshot=SaleMode.UNIT)
+                    | Q(
+                        sale_mode_snapshot=SaleMode.WEIGHT,
+                        quota_group__isnull=True,
+                        quota_cost_snapshot=0,
+                        quota_quantity=0,
+                        quota_units=0,
+                    )
+                ),
+                name="commerce_order_line_sale_mode",
+            ),
+            models.CheckConstraint(
                 condition=Q(quota_cost_snapshot__gte=0, quota_units__gte=0),
                 name="commerce_order_line_quota_nonnegative",
             ),
             models.CheckConstraint(
                 condition=Q(cash_quantity=models.F("quantity") - models.F("quota_quantity")),
                 name="commerce_order_line_split_exact",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    ordered_cash_quantity=models.F("ordered_quantity")
+                    - models.F("ordered_quota_quantity"),
+                    quantity__lte=models.F("ordered_quantity"),
+                    quota_quantity__lte=models.F("ordered_quota_quantity"),
+                    cash_quantity__lte=models.F("ordered_cash_quantity"),
+                ),
+                name="commerce_order_line_within_ordered",
             ),
         ]
 
@@ -399,6 +701,9 @@ class StoreStockReservation(models.Model):
     )
     product = models.ForeignKey(
         Product, related_name="store_stock_reservations", on_delete=models.PROTECT
+    )
+    farm = models.ForeignKey(
+        "farms.Farm", null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
     )
     quantity = models.PositiveIntegerField()
     released_at = models.DateTimeField(null=True, blank=True)
@@ -488,6 +793,13 @@ class StoreStockMovement(models.Model):
     )
     kind = models.CharField(max_length=12, choices=StoreStockMovementKind.choices)
     quantity = models.PositiveIntegerField()
+    cause = models.CharField(
+        max_length=16,
+        blank=True,
+        choices=StoreStockMovementCause.choices,
+        default=StoreStockMovementCause.NONE,
+        db_default=StoreStockMovementCause.NONE,
+    )
     idempotency_key = models.UUIDField()
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,

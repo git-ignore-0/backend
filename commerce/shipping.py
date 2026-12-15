@@ -1,13 +1,31 @@
+import json
 from dataclasses import dataclass
+from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
+from time import monotonic, sleep
 
-from django.db import transaction
+from django.db import OperationalError, connection, transaction
+from django.utils.crypto import salted_hmac
 
 from commerce.models import ShippingAddress, ShippingArea, ShippingProvinceRule
+from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
+from identity.admin_services import (
+    AccountConflict,
+    can_edit_account_details,
+    lock_admin_accounts,
+)
+from identity.models import User
 from members.administrative_units import province_choices, ward_choices
 
 
 class UnsupportedShippingArea(Exception):
     pass
+
+
+class ShippingAddressBusy(Exception):
+    pass
+
+
+_UNCONDITIONAL_WRITE = object()
 
 
 def _unit_names(province_code, ward_code):
@@ -43,19 +61,25 @@ class EffectiveShippingArea:
     shipping_fee_vnd: int
 
 
-def active_shipping_area(*, province_code, ward_code):
-    override = ShippingArea.objects.filter(
+def active_shipping_area(*, province_code, ward_code, lock=False, using="default"):
+    rules = ShippingProvinceRule.objects.using(using).filter(province_code=province_code)
+    overrides = ShippingArea.objects.using(using).filter(
         province_code=province_code,
         ward_code=ward_code,
-    ).first()
+    )
+    if lock:
+        # Match save_shipping_settings: province rule, then ward override.
+        rule = rules.select_for_update().first()
+        override = overrides.select_for_update().first()
+    else:
+        override = overrides.first()
     if override is not None:
         if not override.is_active:
             return None
         if override.shipping_fee_vnd is not None:
             return override
-    rule = ShippingProvinceRule.objects.filter(
-        province_code=province_code,
-    ).first()
+    if not lock:
+        rule = rules.first()
     if rule is not None and (rule.is_active or override is not None):
         return EffectiveShippingArea(rule.default_shipping_fee_vnd)
     return None
@@ -151,12 +175,33 @@ def public_shipping_area_payloads(locale):
     return result
 
 
-def shipping_address_payload(item):
+def shipping_address_version(item, *, recipient_name, phone_number):
+    try:
+        phone_number = normalize_vietnam_phone(phone_number)
+    except InvalidPhoneNumber:
+        pass  # A saved address with incomplete contact remains readable.
+    values = [
+        str(item.pk),
+        item.updated_at.isoformat(),
+        recipient_name.strip(),
+        phone_number.strip(),
+        item.province_code.strip(),
+        item.ward_code.strip(),
+        item.address.strip(),
+    ]
+    return salted_hmac(
+        "commerce.shipping-address-version",
+        json.dumps(values, ensure_ascii=False, separators=(",", ":")),
+        algorithm="sha256",
+    ).hexdigest()
+
+
+def shipping_address_payload(item, *, include_checkout_version=False):
     area = active_shipping_area(province_code=item.province_code, ward_code=item.ward_code)
-    return {
+    contact = shipping_recipient_details(item)
+    payload = {
         "id": str(item.pk),
-        "recipient_name": item.recipient_name,
-        "phone_number": item.phone_number,
+        **contact,
         "province_code": item.province_code,
         "ward_code": item.ward_code,
         "address": item.address,
@@ -165,14 +210,95 @@ def shipping_address_payload(item):
         "created_at": item.created_at.isoformat(),
         "updated_at": item.updated_at.isoformat(),
     }
+    if include_checkout_version:
+        payload["shipping_address_version"] = shipping_address_version(item, **contact)
+    return payload
 
 
-@transaction.atomic
-def save_shipping_address(*, user, data):
+def admin_shipping_address_payload(item):
+    payload = shipping_address_payload(item)
+    # Older CMS clients require nonempty legacy display fields even for location-only records.
+    for field in ("recipient_name", "phone_number"):
+        payload[field] = payload[field] or "—"
+    return payload
+
+
+def _shipping_contact_from_account(user):
+    try:
+        phone = normalize_vietnam_phone(user.login_phone_number or "")
+    except InvalidPhoneNumber:
+        phone = ""
+    return {"recipient_name": user.name.strip(), "phone_number": phone}
+
+
+def shipping_recipient_details(item, *, user=None):
+    return _shipping_contact_from_account(user if user is not None else item.user)
+
+
+def _write_shipping_address(*, user, data, expected_updated_at=_UNCONDITIONAL_WRITE):
     if (
         active_shipping_area(province_code=data["province_code"], ward_code=data["ward_code"])
         is None
     ):
         raise UnsupportedShippingArea
-    item, _created = ShippingAddress.objects.update_or_create(user=user, defaults=data)
+    item = ShippingAddress.objects.select_for_update().filter(user=user).first()
+    if item is not None and all(getattr(item, field) == value for field, value in data.items()):
+        return item
+    current_version = item.updated_at if item is not None else None
+    if expected_updated_at is not _UNCONDITIONAL_WRITE and expected_updated_at != current_version:
+        raise AccountConflict("shipping_address_changed")
+    if item is None:
+        return ShippingAddress.objects.create(
+            user=user, **data, **_shipping_contact_from_account(user)
+        )
+    for field, value in data.items():
+        setattr(item, field, value)
+    item.save(update_fields=[*data, "updated_at"])
     return item
+
+
+# Retry budget in seconds, not attempts: a slow disk can hold the winner's commit longer
+# than a fixed handful of short sleeps, which turned a plain conflict into a 503.
+_ADDRESS_WRITE_RETRY_SECONDS = 5
+
+
+def _retry_address_write(write):
+    deadline = monotonic() + _ADDRESS_WRITE_RETRY_SECONDS
+    attempt = 0
+    while True:
+        try:
+            with transaction.atomic():
+                return write()
+        except OperationalError as error:
+            sqlite_code = getattr(error.__cause__, "sqlite_errorcode", 0)
+            if connection.vendor != "sqlite" or sqlite_code & 0xFF not in {
+                SQLITE_BUSY,
+                SQLITE_LOCKED,
+            }:
+                raise
+            attempt += 1
+            if monotonic() >= deadline:
+                raise ShippingAddressBusy from error
+            # Retry after rollback so the next attempt observes the winner's address version.
+            sleep(min(0.025 * attempt, 0.25))
+
+
+def save_shipping_address(*, user, data):
+    def write():
+        # Use the same User -> ShippingAddress order as CMS and checkout.
+        locked_user = User.objects.select_for_update().only("id").get(pk=user.pk)
+        return _write_shipping_address(user=locked_user, data=data)
+
+    return _retry_address_write(write)
+
+
+def save_admin_shipping_address(*, actor, user_id, data, expected_updated_at):
+    def write():
+        current_actor, user = lock_admin_accounts(actor=actor, user_id=user_id, shared_actor=True)
+        if not can_edit_account_details(user, actor=current_actor):
+            raise AccountConflict("account_target_protected")
+        return _write_shipping_address(
+            user=user, data=data, expected_updated_at=expected_updated_at
+        )
+
+    return _retry_address_write(write)
