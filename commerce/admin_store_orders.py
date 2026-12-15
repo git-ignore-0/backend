@@ -47,7 +47,9 @@ from content.creation_receipts import (
 from content.models import AdminCreationReceipt
 from farms.models import Farm, FarmProduct
 from identity.models import User
+from memberships.coupons import CouponError, store_coupon_quote
 from memberships.services import quota_availability_rows
+from memberships.voucher_usage import consume_coupon
 
 CREATION_ACTION = AdminCreationReceipt.Action.STORE_ORDER
 
@@ -234,7 +236,16 @@ def _recorded_quote(*, user, payload, products, lock=False):
     shipping_fee = payload.get("shipping_fee_vnd", suggested_fee)
     amounts = [row["subtotal"] for row in line_values]
     subtotal = None if None in amounts else sum(amounts)
-    total = None if subtotal is None or shipping_fee is None else subtotal + shipping_fee
+    # The code row is locked last, after every catalog, identity, quota and stock row.
+    coupon, coupon_snapshot, discount = None, None, 0
+    if payload.get("coupon_code") is not None and subtotal is not None:
+        try:
+            coupon, coupon_snapshot, discount = store_coupon_quote(
+                code=payload["coupon_code"], user=user, subtotal_vnd=subtotal, lock=lock
+            )
+        except CouponError as error:
+            raise StoreOrderError(error.code) from error
+    total = None if subtotal is None or shipping_fee is None else subtotal - discount + shipping_fee
     if any(value is not None and value > MAX_STORE_ORDER_AMOUNT_VND for value in (subtotal, total)):
         raise StoreOrderError("store_order_amount_out_of_range")
     if any(item.get("use_quota") for item in payload["lines"]) and (
@@ -248,6 +259,9 @@ def _recorded_quote(*, user, payload, products, lock=False):
         "address_version": _store_address_version(saved_address, address),
         "line_values": line_values,
         "subtotal": subtotal,
+        "coupon": coupon,
+        "coupon_snapshot": coupon_snapshot,
+        "discount": discount,
         "shipping_fee": shipping_fee,
         "suggested_shipping_fee": suggested_fee,
         "total": total,
@@ -315,6 +329,8 @@ def _recorded_preview(quote, payload, *, core=False):
         "shipping_address_version": quote["address_version"],
         "shipping_discount_reason": None,
         "subtotal_vnd": money(quote["subtotal"]),
+        "coupon": quote["coupon_snapshot"],
+        "discount_amount_vnd": money(quote["discount"]),
         "shipping_fee_vnd": money(quote["shipping_fee"]),
         "total_vnd": money(quote["total"]),
         "lines": lines,
@@ -475,6 +491,10 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
         locale=payload["locale"],
         **quote["address"],
         subtotal_vnd=quote["subtotal"],
+        coupon=quote["coupon"],
+        coupon_snapshot=quote["coupon_snapshot"],
+        discount_amount_vnd=quote["discount"],
+        ordered_discount_amount_vnd=quote["discount"],
         shipping_fee_vnd=quote["shipping_fee"],
         total_vnd=total,
         ordered_subtotal_vnd=quote["subtotal"],
@@ -498,6 +518,11 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
     order.confirmed_by = actor
     order.save(force_insert=True)
     lines = _create_recorded_lines(order, payload, quote)
+    if quote["coupon"]:
+        try:
+            consume_coupon(coupon=quote["coupon"], user=user, store_order=order)
+        except CouponError as error:
+            raise StoreOrderError(error.code) from error
     # The receipt claim may have waited: check the chosen Farms against stock now.
     inventory = inventory_capacity(products, now=timezone.now())
     for row in quote["line_values"]:

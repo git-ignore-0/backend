@@ -505,11 +505,17 @@ class AdminStoreOrderQuoteSerializer(CustomerNoteSerializer):
     shipping_fee_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
+    coupon_code = StoreCouponCodeField(required=False, max_length=64)
 
     def validate(self, attrs):
         if ("buyer_user_id" in attrs) == ("guest" in attrs):
             raise serializers.ValidationError("Provide exactly one of buyer_user_id or guest.")
         delivered = attrs["initial_status"] == StoreOrderInitialStatus.DELIVERED
+        # Codes follow the website: members only, and on goods still to be prepared.
+        if "coupon_code" in attrs and (delivered or "guest" in attrs):
+            raise serializers.ValidationError(
+                {"coupon_code": "Only allowed for preparing orders of an account."}
+            )
         if delivered:
             if "delivered_at" not in attrs:
                 raise serializers.ValidationError({"delivered_at": "This field is required."})

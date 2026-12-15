@@ -365,7 +365,11 @@ class StoreOrder(models.Model):
     admin_note = models.CharField(max_length=2000, blank=True, editable=False)
     # What the buyer asked for when the order was created. Never edited afterwards.
     customer_note = models.CharField(
-        max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH, blank=True, default="", editable=False
+        max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
     )
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
@@ -602,7 +606,7 @@ class StoreOrder(models.Model):
                     coupon__isnull=False,
                     coupon_snapshot__isnull=False,
                     buyer_user__isnull=False,
-                    source=StoreOrderSource.CUSTOMER,
+                    source__in=[StoreOrderSource.CUSTOMER, StoreOrderSource.ADMIN],
                 ),
                 name="store_coupon_snapshot_complete",
             ),

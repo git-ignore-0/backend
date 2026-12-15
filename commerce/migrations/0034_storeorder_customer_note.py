@@ -16,7 +16,9 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="storeorder",
             name="customer_note",
-            field=models.CharField(blank=True, default="", editable=False, max_length=120),
+            field=models.CharField(
+                blank=True, db_default="", default="", editable=False, max_length=120
+            ),
         ),
         migrations.RunPython(migrations.RunPython.noop, refuse_rollback_with_customer_note),
     ]
