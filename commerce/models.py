@@ -10,6 +10,9 @@ from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.sale_quantity import STORE_CHECKOUT_MAX_QUANTITY as STORE_CHECKOUT_MAX_QUANTITY
 
 STORE_CHECKOUT_MAX_LINES = 50
+STORE_CUSTOMER_NOTE_MAX_LENGTH = 120
+# What an Admin may now type; the column keeps its older width so existing notes stay valid.
+STORE_ADMIN_NOTE_MAX_LENGTH = 500
 STORE_LEGACY_ALLOCATION_MAX_QUANTITY = 999_999
 PUBLIC_STORE_MAX_PRICE_VND = 1_000_000_000
 # Order clients use safe integer arithmetic even for VND serialized as strings.
@@ -360,6 +363,10 @@ class StoreOrder(models.Model):
         max_length=20, blank=True, choices=StorePaymentMethod.choices, editable=False
     )
     admin_note = models.CharField(max_length=2000, blank=True, editable=False)
+    # What the buyer asked for when the order was created. Never edited afterwards.
+    customer_note = models.CharField(
+        max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH, blank=True, default="", editable=False
+    )
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
     phone_e164_snapshot = models.CharField(max_length=16)

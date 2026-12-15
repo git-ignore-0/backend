@@ -223,10 +223,15 @@ def order_payload(
     admin=False,
     admin_list=False,
     with_payment=True,
+    with_customer_note=False,
     request=None,
     now=None,
 ):
-    """``with_payment`` is off in lists: only a single order shows where to pay."""
+    """``with_payment`` is off in lists: only a single order shows where to pay.
+
+    The buyer's note goes only where the reader is the verified buyer or an Admin, so it is
+    opt-in: lists and share links never carry it.
+    """
     now = now or timezone.now()
     viewer = getattr(request, "user", None)
     lines = getattr(order, "payload_lines", None)
@@ -298,6 +303,8 @@ def order_payload(
         result["csa"] = {"round": round_payload(csa.round), "selection": selection_payload(csa)}
     if guest_token:
         result["guest_access_token"] = guest_token
+    if admin or with_customer_note:
+        result["customer_note"] = order.customer_note
     if admin or admin_list:
         if order.source == StoreOrderSource.ADMIN:
             result["creation"] = {"actor_id": _actor(order.admin_creation_receipt.actor_id)}
@@ -371,8 +378,12 @@ def order_list_queryset(rows, *, admin=False):
     )
 
 
-def public_order_response(order, request):
-    return no_store(Response({"data": order_payload(order, request=request)}))
+def public_order_response(order, request, *, with_customer_note=False):
+    return no_store(
+        Response(
+            {"data": order_payload(order, request=request, with_customer_note=with_customer_note)}
+        )
+    )
 
 
 def reconcile_public_order_lookup(order, request):
@@ -459,7 +470,11 @@ class PublicStoreCheckoutView(StoreAPIView):
             return store_error(error)
         return no_store(
             Response(
-                {"data": order_payload(order, request=request, guest_token=guest_token)},
+                {
+                    "data": order_payload(
+                        order, request=request, guest_token=guest_token, with_customer_note=True
+                    )
+                },
                 status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
             )
         )
@@ -487,7 +502,7 @@ class PublicStoreOrderCancelView(StoreAPIView):
                 if isinstance(error, StoreOrderError)
                 else StoreOrderError("store_order_not_found")
             )
-        return no_store(Response({"data": order_payload(order, request=request)}))
+        return public_order_response(order, request, with_customer_note=True)
 
 
 class SelfStoreOrderListView(StoreAPIView):
@@ -528,8 +543,8 @@ class SelfStoreOrderDetailView(StoreAPIView):
         order = get_object_or_404(StoreOrder, pk=order_id, buyer_user=request.user)
         require_order_contract(order, commerce_contract(request))
         reconcile_csa_order(order.pk)
-        return no_store(
-            Response({"data": order_payload(StoreOrder.objects.get(pk=order.pk), request=request)})
+        return public_order_response(
+            StoreOrder.objects.get(pk=order.pk), request, with_customer_note=True
         )
 
 
@@ -936,7 +951,7 @@ class PublicStoreOrderLookupView(StoreAPIView):
             token_hash=hashlib.sha256(token.encode()).hexdigest(),
             expires_at=timezone.now() + timedelta(minutes=15),
         )
-        response = public_order_response(order, request)
+        response = public_order_response(order, request, with_customer_note=True)
         response.set_cookie(
             "nfv_store_lookup",
             token,
@@ -987,7 +1002,7 @@ class PublicStoreOrderLookupCancelView(StoreAPIView):
                 if isinstance(error, StoreOrderError)
                 else StoreOrderError("store_order_not_found")
             )
-        return public_order_response(order, request)
+        return public_order_response(order, request, with_customer_note=True)
 
 
 class PublicStoreOrderLookupCurrentView(StoreAPIView):
@@ -998,7 +1013,7 @@ class PublicStoreOrderLookupCurrentView(StoreAPIView):
         if session is None:
             return store_error(StoreOrderError("store_order_not_found"))
         reconcile_public_order_lookup(session.order, request)
-        return public_order_response(session.order, request)
+        return public_order_response(session.order, request, with_customer_note=True)
 
 
 @method_decorator(sensitive_post_parameters(), name="dispatch")
@@ -1043,7 +1058,7 @@ class PublicStoreOrderDetailView(StoreAPIView):
             return store_error(error)
         reconcile_csa_order(order.pk)
         order.refresh_from_db(from_queryset=StoreOrder.objects.all())
-        return no_store(Response({"data": order_payload(order, request=request)}))
+        return public_order_response(order, request, with_customer_note=True)
 
 
 class AdminStoreOrderDeleteView(StoreAPIView):

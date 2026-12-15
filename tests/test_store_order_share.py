@@ -168,7 +168,10 @@ def test_share_lookup_matches_phone_lookup(admin, checkout):
     )
     assert legacy.status_code == 200
     assert legacy.cookies["nfv_store_lookup"]["httponly"]
-    assert {**current, "server_time": legacy.json()["data"]["server_time"]} == legacy.json()["data"]
+    # The share link never carries the buyer's note; the verified lookup does.
+    looked_up = legacy.json()["data"]
+    assert "customer_note" not in current
+    assert {**current, "server_time": looked_up["server_time"], "customer_note": ""} == looked_up
     assert current["status"] == "pending_delivery"
     assert current["lines"] == checkout["lines"]
     assert (

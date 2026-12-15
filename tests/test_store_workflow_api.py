@@ -326,7 +326,7 @@ def test_internal_note_edit_replay_conflict_and_clear(admin, checkout):
     assert StoreOrderAction.objects.filter(order_id=checkout["id"], action="edit_note").count() == 1
     body.update(idempotency_key=str(uuid4()), admin_note="")
     assert act(admin, checkout, "edit-note", **body).status_code == 409
-    body.update(expected_updated_at=data["updated_at"], admin_note="x" * 2001)
+    body.update(expected_updated_at=data["updated_at"], admin_note="x" * 501)
     assert act(admin, checkout, "edit-note", **body).status_code == 400
     body.update(admin_note="")
     assert act(admin, checkout, "edit-note", **body).data["data"]["admin_note"] == ""

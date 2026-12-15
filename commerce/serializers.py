@@ -8,8 +8,10 @@ from commerce.inventory import MAX_INVENTORY_WIRE_QUANTITY
 from commerce.models import (
     MAX_STORE_ORDER_AMOUNT_VND,
     PUBLIC_STORE_MAX_PRICE_VND,
+    STORE_ADMIN_NOTE_MAX_LENGTH,
     STORE_CHECKOUT_MAX_LINES,
     STORE_CHECKOUT_MAX_QUANTITY,
+    STORE_CUSTOMER_NOTE_MAX_LENGTH,
     ProductStatus,
     StoreOrderInitialStatus,
     StoreOrderSource,
@@ -66,6 +68,32 @@ class StoreOrderQuantityField(serializers.IntegerField):
         if type(data) is not int:
             self.fail("invalid")
         return super().to_internal_value(data)
+
+
+class StoreCustomerNoteField(serializers.CharField):
+    """Plain text with LF line breaks and no surrounding space; limits count code points."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            allow_blank=True, max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH, required=False, **kwargs
+        )
+
+    def to_internal_value(self, data):
+        if type(data) is not str:
+            self.fail("invalid")
+        return super().to_internal_value(data.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+class CustomerNoteSerializer(StrictSerializer):
+    """An empty note is no note, so it is dropped before it can reach a fingerprint or signature."""
+
+    customer_note = StoreCustomerNoteField()
+
+    def to_internal_value(self, data):
+        attrs = super().to_internal_value(data)
+        if not attrs.get("customer_note"):
+            attrs.pop("customer_note", None)
+        return attrs
 
 
 def validate_administrative_codes(*, province_code, ward_code):
@@ -404,7 +432,7 @@ class StoreQuoteSerializer(StrictSerializer):
     )
 
 
-class StoreCheckoutSerializer(StrictSerializer):
+class StoreCheckoutSerializer(CustomerNoteSerializer):
     delivery_date = serializers.DateField()
     coupon_code = StoreCouponCodeField(required=False, max_length=64)
     idempotency_key = serializers.UUIDField()
@@ -455,7 +483,7 @@ class AdminStoreOrderFarmOptionsSerializer(StrictSerializer):
     )
 
 
-class AdminStoreOrderQuoteSerializer(StrictSerializer):
+class AdminStoreOrderQuoteSerializer(CustomerNoteSerializer):
     kind = serializers.ChoiceField(choices=["recorded"])
     buyer_user_id = serializers.UUIDField(required=False)
     guest = StoreGuestAddressSerializer(required=False)
@@ -464,7 +492,10 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
     placed_at = serializers.DateTimeField(default_timezone=VIETNAM)
     delivered_at = serializers.DateTimeField(required=False, default_timezone=VIETNAM)
     admin_note = serializers.CharField(
-        max_length=2000, allow_blank=True, required=False, trim_whitespace=True
+        max_length=STORE_ADMIN_NOTE_MAX_LENGTH,
+        allow_blank=True,
+        required=False,
+        trim_whitespace=True,
     )
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     include_line_snapshot = serializers.BooleanField(required=False)
@@ -634,7 +665,7 @@ class StoreRecordPaymentSerializer(StoreActionSerializer):
 
 
 class StoreEditNoteSerializer(StoreActionSerializer):
-    admin_note = serializers.CharField(max_length=2000, allow_blank=True)
+    admin_note = serializers.CharField(max_length=STORE_ADMIN_NOTE_MAX_LENGTH, allow_blank=True)
     expected_updated_at = serializers.DateTimeField()
 
 

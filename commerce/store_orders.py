@@ -1012,6 +1012,7 @@ def _create_store_checkout(*, user, payload, key, fingerprint):
         ordered_discount_amount_vnd=quote["discount"],
         ordered_total_vnd=total,
         delivery_date=quote["delivery_date"],
+        customer_note=payload.get("customer_note", ""),
         shipping_benefit_snapshot=benefit,
         shipping_discount_reason="csa_companion_delivery" if benefit else "",
         guest_access_token_hash=_hash(guest_token) if guest_token else "",

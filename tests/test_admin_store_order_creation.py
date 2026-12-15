@@ -662,7 +662,7 @@ def test_recorded_creation_by_status(
         ("preparing", {"initial_status": "payment_pending"}, "initial_status"),
         ("preparing", {"initial_status": "cancelled"}, "initial_status"),
         ("preparing", {"placed_at": None}, "placed_at"),
-        ("preparing", {"admin_note": "x" * 2001}, "admin_note"),
+        ("preparing", {"admin_note": "x" * 501}, "admin_note"),
     ],
 )
 def test_recorded_field_matrix_by_status(admin, store_product, status, change, field):

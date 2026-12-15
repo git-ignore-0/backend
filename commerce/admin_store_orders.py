@@ -483,6 +483,7 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
         placed_at=placed_at,
         admin_initial_status=status,
         admin_note=payload["admin_note"],
+        customer_note=payload.get("customer_note", ""),
         payment_status=StorePaymentStatus.UNCONFIRMED if total else StorePaymentStatus.NOT_REQUIRED,
     )
     if status == StoreOrderInitialStatus.DELIVERED:
