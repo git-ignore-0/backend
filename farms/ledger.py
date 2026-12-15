@@ -28,6 +28,7 @@ from django.db.models import (
 from django.db.models.functions import Cast, Collate, TruncDate
 from django.utils import timezone
 
+from commerce.catalog_filters import product_category_filter
 from commerce.inventory import inventory_capacity
 from commerce.models import (
     Product,
@@ -76,12 +77,14 @@ HISTORY_TYPES = (
 )
 
 
-def _scope_q(prefix, *, farm_id=None, product_id=None):
+def _scope_q(prefix, *, farm_id=None, category_id=None, product_id=None):
     q = Q()
     if farm_id is not None:
         q &= Q(**{f"{prefix}farm_product__farm_id": farm_id})
     if product_id is not None:
         q &= Q(**{f"{prefix}farm_product__product_id": product_id})
+    if category_id is not None:
+        q &= product_category_filter(category_id, product_path=f"{prefix}farm_product__product")
     return q
 
 
@@ -137,7 +140,7 @@ def _on_ledger_day(day_field):
     )
 
 
-def _history_sources(*, farm_id, product_id, types, start, end):
+def _history_sources(*, farm_id, category_id, product_id, types, start, end):
     """Events dated like the ledger: receipts by selling start, write-offs by effect."""
 
     def window(rows, field, *, start, end):
@@ -156,7 +159,7 @@ def _history_sources(*, farm_id, product_id, types, start, end):
     if "receipt" in types:
         rows = window(
             FarmProductStockBatch.objects.filter(
-                _scope_q("", farm_id=farm_id, product_id=product_id)
+                _scope_q("", farm_id=farm_id, category_id=category_id, product_id=product_id)
             ),
             "start_date",
             start=start,
@@ -189,7 +192,10 @@ def _history_sources(*, farm_id, product_id, types, start, end):
     if movement_kinds:
         rows = window(
             StoreStockMovement.objects.filter(
-                _scope_q("batch__", farm_id=farm_id, product_id=product_id), kind__in=movement_kinds
+                _scope_q(
+                    "batch__", farm_id=farm_id, category_id=category_id, product_id=product_id
+                ),
+                kind__in=movement_kinds,
             ),
             "created_at",
             start=start_at,
@@ -217,7 +223,9 @@ def _history_sources(*, farm_id, product_id, types, start, end):
     if write_off_kinds:
         rows = window(
             FarmStockWriteOff.objects.filter(
-                _scope_q("batch__", farm_id=farm_id, product_id=product_id),
+                _scope_q(
+                    "batch__", farm_id=farm_id, category_id=category_id, product_id=product_id
+                ),
                 kind__in=write_off_kinds,
             ),
             "effective_date",
@@ -252,11 +260,18 @@ def _history_kind(kind):
 
 
 @one_snapshot()
-def stock_history(*, farm_id=None, product_id=None, types=None, start=None, end=None, page=1):
+def stock_history(
+    *, farm_id=None, category_id=None, product_id=None, types=None, start=None, end=None, page=1
+):
     """One page of stock events, newest first. Filters apply before paging."""
     types = set(types or HISTORY_TYPES)
     sources = _history_sources(
-        farm_id=farm_id, product_id=product_id, types=types, start=start, end=end
+        farm_id=farm_id,
+        category_id=category_id,
+        product_id=product_id,
+        types=types,
+        start=start,
+        end=end,
     )
     if not sources:
         return [], 0
@@ -422,7 +437,7 @@ def unit_label(unit):
     }
 
 
-def _ledger_totals(*, key, farm_id, product_id, start, end):
+def _ledger_totals(*, key, farm_id, category_id, product_id, start, end):
     """Per-row period totals. A row is a ``product`` or ``farm`` and the unit of its batches.
 
     Each batch keeps the unit it was received in. A product that changed its sale mode
@@ -433,7 +448,9 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
 
     batch_key = f"farm_product__{key}_id"
     for row in (
-        FarmProductStockBatch.objects.filter(_scope_q("", farm_id=farm_id, product_id=product_id))
+        FarmProductStockBatch.objects.filter(
+            _scope_q("", farm_id=farm_id, category_id=category_id, product_id=product_id)
+        )
         .order_by()
         .values(batch_key, **_unit_values(""))
         .annotate(
@@ -449,7 +466,7 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
     sale, restock = StoreStockMovementKind.SALE, StoreStockMovementKind.RESTOCK
     for row in (
         StoreStockMovement.objects.filter(
-            _scope_q("batch__", farm_id=farm_id, product_id=product_id)
+            _scope_q("batch__", farm_id=farm_id, category_id=category_id, product_id=product_id)
         )
         .filter(created_at__lt=end_at)
         .order_by()
@@ -468,7 +485,7 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
 
     for row in (
         FarmStockWriteOff.objects.filter(
-            _scope_q("batch__", farm_id=farm_id, product_id=product_id)
+            _scope_q("batch__", farm_id=farm_id, category_id=category_id, product_id=product_id)
         )
         .filter(effective_date__lte=end)
         .order_by()
@@ -531,7 +548,7 @@ def _reserved_and_sellable(*, key, farm_id, product_id, keys, now, capacity=None
     return live
 
 
-def _unclosed(*, key, farm_id, product_id, end, now):
+def _unclosed(*, key, farm_id, category_id, product_id, end, now):
     """Units the period's closing still counts, though their batch closed by ``end``.
 
     The daily closing writes them off; until it runs, the closing of a period that
@@ -542,7 +559,7 @@ def _unclosed(*, key, farm_id, product_id, end, now):
     closing = {}
     for batch in (
         FarmProductStockBatch.objects.filter(
-            _scope_q("", farm_id=farm_id, product_id=product_id),
+            _scope_q("", farm_id=farm_id, category_id=category_id, product_id=product_id),
             closed_stock_batch_q(today=today),
             start_date__lte=end,
         )
@@ -589,6 +606,7 @@ def stock_ledger(
     end,
     group,
     farm_id=None,
+    category_id=None,
     product_id=None,
     search="",
     sort="waste",
@@ -605,7 +623,14 @@ def stock_ledger(
     Each row is also split by the unit stored on its batches (``row["unit"]``).
     """
     now = now or timezone.now()
-    totals = _ledger_totals(key=group, farm_id=farm_id, product_id=product_id, start=start, end=end)
+    totals = _ledger_totals(
+        key=group,
+        farm_id=farm_id,
+        category_id=category_id,
+        product_id=product_id,
+        start=start,
+        end=end,
+    )
     values = {value for value, _ in totals}
     if group == "product":
         matching = _search_product_ids(search)
@@ -648,7 +673,9 @@ def stock_ledger(
         now=now,
         capacity=capacity,
     )
-    unclosed = _unclosed(key=group, farm_id=farm_id, product_id=product_id, end=end, now=now)
+    unclosed = _unclosed(
+        key=group, farm_id=farm_id, category_id=category_id, product_id=product_id, end=end, now=now
+    )
     rows = []
     for key in page_keys:
         value, unit = key

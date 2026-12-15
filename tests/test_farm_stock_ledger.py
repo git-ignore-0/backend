@@ -6,7 +6,7 @@ import pytest
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from commerce.models import StoreStockMovement
+from commerce.models import Category, StoreStockMovement
 from farms.models import Farm, FarmProductStockBatch, FarmStockWriteOff
 from farms.stock import stock_batch_status
 from farms.write_offs import close_stock_batches
@@ -15,6 +15,7 @@ from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_farm_stock_write_offs import _approve, _checkout, _expire, _write_off
 from tests.test_farm_stock_write_offs import admin as admin
 from tests.test_farms_api import farm_admin_api as farm_admin_api
+from tests.test_store_orders import make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -54,6 +55,50 @@ def stock(admin, store_product, payment_settings):
     assert response.status_code == 201
     assert close_stock_batches() == 1
     return {"batch": batch, "old": old, "source": source, "order": order, "today": today}
+
+
+def test_stock_reports_filter_by_category_tree(admin, stock):
+    product = stock["source"].product
+    parent = Category.objects.create(slug="stock-parent")
+    product.category.parent = parent
+    product.category.save(update_fields=["parent"])
+    period = {"start": stock["old"].start_date, "end": stock["today"]}
+    for endpoint, count in [(LEDGER, 1), (HISTORY, 5)]:
+        for category_id in [parent.pk, product.category_id]:
+            query = {**period, "category_id": category_id, "farm_id": stock["source"].farm_id}
+            assert admin.get(endpoint, query).json()["meta"]["total"] == count
+        empty = admin.get(endpoint, {**period, "category_id": uuid.uuid4()}).json()
+        assert empty["data"] == []
+        assert empty["meta"]["total"] == 0
+        if endpoint == LEDGER:
+            assert empty["meta"]["summary"]["high_waste"] == 0
+        assert admin.get(endpoint, {**period, "category_id": "bad"}).status_code == 400
+
+
+def test_category_scopes_totals_and_history_before_pagination(admin, stock, monkeypatch):
+    other = make_store_product(slug="apple", quantity=7)
+    other.translations.filter(locale="en").update(name="Apple")
+    other.category = Category.objects.create(slug="fruit", is_active=True)
+    other.save(update_fields=["category"])
+    # The excluded product has the highest waste rate and the newest events.
+    monkeypatch.setattr("farms.ledger.LEDGER_PAGE_SIZE", 1)
+    monkeypatch.setattr("farms.ledger.HISTORY_PAGE_SIZE", 1)
+    query = {
+        "start": stock["old"].start_date,
+        "end": stock["today"],
+        "category_id": other.category_id,
+    }
+    ledger = admin.get(LEDGER, query).json()
+    assert ledger["meta"]["total"] == 1
+    assert ledger["meta"]["summary"] == {"high_waste": 0}
+    (row,) = ledger["data"]
+    assert row["product"]["id"] == str(other.pk)
+    assert (row["received"], row["closing"], row["sellable"]) == (7, 7, 7)
+    assert admin.get(LEDGER, {**query, "search": "tomato"}).json()["meta"]["total"] == 0
+    history = admin.get(HISTORY, query).json()
+    assert history["meta"]["total"] == 1
+    assert [event["product"]["id"] for event in history["data"]] == [str(other.pk)]
+    assert admin.get(HISTORY, {**query, "type": "sale,damaged"}).json()["meta"]["total"] == 0
 
 
 def test_history_lists_every_event_newest_first(admin, stock):

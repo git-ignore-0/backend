@@ -292,6 +292,7 @@ def _require_stock_days(data):
 class StockHistoryQuerySerializer(StrictSerializer):
     farm_id = serializers.UUIDField(required=False)
     product_id = serializers.UUIDField(required=False)
+    category_id = serializers.UUIDField(required=False)
     # One type or a comma-separated list, e.g. ``damaged,lost``.
     type = serializers.CharField(max_length=100, required=False)
     start = serializers.DateField(required=False)
@@ -305,7 +306,7 @@ class StockHistoryQuerySerializer(StrictSerializer):
         return list(dict.fromkeys(types))
 
     def validate(self, data):
-        # Without ``farm_id`` or ``product_id`` it lists every Farm and product (``/stock``).
+        # Without Farm, product or category filters it lists every Farm and product (``/stock``).
         _require_stock_days(data)
         if "start" in data and "end" in data and data["end"] < data["start"]:
             raise serializers.ValidationError({"end": "End date must not precede start date."})
@@ -318,6 +319,7 @@ class StockLedgerQuerySerializer(StrictSerializer):
     group = serializers.ChoiceField(choices=("product", "farm"), default="product")
     farm_id = serializers.UUIDField(required=False)
     product_id = serializers.UUIDField(required=False)
+    category_id = serializers.UUIDField(required=False)
     search = serializers.CharField(max_length=200, allow_blank=True, required=False, default="")
     sort = serializers.ChoiceField(choices=("waste", "name"), default="waste")
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
