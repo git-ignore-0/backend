@@ -4,8 +4,9 @@ from commerce.models import ProductStatus
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.serializers import StrictSerializer
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
+from config.sorting import sort_choices
 from content.models import TRACKER_FARM_MAX_PHOTOS, TRACKER_SIGNUP_COUNT_MAX
-from farms.ledger import HISTORY_TYPES
+from farms.ledger import DEFAULT_LEDGER_SORT, HISTORY_TYPES, LEDGER_SORT_DEFAULTS
 from farms.models import MANUAL_WRITE_OFF_KINDS
 from farms.stock import STOCK_DATE_MAX, STOCK_DATE_MIN
 
@@ -321,7 +322,10 @@ class StockLedgerQuerySerializer(StrictSerializer):
     product_id = serializers.UUIDField(required=False)
     category_id = serializers.UUIDField(required=False)
     search = serializers.CharField(max_length=200, allow_blank=True, required=False, default="")
-    sort = serializers.ChoiceField(choices=("waste", "name"), default="waste")
+    sort = serializers.ChoiceField(
+        choices=[*sort_choices(LEDGER_SORT_DEFAULTS), *LEDGER_SORT_DEFAULTS],
+        default=DEFAULT_LEDGER_SORT,
+    )
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
 
     def validate(self, data):

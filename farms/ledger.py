@@ -61,6 +61,9 @@ from identity.models import User
 
 HISTORY_PAGE_SIZE = 30
 LEDGER_PAGE_SIZE = 30
+DEFAULT_LEDGER_SORT = "waste_desc"
+# Older clients pass the column alone, selecting its default direction.
+LEDGER_SORT_DEFAULTS = {"waste": DEFAULT_LEDGER_SORT, "name": "name_asc"}
 # A product row needs attention at or above this share of received units wasted.
 HIGH_WASTE_RATE = 0.15
 WASTE_KINDS = (
@@ -599,6 +602,35 @@ def _search_product_ids(search):
     )
 
 
+def _ordered_ledger_keys(keys, *, sort, labels, totals, current_unit):
+    """Keep ties stable across pages, including historical units with the same sale mode."""
+    sort = LEDGER_SORT_DEFAULTS.get(sort, sort)
+    reverse_name = sort == "name_desc"
+
+    def name_key(key):
+        value, unit = key
+        # Reversing the name order must still put the current unit first.
+        is_current = unit == current_unit(key)
+        return (
+            labels[value]["name_vi"].casefold(),
+            value,
+            is_current if reverse_name else not is_current,
+            unit,
+        )
+
+    if sort in ("name_asc", "name_desc"):
+        return sorted(keys, key=name_key, reverse=reverse_name)
+
+    def waste_key(key):
+        rate = totals[key]["waste_rate"]
+        # No receipts means no rate, distinct from 0% and last in both directions.
+        if rate is not None and sort == "waste_desc":
+            rate = -rate
+        return rate is None, rate, *name_key(key)
+
+    return sorted(keys, key=waste_key)
+
+
 @one_snapshot()
 def stock_ledger(
     *,
@@ -609,7 +641,7 @@ def stock_ledger(
     category_id=None,
     product_id=None,
     search="",
-    sort="waste",
+    sort=DEFAULT_LEDGER_SORT,
     page=1,
     now=None,
 ):
@@ -650,17 +682,9 @@ def stock_ledger(
     def current_unit(key):
         return current.get(key[0] if group == "product" else product_id)
 
-    def name(key):
-        return labels[key[0]]["name_vi"].casefold()
-
-    def tie_break(key):
-        # Rows of one product or Farm stay together, its current unit first.
-        return name(key), str(key[0]), key[1] != current_unit(key), unit_label(key[1])["sale_mode"]
-
-    if sort == "name":
-        ordered = sorted(keys, key=tie_break)
-    else:
-        ordered = sorted(keys, key=lambda key: (-(totals[key]["waste_rate"] or 0), *tie_break(key)))
+    ordered = _ordered_ledger_keys(
+        keys, sort=sort, labels=labels, totals=totals, current_unit=current_unit
+    )
     offset = (page - 1) * LEDGER_PAGE_SIZE
     page_keys = ordered[offset : offset + LEDGER_PAGE_SIZE]
     # One read of current stock serves the rows, the header and the Farm picker.

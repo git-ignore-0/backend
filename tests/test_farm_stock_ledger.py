@@ -3,6 +3,7 @@ import uuid
 from datetime import datetime, time, timedelta
 
 import pytest
+from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -239,12 +240,88 @@ def test_ledger_live_numbers_count_waiting_orders(admin, stock, store_product):
     assert (row["reserved"], row["sellable"]) == (2, 3)
 
 
+@pytest.mark.parametrize("group", ["product", "farm"])
+def test_ledger_sorts_before_paging_without_changing_totals_or_query_count(
+    admin, stock, group, monkeypatch
+):
+    source = stock["source"]
+    start = stock["old"].start_date
+    query = {
+        "group": group,
+        "start": start,
+        "end": stock["today"],
+        "category_id": source.product.category_id,
+    }
+    if group == "product":
+        source.product.translations.filter(locale="vi").update(name="C")
+        query.update(farm_id=source.farm_id, search="Tomato")
+    else:
+        source.farm.name_vi = "C"
+        source.farm.save(update_fields=["name_vi"])
+        query["product_id"] = source.product_id
+
+    # A has opening stock only, B and D have zero waste, C has 40% waste.
+    for name in ("A", "B", "D"):
+        if group == "product":
+            product = make_store_product(slug=f"item-{name.lower()}", quantity=None)
+            product.translations.filter(locale="vi").update(name=name)
+            link = source.farm.products.create(product=product)
+        else:
+            farm = Farm.objects.create(name_vi=name, name_en=name)
+            link = farm.products.create(product=source.product)
+        link.stock_batches.create(
+            start_date=start - timedelta(days=1) if name == "A" else start,
+            end_date=stock["today"],
+            quantity_units=10,
+        )
+
+    def read(**params):
+        with CaptureQueriesContext(connection) as queries:
+            response = admin.get(LEDGER, {**query, **params})
+        assert response.status_code == 200, response.json()
+        return response.json(), len(queries)
+
+    baseline, count = read()
+    assert baseline["meta"]["total"] == 4
+    rows = {row[group]["name_vi"]: row for row in baseline["data"]}
+    assert {name: row["waste_rate"] for name, row in rows.items()} == {
+        "A": None,
+        "B": 0,
+        "C": 0.4,
+        "D": 0,
+    }
+    for sort, expected in {
+        "name": "ABCD",
+        "waste": "CBDA",
+        "name_asc": "ABCD",
+        "name_desc": "DCBA",
+        "waste_asc": "BDCA",
+        "waste_desc": "CBDA",
+    }.items():
+        body, query_count = read(sort=sort)
+        assert query_count == count
+        assert body["meta"] == baseline["meta"]
+        assert body["data"] == [rows[name] for name in expected]
+        if sort == "waste_desc":
+            assert body == baseline
+
+    monkeypatch.setattr("farms.ledger.LEDGER_PAGE_SIZE", 2)
+    for sort, expected in (("waste_desc", "CBDA"), ("name_desc", "DCBA")):
+        first, _ = read(sort=sort)
+        second, _ = read(sort=sort, page=2)
+        assert first["data"] + second["data"] == [rows[name] for name in expected]
+        for page in (first, second):
+            assert page["meta"]["summary"] == baseline["meta"]["summary"]
+
+
 def test_ledger_validates_period_and_grouping(admin, stock):
     today = stock["today"].isoformat()
     long_ago = (stock["today"] - timedelta(days=400)).isoformat()
     assert admin.get(LEDGER, {"start": today, "end": long_ago}).status_code == 400
     assert admin.get(LEDGER, {"start": long_ago, "end": today}).status_code == 400
     assert admin.get(LEDGER, {"start": today, "end": today, "group": "farm"}).status_code == 400
+    for sort in ("sold_desc", "name_invalid", "waste_asc_desc"):
+        assert admin.get(LEDGER, {"start": today, "end": today, "sort": sort}).status_code == 400
     # The day after the last date does not exist.
     for start, end in (("9999-12-31", "9999-12-31"), ("0001-01-01", "0001-01-01")):
         period = {"start": start, "end": end}
@@ -628,15 +705,16 @@ def test_ledger_keeps_units_apart_that_differ_only_by_accent_or_case(admin, stoc
     )
     current = FarmProductStockBatch.objects.get(pk=stock["batch"].pk)
     today = stock["today"]
-    body = admin.get(
-        LEDGER,
-        {
-            "start": (today - timedelta(days=10)).isoformat(),
-            "end": today.isoformat(),
-            "group": "farm",
-            "product_id": str(stock["source"].product_id),
-        },
-    ).json()
+    query = {
+        "start": (today - timedelta(days=10)).isoformat(),
+        "end": today.isoformat(),
+        "group": "farm",
+        "product_id": str(stock["source"].product_id),
+    }
+    body = admin.get(LEDGER, query).json()
+    for sort in ("name_asc", "name_desc"):
+        rows = admin.get(LEDGER, {**query, "sort": sort}).json()["data"]
+        assert [row["received"] for row in rows] == [10, 5]
 
     labels = {
         (row["unit"]["unit_label_vi"], row["unit"]["unit_label_en"]): row["received"]
