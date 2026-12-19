@@ -206,6 +206,8 @@ def test_close_writes_off_expired_remainder_once_and_catches_late_restock(
 ):
     order = _checkout(store_product, quantity=4)
     _approve(admin, order, batch)
+    # Sold while the batch was still selling, before its last day.
+    _sold_days_ago(3)
     end = _expire(batch)
 
     assert close_stock_batches() == 1
@@ -213,7 +215,7 @@ def test_close_writes_off_expired_remainder_once_and_catches_late_restock(
     assert (expired.kind, expired.quantity, expired.effective_date) == (
         "expired",
         6,
-        end + timedelta(days=1),
+        end,
     )
     assert expired.actor is None
     assert close_stock_batches() == 0
@@ -394,7 +396,7 @@ def test_close_run_after_a_late_return_dates_each_part_by_when_it_left(
     assert close_stock_batches() == 2
     assert sorted(FarmStockWriteOff.objects.values_list("kind", "quantity", "effective_date")) == [
         ("expired", 4, today),
-        ("expired", 6, end + timedelta(days=1)),
+        ("expired", 6, end),
     ]
     assert close_stock_batches() == 0
 
@@ -416,9 +418,7 @@ def test_closing_a_retired_batch_books_the_reason_its_status_shows(
         FarmProduct.objects.filter(pk=batch.farm_product_id).update(supply_generation=2)
 
     assert close_stock_batches() == 1
-    expected = (
-        ("expired", 10, end + timedelta(days=1)) if expired_first else ("cancelled", 10, today)
-    )
+    expected = ("expired", 10, end) if expired_first else ("cancelled", 10, today)
     assert list(FarmStockWriteOff.objects.values_list("kind", "quantity", "effective_date")) == [
         expected
     ]

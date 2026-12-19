@@ -42,7 +42,8 @@ def stock_batch_closing(batch, *, today):
     """Return the write-off kind and effective date for a closed batch.
 
     The kind is the status the batch list shows: a batch that ended before its supply was
-    removed expired, it was not cancelled.
+    removed expired, it was not cancelled. An expired batch is written off on its last
+    selling day: the nightly run records it after midnight, but the stock left with the day.
     """
     if batch.cancelled_at is not None:
         return FarmStockWriteOffKind.CANCELLED, timezone.localdate(batch.cancelled_at)
@@ -50,7 +51,7 @@ def stock_batch_closing(batch, *, today):
     if retired_on is not None and batch.end_date >= retired_on:
         return FarmStockWriteOffKind.CANCELLED, retired_on
     if batch.end_date < today:
-        return FarmStockWriteOffKind.EXPIRED, batch.end_date + timedelta(days=1)
+        return FarmStockWriteOffKind.EXPIRED, batch.end_date
     return None, None
 
 
