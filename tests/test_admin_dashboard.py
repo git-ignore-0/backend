@@ -313,11 +313,11 @@ def test_confirmed_receipts_seven_days(
     data = dashboard(cms)
     assert data["csa"]["purchase_pending_approval"] == 0
     assert data["receipts"] == {
-        "today_total_vnd": "620000",
+        "today_total_vnd": "590000",
         "days": [
             {
                 "date": (today - i * DAY).isoformat(),
-                "store_vnd": {3: "90000", 0: "120000"}.get(i, "0"),
+                "store_vnd": {3: "60000", 0: "90000"}.get(i, "0"),
                 "csa_vnd": {1: "37", 0: "500000"}.get(i, "0"),
             }
             for i in reversed(range(7))
@@ -333,7 +333,7 @@ def test_confirmed_receipts_seven_days(
         )
     receipts = dashboard(cms)["receipts"]
     assert receipts["days"][-1]["csa_vnd"] == "3500001"
-    assert receipts["today_total_vnd"] == "3620001"
+    assert receipts["today_total_vnd"] == "3590001"
 
 
 @pytest.mark.parametrize("manual", [True, False])

@@ -54,15 +54,15 @@ Example response with illustrative values
       "pending_delivery": 6, "shipping": 9, "delivered_unconfirmed": 3, "overdue": 2
     },
     "receipts": {
-      "today_total_vnd": "620000",
+      "today_total_vnd": "590000",
       "days": [
         {"date":"2026-12-07","store_vnd":"0","csa_vnd":"0"},
         {"date":"2026-12-08","store_vnd":"0","csa_vnd":"0"},
         {"date":"2026-12-09","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-10","store_vnd":"90000","csa_vnd":"0"},
+        {"date":"2026-12-10","store_vnd":"60000","csa_vnd":"0"},
         {"date":"2026-12-11","store_vnd":"0","csa_vnd":"0"},
         {"date":"2026-12-12","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-13","store_vnd":"120000","csa_vnd":"500000"}
+        {"date":"2026-12-13","store_vnd":"90000","csa_vnd":"500000"}
       ]
     },
     "csa": {
@@ -117,7 +117,7 @@ Format without coercing to JavaScript Number. `today_total_vnd` is the sum of th
 last day's two amounts. A day without receipts has `"0"` in each empty series.
 
 - Store uses the receipt instant `payment_received_at` and the final `total_vnd`
-  fixed at preparation, including applicable discounts and shipping. Cash and bank
+  fixed at preparation, including applicable discounts, minus `shipping_fee_vnd`. Cash and bank
   receipts count once, including later refunds on their original collection day.
   Zero-charge quota and unconfirmed orders add nothing. Current orders require no
   action join. [Migration 0025](../commerce/migrations/0025_store_order_lifecycle.py)

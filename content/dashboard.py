@@ -119,7 +119,8 @@ def _receipts(boundaries):
     store = _daily_amounts(
         StoreOrder.objects.all(),
         "payment_received_at",
-        "total_vnd",
+        # Shipping is collected for delivery and is not revenue.
+        F("total_vnd") - F("shipping_fee_vnd"),
         boundaries,
         invalid=~Q(payment_status__in=PAID_PAYMENT_STATUSES),
     )
