@@ -56,13 +56,13 @@ Example response with illustrative values
     "receipts": {
       "today_total_vnd": "590000",
       "days": [
-        {"date":"2026-12-07","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-08","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-09","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-10","store_vnd":"60000","csa_vnd":"0"},
-        {"date":"2026-12-11","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-12","store_vnd":"0","csa_vnd":"0"},
-        {"date":"2026-12-13","store_vnd":"90000","csa_vnd":"500000"}
+        {"date":"2026-12-07","store_vnd":"0","csa_vnd":"0","store_refund_vnd":"0"},
+        {"date":"2026-12-08","store_vnd":"0","csa_vnd":"0","store_refund_vnd":"0"},
+        {"date":"2026-12-09","store_vnd":"0","csa_vnd":"0","store_refund_vnd":"0"},
+        {"date":"2026-12-10","store_vnd":"60000","csa_vnd":"0","store_refund_vnd":"0"},
+        {"date":"2026-12-11","store_vnd":"0","csa_vnd":"0","store_refund_vnd":"0"},
+        {"date":"2026-12-12","store_vnd":"0","csa_vnd":"0","store_refund_vnd":"0"},
+        {"date":"2026-12-13","store_vnd":"90000","csa_vnd":"500000","store_refund_vnd":"0"}
       ]
     },
     "csa": {
@@ -110,19 +110,22 @@ caller's isolation. A common clock alone gives no database snapshot guarantee.
 | `stock.out_of_stock_products` | Up to five products by localized name then UUID ascending. Link `/stock/products/<product_id>`. Uses new-order catalog v2 eligibility (active, eligible category ancestry, price cap, weight feature flag). Sale mode is `unit` or `weight`. Name falls back to the other language then SKU. Label is the current unit in the requested language. `sellable` is exactly 0 when [inventory capacity](../commerce/inventory.py) leaves no free stock at any Farm after allocations, write-offs and effective Store/CSA holds. Inactive Farms, removed supply and expired, future or cancelled batches provide no stock. An eligible product can have no active suppliers. As in Stock Ledger, only zero sellable stock qualifies. The sum across Farms is zero exactly when the largest free Farm quantity is zero. Positive stock below the purchasing minimum (e.g. 50 g remaining with a 100 g minimum) is excluded from this list. |
 
 An empty bounded list is `[]`. Its length is not a total. Use the receipt KPI
-and chart for information only. Label them **gross confirmed receipts before refunds**
-(“Tiền thực thu trước hoàn”). The seven consecutive calendar days run oldest first
+and chart for information only. `store_vnd` and `csa_vnd` are money received;
+`store_refund_vnd` is money refunded that day, and is not subtracted from them.
+Neither includes shipping. The seven consecutive calendar days run oldest first
 through today. Each amount is an exact nonnegative base-10 integer string in VND.
 Format without coercing to JavaScript Number. `today_total_vnd` is the sum of the
-last day's two amounts. A day without receipts has `"0"` in each empty series.
+last day's two received amounts. A day with no amount has `"0"` in that series.
 
 - Store uses the receipt instant `payment_received_at` and the final `total_vnd`
   fixed at preparation, including applicable discounts, minus `shipping_fee_vnd`. Cash and bank
-  receipts count once, including later refunds on their original collection day.
+  receipts count once, on their original collection day, even if refunded later.
   Zero-charge quota and unconfirmed orders add nothing. Current orders require no
   action join. [Migration 0025](../commerce/migrations/0025_store_order_lifecycle.py)
   required an empty order table after removal of workflow versions in 0024.
   Unsupported imports from earlier schemas have no guaranteed reconstruction.
+- A `refunded` Store order adds the same amount (`total_vnd - shipping_fee_vnd`)
+  to `store_refund_vnd` on the day of `cancelled_at`. CSA refunds are not reported.
 - CSA sums confirmed `CSAPurchasePayment.amount_paid` by `confirmed_at`, once per
   installment for online requests and manual assignments, independent of contract
   price. Neither the report time nor contract issuance supplies a receipt date.
@@ -160,7 +163,8 @@ reduced 18 sorts and capacity reads to five of each at higher peak memory cost.
 The seven-day receipt checks use range indexes added by Commerce 0033,
 Memberships 0054 and Identity 0010 on payment receipt, confirmation, contract
 issuance and audit creation times respectively. These indexes reduce historical
-scans but add write and storage cost. Plan for metadata locks and index build
+scans but add write and storage cost. `cancelled_at`, used for refunds, has no
+index yet. Plan for metadata locks and index build
 time on populated tables. The migrations contain reversible index operations only.
 
 During purchase confirmation, use the first payment from the validated, ordered

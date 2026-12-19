@@ -319,6 +319,8 @@ def test_confirmed_receipts_seven_days(
                 "date": (today - i * DAY).isoformat(),
                 "store_vnd": {3: "60000", 0: "90000"}.get(i, "0"),
                 "csa_vnd": {1: "37", 0: "500000"}.get(i, "0"),
+                # Paid three days ago, cancelled today: refunded today, without shipping.
+                "store_refund_vnd": {0: "60000"}.get(i, "0"),
             }
             for i in reversed(range(7))
         ],
@@ -566,7 +568,7 @@ def test_dashboard_is_read_only_and_bounded(cms, member_row, settings):
     assert [p["product_id"] for p in data["stock"]["out_of_stock_products"]] == [
         str(pk) for pk in sorted(ids)[:5]
     ]
-    assert small == large <= 16
+    assert small == large <= 17
 
 
 def test_payment_day_is_independent_of_contract_and_audit_day(

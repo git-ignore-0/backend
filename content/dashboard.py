@@ -64,23 +64,20 @@ def _orders(now, start, end):
     )
 
 
-def _daily_amounts(rows, timestamp, amount, boundaries, *, invalid):
+def _daily_amounts(rows, timestamp, amount, boundaries, *, invalid=None):
+    """Sum `amount` per day index; None when any row in range matches `invalid`."""
     # Compare instants instead of asking MySQL to convert named time zones.
     rows = rows.filter(**{f"{timestamp}__gte": boundaries[0], f"{timestamp}__lt": boundaries[-1]})
     day = Case(
         *(When(**{f"{timestamp}__lt": end}, then=index) for index, end in enumerate(boundaries[1:]))
     )
-    totals = (
-        rows.order_by()
-        .values(bucket=day)
-        .annotate(
-            total=Sum(amount, output_field=BigIntegerField()),
-            unknown=Count("pk", filter=invalid),
-        )
-    )
+    aggregates = {"total": Sum(amount, output_field=BigIntegerField())}
+    if invalid is not None:
+        aggregates["unknown"] = Count("pk", filter=invalid)
+    totals = rows.order_by().values(bucket=day).annotate(**aggregates)
     result = {}
     for row in totals:
-        if row["unknown"]:
+        if row.get("unknown"):
             return None
         result[row["bucket"]] = row["total"]
     return result
@@ -116,13 +113,21 @@ def _receipts(boundaries):
         return None
     # Preparation fixes total_vnd before record_payment. Refunds retain both
     # that total and payment_received_at. Never sum replayable action rows.
+    # Shipping is collected for delivery and is not revenue.
+    goods = F("total_vnd") - F("shipping_fee_vnd")
     store = _daily_amounts(
         StoreOrder.objects.all(),
         "payment_received_at",
-        # Shipping is collected for delivery and is not revenue.
-        F("total_vnd") - F("shipping_fee_vnd"),
+        goods,
         boundaries,
         invalid=~Q(payment_status__in=PAID_PAYMENT_STATUSES),
+    )
+    # A refund counts on the day it was made, so earlier days never change.
+    refunds = _daily_amounts(
+        StoreOrder.objects.filter(payment_status=StorePaymentStatus.REFUNDED),
+        "cancelled_at",
+        goods,
+        boundaries,
     )
     csa = _daily_amounts(
         CSAPurchasePayment.objects.filter(status=CSAPurchasePaymentStatus.CONFIRMED),
@@ -138,6 +143,7 @@ def _receipts(boundaries):
             "date": start.date().isoformat(),
             "store_vnd": str(store.get(i, 0)),
             "csa_vnd": str(csa.get(i, 0)),
+            "store_refund_vnd": str(refunds.get(i, 0)),
         }
         for i, start in enumerate(boundaries[:-1])
     ]
