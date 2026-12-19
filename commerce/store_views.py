@@ -24,7 +24,9 @@ from commerce.admin_store_orders import (
     quote_admin_store_order,
 )
 from commerce.contract import commerce_contract, store_purchase_serializer_context
+from commerce.guest_contacts import create_contact, delete_contact, update_contact
 from commerce.models import (
+    GuestContact,
     StoreGuestLookupSession,
     StoreOrder,
     StoreOrderAction,
@@ -45,12 +47,14 @@ from commerce.serializers import (
     AdminStoreOrderFarmOptionsSerializer,
     AdminStoreOrderQuerySerializer,
     AdminStoreOrderQuoteSerializer,
+    GuestContactQuerySerializer,
     PublicStoreLocaleSerializer,
     StoreActionSerializer,
     StoreCancelSerializer,
     StoreCheckoutSerializer,
     StoreDeliveryDateSerializer,
     StoreEditNoteSerializer,
+    StoreGuestAddressSerializer,
     StoreGuestLookupSerializer,
     StoreLookupCancelSerializer,
     StoreOrderCancelAccessSerializer,
@@ -121,6 +125,7 @@ def store_error(error):
         "store_order_not_found",
         "store_buyer_not_found",
         "create_receipt_not_found",
+        "store_guest_contact_not_found",
     }:
         http_status = status.HTTP_404_NOT_FOUND
     elif error.code in {
@@ -138,6 +143,7 @@ def store_error(error):
         "store_requote_required",
         "store_membership_frozen",
         "commerce_weight_disabled",
+        "store_guest_contact_exists",
     }:
         http_status = status.HTTP_409_CONFLICT
     else:
@@ -750,6 +756,69 @@ class AdminStoreOrderFarmOptionsView(StoreAPIView):
         except StoreOrderError as error:
             return store_error(error)
         return no_store(Response({"data": options}))
+
+
+def guest_contact_payload(contact):
+    return {
+        "id": str(contact.pk),
+        "recipient_name": contact.recipient_name,
+        "phone_number": contact.phone_e164,
+        "province_code": contact.province_code,
+        "ward_code": contact.ward_code,
+        "address": contact.address,
+        "updated_at": _timestamp(contact.updated_at),
+    }
+
+
+class AdminGuestContactView(StoreAPIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        return no_store(super().finalize_response(request, response, *args, **kwargs))
+
+    def write(self, request, save, *, code=status.HTTP_200_OK):
+        serializer = StoreGuestAddressSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            contact = save(serializer.validated_data)
+        except StoreOrderError as error:
+            return store_error(error)
+        return Response({"data": guest_contact_payload(contact)}, status=code)
+
+
+class AdminGuestContactListView(AdminGuestContactView):
+    def get(self, request):
+        query = GuestContactQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        rows = GuestContact.objects.all()
+        if search := query.validated_data["search"]:
+            rows = rows.filter(
+                Q(recipient_name__icontains=search) | phone_search(search, "phone_e164")
+            )
+        page = query.validated_data["page"]
+        page_size = query.validated_data["page_size"]
+        start = (page - 1) * page_size
+        return Response(
+            {
+                "data": [guest_contact_payload(row) for row in rows[start : start + page_size]],
+                "meta": {"page": page, "page_size": page_size, "total": rows.count()},
+            }
+        )
+
+    def post(self, request):
+        return self.write(request, create_contact, code=status.HTTP_201_CREATED)
+
+
+class AdminGuestContactDetailView(AdminGuestContactView):
+    def patch(self, request, contact_id):
+        return self.write(request, lambda values: update_contact(contact_id, values))
+
+    def delete(self, request, contact_id):
+        try:
+            delete_contact(contact_id)
+        except StoreOrderError as error:
+            return store_error(error)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class AdminStoreOrderDetailView(StoreAPIView):

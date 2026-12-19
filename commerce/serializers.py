@@ -411,6 +411,12 @@ class StoreGuestAddressSerializer(ShippingAddressSerializer):
     pass
 
 
+class GuestContactQuerySerializer(StrictSerializer):
+    search = serializers.CharField(max_length=100, allow_blank=True, default="")
+    page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
+    page_size = serializers.IntegerField(min_value=1, max_value=50, default=20)
+
+
 class StoreQuoteLineSerializer(StoreSaleLineSerializer):
     use_quota = serializers.BooleanField()
 
@@ -552,9 +558,15 @@ class AdminStoreOrderQuoteSerializer(CustomerNoteSerializer):
 class AdminStoreOrderCreateSerializer(AdminStoreOrderQuoteSerializer):
     idempotency_key = serializers.UUIDField()
     confirmation = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
+    # Keep this guest in the saved list. Not part of the quote, so not of its confirmation.
+    save_guest_contact = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        if attrs.get("save_guest_contact") and "guest" not in attrs:
+            raise serializers.ValidationError(
+                {"save_guest_contact": "Only allowed for guest orders."}
+            )
         # A quote may ask the Backend to suggest prices and Farms; creation may not.
         required = {}
         if "shipping_fee_vnd" not in attrs:

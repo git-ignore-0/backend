@@ -81,6 +81,25 @@ class ShippingAddress(models.Model):
         return f"{self.user_id}: {self.ward_code}"
 
 
+class GuestContact(models.Model):
+    """A guest an Admin saved to fill in later orders; no order points to it."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    recipient_name = models.CharField(max_length=200)
+    phone_e164 = models.CharField(max_length=16, unique=True)
+    province_code = models.CharField(max_length=2)
+    ward_code = models.CharField(max_length=5)
+    address = models.CharField(max_length=500)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["recipient_name", "id"]
+
+    def __str__(self):
+        return self.recipient_name
+
+
 class Category(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     parent = models.ForeignKey(

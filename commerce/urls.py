@@ -37,6 +37,11 @@ urlpatterns = [
     ),
     path("store-orders", store_views.SelfStoreOrderListView.as_view()),
     path("store-orders/<uuid:order_id>", store_views.SelfStoreOrderDetailView.as_view()),
+    path("admin/store-guest-contacts", store_views.AdminGuestContactListView.as_view()),
+    path(
+        "admin/store-guest-contacts/<uuid:contact_id>",
+        store_views.AdminGuestContactDetailView.as_view(),
+    ),
     path("admin/store-orders", store_views.AdminStoreOrderListView.as_view()),
     path("admin/store-orders/quote", store_views.AdminStoreOrderQuoteView.as_view()),
     path("admin/store-orders/farm-options", store_views.AdminStoreOrderFarmOptionsView.as_view()),

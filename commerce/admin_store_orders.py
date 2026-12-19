@@ -8,6 +8,7 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
 from commerce.catalog_filters import public_product_filter
+from commerce.guest_contacts import save_from_order
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
     HISTORICAL_ORDER_PRODUCT_STATUSES,
@@ -581,7 +582,7 @@ def create_admin_store_order(*, actor, payload):
     intent = {
         field: value
         for field, value in payload.items()
-        if field not in {"confirmation", "idempotency_key"}
+        if field not in {"confirmation", "idempotency_key", "save_guest_contact"}
     }
     confirm = partial(
         _confirm_quote, actor=actor, intent=intent, confirmation=payload["confirmation"]
@@ -617,6 +618,8 @@ def create_admin_store_order(*, actor, payload):
             quote=quote,
             products=products,
         )
+        if payload.get("save_guest_contact"):
+            save_from_order(quote["address"])
     except CreationIdempotencyConflict as error:
         find_receipt()  # A concurrent close has the same unique slot.
         raise StoreOrderError("store_idempotency_conflict") from error
