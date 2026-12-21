@@ -70,18 +70,22 @@ class StoreOrderQuantityField(serializers.IntegerField):
         return super().to_internal_value(data)
 
 
-class StoreCustomerNoteField(serializers.CharField):
+class LineFeedCharField(serializers.CharField):
+    """Plain text stored with LF line breaks: multipart forms send CRLF."""
+
+    def to_internal_value(self, data):
+        if type(data) is not str:
+            self.fail("invalid")
+        return super().to_internal_value(data.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+class StoreCustomerNoteField(LineFeedCharField):
     """Plain text with LF line breaks and no surrounding space; limits count code points."""
 
     def __init__(self, **kwargs):
         super().__init__(
             allow_blank=True, max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH, required=False, **kwargs
         )
-
-    def to_internal_value(self, data):
-        if type(data) is not str:
-            self.fail("invalid")
-        return super().to_internal_value(data.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 class CustomerNoteSerializer(StrictSerializer):
@@ -667,6 +671,37 @@ class StoreGuestLookupSerializer(StrictSerializer):
 
 class StoreActionSerializer(StrictSerializer):
     idempotency_key = serializers.UUIDField()
+
+
+class StoreReturnRequestSerializer(StoreActionSerializer):
+    reason = LineFeedCharField(max_length=1000, trim_whitespace=True)
+    images = serializers.ListField(
+        child=serializers.FileField(), min_length=1, max_length=3, allow_empty=False
+    )
+
+
+class StoreReturnAllocationSerializer(StrictSerializer):
+    allocation_id = serializers.UUIDField()
+    disposition = serializers.ChoiceField(choices=["restock", "discard"])
+
+
+class StoreReturnApproveSerializer(StoreActionSerializer):
+    allocations = StoreReturnAllocationSerializer(many=True, max_length=500)
+    # Only for a buyer without an account, who cannot send the request themselves.
+    reason = serializers.CharField(
+        max_length=1000, allow_blank=True, default="", trim_whitespace=True
+    )
+    # Required when money is refunded: the Admin has paid it back.
+    refund_confirmed = serializers.BooleanField(default=False)
+
+    def validate_allocations(self, value):
+        if len(value) != len({item["allocation_id"] for item in value}):
+            raise serializers.ValidationError("Each allocation may appear only once.")
+        return value
+
+
+class StoreReturnRejectSerializer(StoreActionSerializer):
+    reason = serializers.CharField(max_length=1000, trim_whitespace=True)
 
 
 class StoreCancelSerializer(StoreActionSerializer):

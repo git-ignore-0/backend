@@ -10,7 +10,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
-from rest_framework.parsers import JSONParser
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -63,6 +63,9 @@ from commerce.serializers import (
     StorePrepareSerializer,
     StoreQuoteSerializer,
     StoreRecordPaymentSerializer,
+    StoreReturnApproveSerializer,
+    StoreReturnRejectSerializer,
+    StoreReturnRequestSerializer,
     StrictSerializer,
 )
 from commerce.store_orders import (
@@ -97,6 +100,13 @@ from commerce.store_orders import (
     verify_order_access,
 )
 from commerce.store_proxy import trusted_store_client_ip
+from commerce.store_returns import (
+    approve_store_return,
+    reject_store_return,
+    request_store_return,
+    return_preview,
+    return_request_payload,
+)
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone, phone_search
 from config.sorting import sort_ordering
 from content.creation_receipts import creation_receipt_meta, find_creation_receipt
@@ -137,6 +147,11 @@ def store_error(error):
         "store_order_delete_forbidden",
         "store_order_delete_rewarded",
         "store_order_delete_paid",
+        "store_order_delete_returned",
+        "store_return_exists",
+        "store_return_allocation_incomplete",
+        "store_return_restock_closed_batch",
+        "store_return_window_closed",
         "store_allocation_stale",
         "store_allocation_incomplete",
         "store_refund_confirmation_required",
@@ -255,7 +270,7 @@ def order_payload(
         "reference_code": order.reference_code,
         "source": order.source,
         "admin_initial_status": order.admin_initial_status or None,
-        "allowed_actions": allowed_order_actions(order, admin=admin or admin_list),
+        "allowed_actions": allowed_order_actions(order, admin=admin or admin_list, viewer=viewer),
         "status": order.status,
         "payment_status": order.payment_status,
         "payment_qr": store_order_payment_qr(order) if with_payment else None,
@@ -296,6 +311,7 @@ def order_payload(
         "payment_received_at": _timestamp(order.payment_received_at),
         "payment_received_by": _actor(order.payment_received_by_id),
         "cancelled_at": _timestamp(order.cancelled_at),
+        "returned_at": _timestamp(order.returned_at),
         "cancelled_by": _actor(order.cancelled_by_id),
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
@@ -304,6 +320,12 @@ def order_payload(
         "created_at": order.created_at.isoformat(),
         "updated_at": order.updated_at.isoformat(),
     }
+    # The buyer's reason and pictures are for them and the Admin only.
+    is_buyer = order.buyer_user_id is not None and order.buyer_user_id == getattr(
+        viewer, "pk", None
+    )
+    if admin or admin_list or is_buyer:
+        result["return_request"] = return_request_payload(order, request)
     csa = getattr(order, "csa_selection", None)
     if csa:
         result["csa"] = {"round": round_payload(csa.round), "selection": selection_payload(csa)}
@@ -323,6 +345,7 @@ def order_payload(
             modes = {str(line.pk): line.sale_mode_snapshot for line in lines}
             for row in inventory["lines"]:
                 row["sale_mode"] = modes[row["line_id"]]
+        result["return_preview"] = return_preview(order)
         result["allocation_suggestion"] = inventory.pop("suggestion")
         result["source_inventory"] = inventory
         result["allocations"] = []
@@ -369,11 +392,12 @@ def order_payload(
 
 
 def order_list_queryset(rows, *, admin=False):
-    rows = rows.select_related("csa_selection__round")
+    rows = rows.select_related("csa_selection__round", "return_request")
     if admin:
         rows = rows.select_related("admin_creation_receipt")
     return rows.prefetch_related(
         "csa_selection__lines",
+        "return_request__images__asset",
         Prefetch(
             "lines",
             queryset=StoreOrderLine.objects.select_related("product__primary_image").order_by(
@@ -549,6 +573,31 @@ class SelfStoreOrderDetailView(StoreAPIView):
         order = get_object_or_404(StoreOrder, pk=order_id, buyer_user=request.user)
         require_order_contract(order, commerce_contract(request))
         reconcile_csa_order(order.pk)
+        return public_order_response(
+            StoreOrder.objects.get(pk=order.pk), request, with_customer_note=True
+        )
+
+
+class SelfStoreReturnRequestView(StoreAPIView):
+    permission_classes = [HasMembershipSelfScopes]
+    parser_classes = [MultiPartParser]
+
+    def post(self, request, order_id):
+        serializer = StoreReturnRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            order = request_store_return(
+                order_id=order_id,
+                user=request.user,
+                contract_version=commerce_contract(request),
+                **serializer.validated_data,
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
         return public_order_response(
             StoreOrder.objects.get(pk=order.pk), request, with_customer_note=True
         )
@@ -963,6 +1012,22 @@ class AdminStoreOrderCancelView(AdminStoreOrderActionView):
 
     def run(self, **kwargs):
         return cancel_store_order(**kwargs)
+
+
+class AdminStoreOrderReturnApproveView(AdminStoreOrderActionView):
+    serializer_class = StoreReturnApproveSerializer
+    action = "approve_return"
+
+    def run(self, **kwargs):
+        return approve_store_return(**kwargs)
+
+
+class AdminStoreOrderReturnRejectView(AdminStoreOrderActionView):
+    serializer_class = StoreReturnRejectSerializer
+    action = "reject_return"
+
+    def run(self, **kwargs):
+        return reject_store_return(**kwargs)
 
 
 class AdminStoreOrderEditNoteView(AdminStoreOrderActionView):

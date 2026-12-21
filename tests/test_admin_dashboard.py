@@ -568,7 +568,7 @@ def test_dashboard_is_read_only_and_bounded(cms, member_row, settings):
     assert [p["product_id"] for p in data["stock"]["out_of_stock_products"]] == [
         str(pk) for pk in sorted(ids)[:5]
     ]
-    assert small == large <= 17
+    assert small == large <= 18
 
 
 def test_payment_day_is_independent_of_contract_and_audit_day(
@@ -655,3 +655,25 @@ def test_stock_full_batch_does_not_fetch_an_empty_page(cms, monkeypatch):
     small = read_stock()
     make_store_product(slug="second")
     assert read_stock() == small
+
+
+def test_approved_return_is_refunded_on_its_approval_day(cms, active_user):
+    today = datetime.combine(timezone.localdate(), datetime.min.time(), VIETNAM)
+    order = order_row(
+        active_user,
+        status="returned",
+        payment_status="refunded",
+        payment_method="cash",
+        payment_received_at=today - 3 * DAY,
+        returned_at=today,
+    )
+    StoreOrder.objects.filter(pk=order.pk).update(
+        total_vnd=90000,
+        subtotal_vnd=60000,
+        shipping_fee_vnd=30000,
+        ordered_total_vnd=90000,
+        ordered_subtotal_vnd=60000,
+    )
+    days = dashboard(cms)["receipts"]["days"]
+    assert (days[3]["store_vnd"], days[3]["store_refund_vnd"]) == ("60000", "0")
+    assert (days[6]["store_vnd"], days[6]["store_refund_vnd"]) == ("0", "60000")

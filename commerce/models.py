@@ -281,13 +281,15 @@ class StoreOrderStatus(models.TextChoices):
     DELIVERED = "delivered", "Delivered"
     COMPLETED = "completed", "Completed"
     CANCELLED = "cancelled", "Cancelled"
+    # A completed order whose return an Admin approved.
+    RETURNED = "returned", "Returned"
 
 
 class StorePaymentStatus(models.TextChoices):
     NOT_REQUIRED = "not_required", "Not required"
     UNCONFIRMED = "unconfirmed", "Unconfirmed"
     RECEIVED = "received", "Received"
-    # The order was cancelled after the payment arrived and the Admin paid it back.
+    # The order was cancelled or returned after the payment arrived and the Admin paid it back.
     REFUNDED = "refunded", "Refunded"
 
 
@@ -321,6 +323,7 @@ class StoreStockMovementCause(models.TextChoices):
 
     NONE = "", "Order flow"
     ORDER_DELETED = "order_deleted", "Order deleted"
+    ORDER_RETURNED = "order_returned", "Order returned"
 
 
 class VisibleStoreOrderManager(models.Manager):
@@ -480,6 +483,14 @@ class StoreOrder(models.Model):
         on_delete=models.SET_NULL,
     )
     cancellation_reason = models.TextField(blank=True)
+    returned_at = models.DateTimeField(null=True, blank=True)
+    returned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_returned",
+        on_delete=models.SET_NULL,
+    )
     reconciliation_note = models.TextField(blank=True)
     # Soft deletion of an Admin-created order: hidden everywhere, kept for stock history.
     deleted_at = models.DateTimeField(null=True, blank=True, editable=False)
@@ -507,6 +518,7 @@ class StoreOrder(models.Model):
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
             models.Index(fields=["placed_at", "id"], name="commerce_order_placed_idx"),
+            models.Index(fields=["returned_at"], name="store_returned_idx"),
         ]
         constraints = [
             models.CheckConstraint(
@@ -567,7 +579,7 @@ class StoreOrder(models.Model):
             ),
             models.CheckConstraint(
                 condition=~Q(payment_status=StorePaymentStatus.REFUNDED)
-                | Q(status=StoreOrderStatus.CANCELLED),
+                | Q(status__in=[StoreOrderStatus.CANCELLED, StoreOrderStatus.RETURNED]),
                 name="store_order_refunded_cancelled",
             ),
             models.CheckConstraint(
@@ -880,6 +892,72 @@ class StoreOrderAction(models.Model):
 
     def __str__(self):
         return f"{self.order_id}:{self.action}:{self.idempotency_key}"
+
+
+class StoreReturnStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+
+
+class StoreReturnRequest(models.Model):
+    """The one request to return an order; the order changes only when it is approved."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.OneToOneField(
+        StoreOrder, related_name="return_request", on_delete=models.PROTECT
+    )
+    status = models.CharField(
+        max_length=10, choices=StoreReturnStatus.choices, default=StoreReturnStatus.PENDING
+    )
+    reason = models.TextField()
+    # None when the Admin records the return of a buyer without an account.
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_return_requests",
+        on_delete=models.SET_NULL,
+    )
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_return_decisions",
+        on_delete=models.SET_NULL,
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True)
+    refund_vnd = models.PositiveBigIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=StoreReturnStatus.values),
+                name="store_return_status_valid",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.order_id}:{self.status}"
+
+
+class StoreReturnImage(models.Model):
+    request = models.ForeignKey(StoreReturnRequest, related_name="images", on_delete=models.CASCADE)
+    asset = models.ForeignKey("content.MediaAsset", related_name="+", on_delete=models.PROTECT)
+    position = models.PositiveSmallIntegerField()
+
+    class Meta:
+        ordering = ["position"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["request", "position"], name="store_return_image_position"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.request_id}:{self.position}"
 
 
 class StoreGuestLookupSession(models.Model):

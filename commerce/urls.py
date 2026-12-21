@@ -37,6 +37,10 @@ urlpatterns = [
     ),
     path("store-orders", store_views.SelfStoreOrderListView.as_view()),
     path("store-orders/<uuid:order_id>", store_views.SelfStoreOrderDetailView.as_view()),
+    path(
+        "store-orders/<uuid:order_id>/return-request",
+        store_views.SelfStoreReturnRequestView.as_view(),
+    ),
     path("admin/store-guest-contacts", store_views.AdminGuestContactListView.as_view()),
     path(
         "admin/store-guest-contacts/<uuid:contact_id>",
@@ -81,6 +85,14 @@ urlpatterns = [
     path(
         "admin/store-orders/<uuid:order_id>/delete",
         store_views.AdminStoreOrderDeleteView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/return/approve",
+        store_views.AdminStoreOrderReturnApproveView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/return/reject",
+        store_views.AdminStoreOrderReturnRejectView.as_view(),
     ),
     path(
         "admin/store-orders/<uuid:order_id>/record-payment",

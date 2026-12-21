@@ -64,6 +64,7 @@ class PointTemplate(models.TextChoices):
     REWARD_REDEMPTION = "reward_redemption", "Reward redemption"
     REWARD_REFUND = "reward_refund", "Reward refund"
     MANUAL_ADJUSTMENT = "manual_adjustment", "Manual adjustment"
+    REFERRAL_REVOKED = "referral_revoked", "Referral revoked"
 
 
 class PointTransaction(models.Model):
@@ -318,11 +319,22 @@ class StoreReferralReward(models.Model):
     completed_at = models.DateTimeField()
     reward_month = models.DateField(null=True, blank=True)
     skip_reason = models.CharField(max_length=40, blank=True)
+    # The milestone while the reward stands; NULL frees it for a later order. MySQL has no
+    # partial unique index, and NULLs never collide.
+    active_milestone = models.PositiveSmallIntegerField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revocation_transaction = models.OneToOneField(
+        PointTransaction,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="revoked_store_reward",
+    )
 
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["referral", "milestone"], name="referrals_store_milestone_unique"
+                fields=["referral", "active_milestone"], name="referrals_store_milestone_unique"
             ),
             models.CheckConstraint(
                 condition=(
@@ -346,3 +358,9 @@ class StoreReferralReward(models.Model):
 
     def __str__(self):
         return f"{self.order_id}: {self.milestone or self.skip_reason}"
+
+    def save(self, *args, **kwargs):
+        # A standing award always holds its milestone, so the unique constraint sees it.
+        if self.revoked_at is None:
+            self.active_milestone = self.milestone
+        super().save(*args, **kwargs)

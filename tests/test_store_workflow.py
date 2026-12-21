@@ -173,7 +173,8 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
         "bank_transfer",
     )
     assert paid.reconciliation_note == "Bank app"
-    assert services.allowed_order_actions(paid, admin=True) == ["edit_note"]
+    # A guest cannot ask for a return, so the Admin may record one.
+    assert services.allowed_order_actions(paid, admin=True) == ["approve_return", "edit_note"]
     assert all(
         value is not None
         for value in (paid.confirmed_at, paid.prepared_at, paid.shipping_at, paid.delivered_at)

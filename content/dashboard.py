@@ -1,5 +1,6 @@
 """Bounded Admin projections. Reads never reconcile pending domain transitions."""
 
+from collections import Counter
 from datetime import datetime, timedelta
 
 from django.db import connection
@@ -122,13 +123,12 @@ def _receipts(boundaries):
         boundaries,
         invalid=~Q(payment_status__in=PAID_PAYMENT_STATUSES),
     )
-    # A refund counts on the day it was made, so earlier days never change.
-    refunds = _daily_amounts(
-        StoreOrder.objects.filter(payment_status=StorePaymentStatus.REFUNDED),
-        "cancelled_at",
-        goods,
-        boundaries,
-    )
+    # A refund counts on the day it was made, so earlier days never change. A cancelled
+    # order was refunded when it was cancelled, a returned one when the return was approved.
+    refunded = StoreOrder.objects.filter(payment_status=StorePaymentStatus.REFUNDED)
+    refunds = Counter()
+    for moment in ("cancelled_at", "returned_at"):
+        refunds.update(_daily_amounts(refunded, moment, goods, boundaries))
     csa = _daily_amounts(
         CSAPurchasePayment.objects.filter(status=CSAPurchasePaymentStatus.CONFIRMED),
         "confirmed_at",

@@ -72,8 +72,8 @@ def evaluate_store_referral_reward(*, order_id):
     if existing:
         return existing
     completed_at = max(order.delivered_at, order.payment_received_at)
-    awards = StoreReferralReward.objects.filter(referral=referral, milestone__isnull=False)
-    first = awards.filter(milestone=100).first()
+    awards = StoreReferralReward.objects.filter(referral=referral, active_milestone__isnull=False)
+    first = awards.filter(active_milestone=100).first()
     reason = ""
     milestone = 50 if first else 100
     month = timezone.localtime(completed_at, timezone.get_default_timezone()).date().replace(day=1)
@@ -84,7 +84,7 @@ def evaluate_store_referral_reward(*, order_id):
         # The cash goods as ordered, excluding CSA and ship: neither a discount code nor a
         # shortage at preparation takes the reward away.
         reason = "cash_below_threshold"
-    elif awards.filter(milestone=50).exists():
+    elif first and awards.filter(active_milestone=50).exists():
         reason = "milestones_complete"
     elif completed_at > referral.created_at + timedelta(days=60 if first else 30):
         reason = "deadline_passed"
@@ -93,7 +93,7 @@ def evaluate_store_referral_reward(*, order_id):
     elif (
         not first
         and StoreReferralReward.objects.filter(
-            referral__referrer_id=referral.referrer_id, milestone=100, reward_month=month
+            referral__referrer_id=referral.referrer_id, active_milestone=100, reward_month=month
         ).count()
         >= 10
     ):
@@ -132,5 +132,53 @@ def evaluate_store_referral_reward(*, order_id):
     decision.milestone = milestone
     decision.point_transaction = ledger
     decision.reward_month = month
-    decision.save(update_fields=["milestone", "point_transaction", "reward_month", "skip_reason"])
+    decision.save(
+        update_fields=[
+            "milestone",
+            "active_milestone",
+            "point_transaction",
+            "reward_month",
+            "skip_reason",
+        ]
+    )
     return decision
+
+
+def revoke_store_referral_reward(*, order, actor):
+    """Take back the points an order earned, returning how many; 0 when there are none.
+
+    The caller holds the order lock and the referrer's (``lock_store_referral_referrer``
+    skips referrals that no longer qualify, so the account is locked again here). The
+    balance may go negative: points already spent are still owed.
+    """
+    reward = (
+        StoreReferralReward.objects.select_for_update(of=("self",))
+        .select_related("referral__referrer", "point_transaction")
+        .filter(order=order, point_transaction__isnull=False, revoked_at__isnull=True)
+        .first()
+    )
+    if reward is None:
+        return 0
+    from referrals.services import _create_locked_point_transaction
+
+    referrer = reward.referral.referrer
+    ReferralAccount.objects.select_for_update().get(user_id=referrer.pk)
+    amount = reward.point_transaction.amount
+    message = (
+        f"Referral reward taken back: order {order.reference_code} was returned"
+        if referrer.locale == "en"
+        else f"Thu hồi thưởng giới thiệu: đơn {order.reference_code} đã trả hàng"
+    )
+    reward.revocation_transaction = _create_locked_point_transaction(
+        user=referrer,
+        actor=actor,
+        direction=PointDirection.DEBIT,
+        amount=amount,
+        template=PointTemplate.REFERRAL_REVOKED,
+        message=message,
+        related_referral=reward.referral,
+    )
+    reward.revoked_at = timezone.now()
+    reward.active_milestone = None
+    reward.save(update_fields=["revocation_transaction", "revoked_at", "active_milestone"])
+    return amount

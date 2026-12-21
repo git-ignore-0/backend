@@ -3,7 +3,7 @@ import json
 import secrets
 import uuid
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -37,6 +37,8 @@ from commerce.models import (
     StoreOrderStatus,
     StorePaymentStatus,
     StoreQuotaReservation,
+    StoreReturnRequest,
+    StoreReturnStatus,
     StoreStockAllocation,
     StoreStockMovement,
     StoreStockMovementCause,
@@ -100,6 +102,9 @@ from referrals.store_rewards import (
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 
+# How long after delivery the buyer may ask to return an order.
+RETURN_WINDOW = timedelta(hours=48)
+
 # The lifecycle in one place: the statuses each action starts from, then what each
 # source rules out. Writes check these after taking their locks; payloads list them.
 ORDER_ACTION_STATUSES = {
@@ -126,8 +131,11 @@ ORDER_ACTION_STATUSES = {
     },
     "edit_note": set(StoreOrderStatus),
     "buyer_cancel": {StoreOrderStatus.PENDING_REVIEW},
-    # Only Admin-created orders; an order that took money keeps its trail.
-    "delete": set(StoreOrderStatus),
+    "request_return": {StoreOrderStatus.COMPLETED},
+    "approve_return": {StoreOrderStatus.COMPLETED},
+    "reject_return": {StoreOrderStatus.COMPLETED},
+    # Only Admin-created orders; an order that took money or came back keeps its trail.
+    "delete": set(StoreOrderStatus) - {StoreOrderStatus.RETURNED},
 }
 SOURCE_EXCLUDED_ACTIONS = {
     StoreOrderSource.CUSTOMER: frozenset({"delete"}),
@@ -197,6 +205,8 @@ ADMIN_ORDER_ACTIONS = (
     "cancel",
     "change_delivery_date",
     "delete",
+    "approve_return",
+    "reject_return",
     "edit_note",
 )
 
@@ -209,7 +219,18 @@ def order_action_allowed(order, action):
     if action == "record_payment":
         return order.payment_status == StorePaymentStatus.UNCONFIRMED
     if action == "delete":
-        return order.payment_status not in PAID_PAYMENT_STATUSES
+        return (
+            order.payment_status not in PAID_PAYMENT_STATUSES
+            and getattr(order, "return_request", None) is None
+        )
+    if action == "request_return":
+        return getattr(order, "return_request", None) is None and return_window_open(order)
+    if action in ("approve_return", "reject_return"):
+        record = getattr(order, "return_request", None)
+        if record is not None:
+            return record.status == StoreReturnStatus.PENDING
+        # A buyer without an account cannot ask, so the Admin records their return.
+        return action == "approve_return" and order.buyer_user_id is None
     if action == "confirm":
         # A member reselecting has not settled what the order holds yet.
         csa = getattr(order, "csa_selection", None)
@@ -217,10 +238,22 @@ def order_action_allowed(order, action):
     return True
 
 
-def allowed_order_actions(order, *, admin):
+def return_window_open(order):
+    return order.delivered_at is not None and timezone.now() < order.delivered_at + RETURN_WINDOW
+
+
+def allowed_order_actions(order, *, admin, viewer=None):
     """What the viewer may do next, so clients never infer it from the status."""
     if not admin:
-        return ["cancel"] if order_action_allowed(order, "buyer_cancel") else []
+        actions = ["cancel"] if order_action_allowed(order, "buyer_cancel") else []
+        # Only the account that bought may ask; a guest or a share link holder may not.
+        if (
+            order.buyer_user_id is not None
+            and order.buyer_user_id == getattr(viewer, "pk", None)
+            and order_action_allowed(order, "request_return")
+        ):
+            actions.append("request_return")
+        return actions
     return [action for action in ADMIN_ORDER_ACTIONS if order_action_allowed(order, action)]
 
 
@@ -1925,6 +1958,8 @@ def delete_store_order(*, order_id, actor, idempotency_key, contract_version=Non
         raise StoreOrderError("store_order_delete_rewarded")
     if order.payment_status in PAID_PAYMENT_STATUSES:
         raise StoreOrderError("store_order_delete_paid")
+    if StoreReturnRequest.objects.filter(order=order).exists():
+        raise StoreOrderError("store_order_delete_returned")
     now = timezone.now()
     fields = ["deleted_at", "deleted_by", "updated_at"]
     # An order cancelled earlier already gave its stock back.

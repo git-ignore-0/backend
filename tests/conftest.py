@@ -111,6 +111,7 @@ def isolated_auth_rate_limits():
 # once they hold the order lock. These modules call them directly with ``active_user``.
 SERVICE_ADMIN_MODULES = {
     "test_store_workflow",
+    "test_referral_store_revoke",
     "test_store_referral_rewards",
     "test_csa_rounds",
     "test_fractional_csa",

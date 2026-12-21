@@ -816,6 +816,12 @@ def _reverse_usage(selection, actor, reason):
     selection.current_usage = None
 
 
+def reverse_delivered_usage(selection, actor, reason):
+    """Give back the quota of a delivered order that was returned; the round stays as it was."""
+    _reverse_usage(selection, actor, reason)
+    selection.save(update_fields=["current_usage", "updated_at"])
+
+
 def _apply_usage(selection, actor, parts):
     """Spend quota for the selection.
 
