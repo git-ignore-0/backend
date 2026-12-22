@@ -1269,6 +1269,8 @@ def test_v2_catalog_compares_rounded_price_of_minimum_order(settings, store_prod
     Product.objects.filter(pk=weight.pk).update(
         sale_mode="weight", min_order_quantity=535, retail_price_vnd=180_500
     )
+    # Both in stock, so only price decides the order.
+    add_weight_stock(weight, store_product)
     public = APIClient()
 
     for sort, expected in (

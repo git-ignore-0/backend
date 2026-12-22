@@ -493,6 +493,43 @@ def test_public_store_name_sort_keeps_legacy_locale_fallback_rows():
 
 
 @pytest.mark.django_db
+def test_public_store_lists_purchasable_products_first_then_sorts_by_name_or_price():
+    category = make_category("vegetables")
+    farm = Farm.objects.create(
+        name_vi="Vườn", name_en="Farm", location_vi="Huế", location_en="Hue", is_active=True
+    )
+    today = timezone.localdate()
+
+    def stocked(slug, price, quantity):
+        product = make_product(slug, category, price=price)
+        relation = FarmProduct.objects.create(farm=farm, product=product, is_active=True)
+        FarmProductStockBatch.objects.create(
+            farm_product=relation, start_date=today, end_date=today, quantity_units=quantity
+        )
+        return product
+
+    make_product("a-empty", category, price=10_000)
+    stocked("b-stocked", 50_000, 5)
+    stocked("c-stocked", 30_000, 3)
+    client = APIClient()
+
+    def slugs(**query):
+        response = client.get("/api/v1/public/store-products", {"locale": "vi", **query})
+        assert response.status_code == 200
+        return [item["slug"] for item in response.json()["data"]], response.json()["meta"]
+
+    by_name = ["b-stocked", "c-stocked", "a-empty"]
+    assert slugs()[0] == by_name
+    assert slugs(sort="name")[0] == by_name
+    assert slugs(sort="default")[0] == by_name
+    assert slugs(sort="price_asc")[0] == ["c-stocked", "b-stocked", "a-empty"]
+    assert slugs(sort="price_desc")[0] == ["b-stocked", "c-stocked", "a-empty"]
+    last_page, meta = slugs(page=3, page_size=1)
+    assert last_page == ["a-empty"]
+    assert meta["total"] == 3
+
+
+@pytest.mark.django_db
 def test_public_store_list_query_count_is_bounded_for_a_full_page():
     category = make_category("vegetables")
     for index in range(12):

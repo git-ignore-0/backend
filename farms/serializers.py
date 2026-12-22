@@ -3,9 +3,16 @@ from rest_framework import serializers
 from commerce.models import ProductStatus
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.serializers import StrictSerializer
+from commerce.stock_status import StockStatus
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
+from config.sorting import sort_choices
 from content.models import TRACKER_FARM_MAX_PHOTOS, TRACKER_SIGNUP_COUNT_MAX
-from farms.ledger import HISTORY_TYPES
+from farms.ledger import (
+    DEFAULT_LEDGER_SORT,
+    HISTORY_TYPES,
+    LEDGER_SORT_DEFAULTS,
+    LEGACY_WASTE_SORTS,
+)
 from farms.models import MANUAL_WRITE_OFF_KINDS
 from farms.stock import STOCK_DATE_MAX, STOCK_DATE_MIN
 
@@ -292,6 +299,7 @@ def _require_stock_days(data):
 class StockHistoryQuerySerializer(StrictSerializer):
     farm_id = serializers.UUIDField(required=False)
     product_id = serializers.UUIDField(required=False)
+    category_id = serializers.UUIDField(required=False)
     # One type or a comma-separated list, e.g. ``damaged,lost``.
     type = serializers.CharField(max_length=100, required=False)
     start = serializers.DateField(required=False)
@@ -305,7 +313,7 @@ class StockHistoryQuerySerializer(StrictSerializer):
         return list(dict.fromkeys(types))
 
     def validate(self, data):
-        # Without ``farm_id`` or ``product_id`` it lists every Farm and product (``/stock``).
+        # Without Farm, product or category filters it lists every Farm and product (``/stock``).
         _require_stock_days(data)
         if "start" in data and "end" in data and data["end"] < data["start"]:
             raise serializers.ValidationError({"end": "End date must not precede start date."})
@@ -318,9 +326,17 @@ class StockLedgerQuerySerializer(StrictSerializer):
     group = serializers.ChoiceField(choices=("product", "farm"), default="product")
     farm_id = serializers.UUIDField(required=False)
     product_id = serializers.UUIDField(required=False)
+    category_id = serializers.UUIDField(required=False)
     search = serializers.CharField(max_length=200, allow_blank=True, required=False, default="")
-    sort = serializers.ChoiceField(choices=("waste", "name"), default="waste")
+    sort = serializers.ChoiceField(
+        choices=[*sort_choices(LEDGER_SORT_DEFAULTS), *LEDGER_SORT_DEFAULTS, *LEGACY_WASTE_SORTS],
+        default=DEFAULT_LEDGER_SORT,
+    )
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
+    stock_status = serializers.ChoiceField(choices=StockStatus.choices, default=StockStatus.ALL)
+
+    def validate_sort(self, value):
+        return DEFAULT_LEDGER_SORT if value in LEGACY_WASTE_SORTS else value
 
     def validate(self, data):
         _require_stock_days(data)
@@ -333,4 +349,9 @@ class StockLedgerQuerySerializer(StrictSerializer):
         if data["group"] == "farm" and "product_id" not in data:
             # ``farm_id`` then narrows the product's ledger to one Farm.
             raise serializers.ValidationError({"product_id": "Grouping by Farm needs one product."})
+        if data["group"] == "farm" and "stock_status" in self.initial_data:
+            # The product's totals cover every row, so its rows are not filtered.
+            raise serializers.ValidationError(
+                {"stock_status": "Not available when grouping by Farm."}
+            )
         return data

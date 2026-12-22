@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ruff="$PWD/.venv/bin/ruff"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+# Literal, NUL-delimited paths also cover renames, spaces and Git pathspec characters.
+export GIT_LITERAL_PATHSPECS=1
+git diff --cached --name-only --diff-filter=ACMRT -z > "$tmp/paths"
+files=()
+while IFS= read -r -d '' path; do
+  case "$path" in
+    *.py|*.pyi) files+=("$path") ;;
+  esac
+done < "$tmp/paths"
+
+if (( ${#files[@]} )); then
+  # Git may silently skip these paths when diffing the formatted snapshot.
+  git ls-files -v -z -- "${files[@]}" > "$tmp/flags"
+  while IFS= read -r -d '' entry; do
+    if [[ "$entry" != "H "* ]]; then
+      echo "Cannot safely format ${entry:2}. Check assume-unchanged or skip-worktree." >&2
+      exit 1
+    fi
+  done < "$tmp/flags"
+
+  # Use the staged configuration and package layout, even for partially staged files.
+  git checkout-index --all --prefix="$tmp/staged/"
+  (
+    cd "$tmp/staged"
+    for path in "${files[@]}"; do
+      if [[ ! -f "$path" || -L "$path" ]]; then
+        echo "Expected a regular Python file: $path" >&2
+        exit 1
+      fi
+    done
+    "$ruff" format --force-exclude -- "${files[@]}"
+    "$ruff" check --force-exclude --no-fix -- "${files[@]}"
+  )
+  git --work-tree="$tmp/staged" diff --no-ext-diff --no-textconv --binary --no-color \
+    --src-prefix=a/ --dst-prefix=b/ -- "${files[@]}" > "$tmp/format.patch"
+  if [[ -s "$tmp/format.patch" ]]; then
+    # git apply --index can recreate a missing file. Check the whole patch before any write.
+    git --work-tree="$tmp/staged" diff --no-ext-diff --name-only -z -- "${files[@]}" > "$tmp/changed"
+    while IFS= read -r -d '' path; do
+      if [[ ! -f "$path" || -L "$path" ]]; then
+        echo "Cannot safely format $path. Review the unstaged deletion, rename or type change." >&2
+        exit 1
+      fi
+    done < "$tmp/changed"
+    # Refresh stale stat data after a restore without staging any working-tree content.
+    git add --refresh -- "${files[@]}"
+    if ! git apply --index "$tmp/format.patch"; then
+      echo "Cannot safely format staged Python. Reconcile unstaged edits and stage again." >&2
+      exit 1
+    fi
+  fi
+
+  # Verify the actual index against the exact bytes Ruff formatted and linted.
+  git checkout-index --prefix="$tmp/verified/" -- "${files[@]}"
+  for path in "${files[@]}"; do
+    if ! cmp -s "$tmp/staged/$path" "$tmp/verified/$path"; then
+      echo "Staged content differs from Ruff output: $path" >&2
+      exit 1
+    fi
+  done
+fi
+git diff --cached --check

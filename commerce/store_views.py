@@ -10,7 +10,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
-from rest_framework.parsers import JSONParser
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -24,7 +24,9 @@ from commerce.admin_store_orders import (
     quote_admin_store_order,
 )
 from commerce.contract import commerce_contract, store_purchase_serializer_context
+from commerce.guest_contacts import create_contact, delete_contact, update_contact
 from commerce.models import (
+    GuestContact,
     StoreGuestLookupSession,
     StoreOrder,
     StoreOrderAction,
@@ -45,12 +47,14 @@ from commerce.serializers import (
     AdminStoreOrderFarmOptionsSerializer,
     AdminStoreOrderQuerySerializer,
     AdminStoreOrderQuoteSerializer,
+    GuestContactQuerySerializer,
     PublicStoreLocaleSerializer,
     StoreActionSerializer,
     StoreCancelSerializer,
     StoreCheckoutSerializer,
     StoreDeliveryDateSerializer,
     StoreEditNoteSerializer,
+    StoreGuestAddressSerializer,
     StoreGuestLookupSerializer,
     StoreLookupCancelSerializer,
     StoreOrderCancelAccessSerializer,
@@ -59,6 +63,9 @@ from commerce.serializers import (
     StorePrepareSerializer,
     StoreQuoteSerializer,
     StoreRecordPaymentSerializer,
+    StoreReturnApproveSerializer,
+    StoreReturnRejectSerializer,
+    StoreReturnRequestSerializer,
     StrictSerializer,
 )
 from commerce.store_orders import (
@@ -93,6 +100,13 @@ from commerce.store_orders import (
     verify_order_access,
 )
 from commerce.store_proxy import trusted_store_client_ip
+from commerce.store_returns import (
+    approve_store_return,
+    reject_store_return,
+    request_store_return,
+    return_preview,
+    return_request_payload,
+)
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone, phone_search
 from config.sorting import sort_ordering
 from content.creation_receipts import creation_receipt_meta, find_creation_receipt
@@ -121,6 +135,7 @@ def store_error(error):
         "store_order_not_found",
         "store_buyer_not_found",
         "create_receipt_not_found",
+        "store_guest_contact_not_found",
     }:
         http_status = status.HTTP_404_NOT_FOUND
     elif error.code in {
@@ -132,12 +147,18 @@ def store_error(error):
         "store_order_delete_forbidden",
         "store_order_delete_rewarded",
         "store_order_delete_paid",
+        "store_order_delete_returned",
+        "store_return_exists",
+        "store_return_allocation_incomplete",
+        "store_return_restock_closed_batch",
+        "store_return_window_closed",
         "store_allocation_stale",
         "store_allocation_incomplete",
         "store_refund_confirmation_required",
         "store_requote_required",
         "store_membership_frozen",
         "commerce_weight_disabled",
+        "store_guest_contact_exists",
     }:
         http_status = status.HTTP_409_CONFLICT
     else:
@@ -223,10 +244,15 @@ def order_payload(
     admin=False,
     admin_list=False,
     with_payment=True,
+    with_customer_note=False,
     request=None,
     now=None,
 ):
-    """``with_payment`` is off in lists: only a single order shows where to pay."""
+    """``with_payment`` is off in lists: only a single order shows where to pay.
+
+    The buyer's note goes only where the reader is the verified buyer or an Admin, so it is
+    opt-in: lists and share links never carry it.
+    """
     now = now or timezone.now()
     viewer = getattr(request, "user", None)
     lines = getattr(order, "payload_lines", None)
@@ -244,7 +270,7 @@ def order_payload(
         "reference_code": order.reference_code,
         "source": order.source,
         "admin_initial_status": order.admin_initial_status or None,
-        "allowed_actions": allowed_order_actions(order, admin=admin or admin_list),
+        "allowed_actions": allowed_order_actions(order, admin=admin or admin_list, viewer=viewer),
         "status": order.status,
         "payment_status": order.payment_status,
         "payment_qr": store_order_payment_qr(order) if with_payment else None,
@@ -285,6 +311,7 @@ def order_payload(
         "payment_received_at": _timestamp(order.payment_received_at),
         "payment_received_by": _actor(order.payment_received_by_id),
         "cancelled_at": _timestamp(order.cancelled_at),
+        "returned_at": _timestamp(order.returned_at),
         "cancelled_by": _actor(order.cancelled_by_id),
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
@@ -293,11 +320,19 @@ def order_payload(
         "created_at": order.created_at.isoformat(),
         "updated_at": order.updated_at.isoformat(),
     }
+    # The buyer's reason and pictures are for them and the Admin only.
+    is_buyer = order.buyer_user_id is not None and order.buyer_user_id == getattr(
+        viewer, "pk", None
+    )
+    if admin or admin_list or is_buyer:
+        result["return_request"] = return_request_payload(order, request)
     csa = getattr(order, "csa_selection", None)
     if csa:
         result["csa"] = {"round": round_payload(csa.round), "selection": selection_payload(csa)}
     if guest_token:
         result["guest_access_token"] = guest_token
+    if admin or with_customer_note:
+        result["customer_note"] = order.customer_note
     if admin or admin_list:
         if order.source == StoreOrderSource.ADMIN:
             result["creation"] = {"actor_id": _actor(order.admin_creation_receipt.actor_id)}
@@ -310,6 +345,7 @@ def order_payload(
             modes = {str(line.pk): line.sale_mode_snapshot for line in lines}
             for row in inventory["lines"]:
                 row["sale_mode"] = modes[row["line_id"]]
+        result["return_preview"] = return_preview(order)
         result["allocation_suggestion"] = inventory.pop("suggestion")
         result["source_inventory"] = inventory
         result["allocations"] = []
@@ -356,11 +392,12 @@ def order_payload(
 
 
 def order_list_queryset(rows, *, admin=False):
-    rows = rows.select_related("csa_selection__round")
+    rows = rows.select_related("csa_selection__round", "return_request")
     if admin:
         rows = rows.select_related("admin_creation_receipt")
     return rows.prefetch_related(
         "csa_selection__lines",
+        "return_request__images__asset",
         Prefetch(
             "lines",
             queryset=StoreOrderLine.objects.select_related("product__primary_image").order_by(
@@ -371,8 +408,12 @@ def order_list_queryset(rows, *, admin=False):
     )
 
 
-def public_order_response(order, request):
-    return no_store(Response({"data": order_payload(order, request=request)}))
+def public_order_response(order, request, *, with_customer_note=False):
+    return no_store(
+        Response(
+            {"data": order_payload(order, request=request, with_customer_note=with_customer_note)}
+        )
+    )
 
 
 def reconcile_public_order_lookup(order, request):
@@ -459,7 +500,11 @@ class PublicStoreCheckoutView(StoreAPIView):
             return store_error(error)
         return no_store(
             Response(
-                {"data": order_payload(order, request=request, guest_token=guest_token)},
+                {
+                    "data": order_payload(
+                        order, request=request, guest_token=guest_token, with_customer_note=True
+                    )
+                },
                 status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
             )
         )
@@ -487,7 +532,7 @@ class PublicStoreOrderCancelView(StoreAPIView):
                 if isinstance(error, StoreOrderError)
                 else StoreOrderError("store_order_not_found")
             )
-        return no_store(Response({"data": order_payload(order, request=request)}))
+        return public_order_response(order, request, with_customer_note=True)
 
 
 class SelfStoreOrderListView(StoreAPIView):
@@ -528,8 +573,33 @@ class SelfStoreOrderDetailView(StoreAPIView):
         order = get_object_or_404(StoreOrder, pk=order_id, buyer_user=request.user)
         require_order_contract(order, commerce_contract(request))
         reconcile_csa_order(order.pk)
-        return no_store(
-            Response({"data": order_payload(StoreOrder.objects.get(pk=order.pk), request=request)})
+        return public_order_response(
+            StoreOrder.objects.get(pk=order.pk), request, with_customer_note=True
+        )
+
+
+class SelfStoreReturnRequestView(StoreAPIView):
+    permission_classes = [HasMembershipSelfScopes]
+    parser_classes = [MultiPartParser]
+
+    def post(self, request, order_id):
+        serializer = StoreReturnRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            order = request_store_return(
+                order_id=order_id,
+                user=request.user,
+                contract_version=commerce_contract(request),
+                **serializer.validated_data,
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
+        return public_order_response(
+            StoreOrder.objects.get(pk=order.pk), request, with_customer_note=True
         )
 
 
@@ -737,6 +807,69 @@ class AdminStoreOrderFarmOptionsView(StoreAPIView):
         return no_store(Response({"data": options}))
 
 
+def guest_contact_payload(contact):
+    return {
+        "id": str(contact.pk),
+        "recipient_name": contact.recipient_name,
+        "phone_number": contact.phone_e164,
+        "province_code": contact.province_code,
+        "ward_code": contact.ward_code,
+        "address": contact.address,
+        "updated_at": _timestamp(contact.updated_at),
+    }
+
+
+class AdminGuestContactView(StoreAPIView):
+    permission_classes = [IsWebsiteAdmin]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        return no_store(super().finalize_response(request, response, *args, **kwargs))
+
+    def write(self, request, save, *, code=status.HTTP_200_OK):
+        serializer = StoreGuestAddressSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            contact = save(serializer.validated_data)
+        except StoreOrderError as error:
+            return store_error(error)
+        return Response({"data": guest_contact_payload(contact)}, status=code)
+
+
+class AdminGuestContactListView(AdminGuestContactView):
+    def get(self, request):
+        query = GuestContactQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        rows = GuestContact.objects.all()
+        if search := query.validated_data["search"]:
+            rows = rows.filter(
+                Q(recipient_name__icontains=search) | phone_search(search, "phone_e164")
+            )
+        page = query.validated_data["page"]
+        page_size = query.validated_data["page_size"]
+        start = (page - 1) * page_size
+        return Response(
+            {
+                "data": [guest_contact_payload(row) for row in rows[start : start + page_size]],
+                "meta": {"page": page, "page_size": page_size, "total": rows.count()},
+            }
+        )
+
+    def post(self, request):
+        return self.write(request, create_contact, code=status.HTTP_201_CREATED)
+
+
+class AdminGuestContactDetailView(AdminGuestContactView):
+    def patch(self, request, contact_id):
+        return self.write(request, lambda values: update_contact(contact_id, values))
+
+    def delete(self, request, contact_id):
+        try:
+            delete_contact(contact_id)
+        except StoreOrderError as error:
+            return store_error(error)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class AdminStoreOrderDetailView(StoreAPIView):
     permission_classes = [IsWebsiteAdmin]
 
@@ -881,6 +1014,22 @@ class AdminStoreOrderCancelView(AdminStoreOrderActionView):
         return cancel_store_order(**kwargs)
 
 
+class AdminStoreOrderReturnApproveView(AdminStoreOrderActionView):
+    serializer_class = StoreReturnApproveSerializer
+    action = "approve_return"
+
+    def run(self, **kwargs):
+        return approve_store_return(**kwargs)
+
+
+class AdminStoreOrderReturnRejectView(AdminStoreOrderActionView):
+    serializer_class = StoreReturnRejectSerializer
+    action = "reject_return"
+
+    def run(self, **kwargs):
+        return reject_store_return(**kwargs)
+
+
 class AdminStoreOrderEditNoteView(AdminStoreOrderActionView):
     serializer_class = StoreEditNoteSerializer
     action = "edit_note"
@@ -936,7 +1085,7 @@ class PublicStoreOrderLookupView(StoreAPIView):
             token_hash=hashlib.sha256(token.encode()).hexdigest(),
             expires_at=timezone.now() + timedelta(minutes=15),
         )
-        response = public_order_response(order, request)
+        response = public_order_response(order, request, with_customer_note=True)
         response.set_cookie(
             "nfv_store_lookup",
             token,
@@ -987,7 +1136,7 @@ class PublicStoreOrderLookupCancelView(StoreAPIView):
                 if isinstance(error, StoreOrderError)
                 else StoreOrderError("store_order_not_found")
             )
-        return public_order_response(order, request)
+        return public_order_response(order, request, with_customer_note=True)
 
 
 class PublicStoreOrderLookupCurrentView(StoreAPIView):
@@ -998,7 +1147,7 @@ class PublicStoreOrderLookupCurrentView(StoreAPIView):
         if session is None:
             return store_error(StoreOrderError("store_order_not_found"))
         reconcile_public_order_lookup(session.order, request)
-        return public_order_response(session.order, request)
+        return public_order_response(session.order, request, with_customer_note=True)
 
 
 @method_decorator(sensitive_post_parameters(), name="dispatch")
@@ -1043,7 +1192,7 @@ class PublicStoreOrderDetailView(StoreAPIView):
             return store_error(error)
         reconcile_csa_order(order.pk)
         order.refresh_from_db(from_queryset=StoreOrder.objects.all())
-        return no_store(Response({"data": order_payload(order, request=request)}))
+        return public_order_response(order, request, with_customer_note=True)
 
 
 class AdminStoreOrderDeleteView(StoreAPIView):

@@ -6,7 +6,6 @@ from commerce.inventory import inventory_wire_quantity
 from commerce.models import Product
 from commerce.sale_quantity import SaleMode
 from farms.ledger import (
-    HIGH_WASTE_RATE,
     HISTORY_PAGE_SIZE,
     LEDGER_NUMBERS,
     LEDGER_PAGE_SIZE,
@@ -33,6 +32,7 @@ class AdminStockHistoryView(AdminFarmCommerceView):
         page = filters["page"]
         rows, total = stock_history(
             farm_id=filters.get("farm_id"),
+            category_id=filters.get("category_id"),
             product_id=filters.get("product_id"),
             types=filters.get("type"),
             start=filters.get("start"),
@@ -69,10 +69,12 @@ class AdminStockLedgerView(AdminFarmCommerceView):
             end=filters["end"],
             group=filters["group"],
             farm_id=filters.get("farm_id"),
+            category_id=filters.get("category_id"),
             product_id=filters.get("product_id"),
             search=filters["search"],
             sort=filters["sort"],
             page=page,
+            stock_status=filters["stock_status"],
         )
         # Rows carry the unit of their batches, which may differ from the product's.
         sale_modes = {row["unit"]["sale_mode"] for row in rows}
@@ -100,7 +102,6 @@ class AdminStockLedgerView(AdminFarmCommerceView):
                         "page": page,
                         "page_size": LEDGER_PAGE_SIZE,
                         "total": total,
-                        "high_waste_rate": HIGH_WASTE_RATE,
                         "summary": summary,
                     },
                 }

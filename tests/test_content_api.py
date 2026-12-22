@@ -8,13 +8,14 @@ from django.contrib.auth.models import Group
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.signing import TimestampSigner
+from django.db import connection
 from django.test import override_settings
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
 
-from content.models import SiteSettings, WorkshopRevision
-from content.services import store_workshop_image
+from content.models import MediaAsset, SiteSettings, WorkshopRevision
+from content.services import delete_orphan_media_asset, store_workshop_image
 from content.validators import validate_tiptap_document
 
 
@@ -651,6 +652,15 @@ def test_public_workshop_uses_null_when_registration_url_is_missing(admin_api):
     assert response.json()["data"]["registration_url"] is None
 
 
+def test_workshop_rejects_tiff_even_with_a_png_name_and_content_type():
+    output = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(output, format="TIFF")
+    upload = SimpleUploadedFile("banner.png", output.getvalue(), content_type="image/png")
+
+    with pytest.raises(ValueError, match="Only JPEG, PNG and WebP"):
+        store_workshop_image(upload, actor=None)
+
+
 def test_oversized_image_is_rejected_before_decoding(monkeypatch, settings):
     class OversizedImage:
         width = 5000
@@ -718,3 +728,23 @@ def test_admin_session_rejects_missing_bearer_group_and_scope(
     access_token.save(update_fields=["scope"])
     active_user.groups.clear()
     assert admin_api.get("/api/v1/admin/session").status_code == 403
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_unused_picture_is_deleted_inside_a_transaction(active_user, monkeypatch):
+    # MySQL refuses the row lock outside one; SQLite ignores the lock, so check the state.
+    asset = MediaAsset.objects.create(
+        file="products/unused.webp",
+        variants=[],
+        width=1,
+        height=1,
+        original_name="unused.webp",
+        created_by=active_user,
+    )
+    states = []
+    monkeypatch.setattr(
+        "content.services._media_asset_has_references",
+        lambda _asset: states.append(connection.in_atomic_block) or False,
+    )
+    assert delete_orphan_media_asset(asset_id=asset.pk, storage_prefix="products")
+    assert states == [True]

@@ -28,6 +28,7 @@ from django.db.models import (
 from django.db.models.functions import Cast, Collate, TruncDate
 from django.utils import timezone
 
+from commerce.catalog_filters import product_category_filter
 from commerce.inventory import inventory_capacity
 from commerce.models import (
     Product,
@@ -36,6 +37,7 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockMovementKind,
 )
+from commerce.stock_status import StockStatus, matches_stock_status
 from farms.models import (
     Farm,
     FarmProduct,
@@ -60,13 +62,13 @@ from identity.models import User
 
 HISTORY_PAGE_SIZE = 30
 LEDGER_PAGE_SIZE = 30
-# A product row needs attention at or above this share of received units wasted.
-HIGH_WASTE_RATE = 0.15
-WASTE_KINDS = (
-    FarmStockWriteOffKind.EXPIRED,
-    FarmStockWriteOffKind.DAMAGED,
-    FarmStockWriteOffKind.LOST,
-)
+DEFAULT_LEDGER_SORT = "name_asc"
+# Older clients pass the column alone, selecting its default direction.
+LEDGER_SORT_DEFAULTS = {"name": DEFAULT_LEDGER_SORT}
+# The waste-rate sort was removed; an Admin tab opened before the deploy still sends it.
+# Delete these values and `validate_sort` in the release after next, once no older Admin
+# bundle can still be open.
+LEGACY_WASTE_SORTS = ("waste", "waste_asc", "waste_desc")
 
 HISTORY_TYPES = (
     "receipt",
@@ -76,12 +78,14 @@ HISTORY_TYPES = (
 )
 
 
-def _scope_q(prefix, *, farm_id=None, product_id=None):
+def _scope_q(prefix, *, farm_id=None, category_id=None, product_id=None):
     q = Q()
     if farm_id is not None:
         q &= Q(**{f"{prefix}farm_product__farm_id": farm_id})
     if product_id is not None:
         q &= Q(**{f"{prefix}farm_product__product_id": product_id})
+    if category_id is not None:
+        q &= product_category_filter(category_id, product_path=f"{prefix}farm_product__product")
     return q
 
 
@@ -137,7 +141,7 @@ def _on_ledger_day(day_field):
     )
 
 
-def _history_sources(*, farm_id, product_id, types, start, end):
+def _history_sources(*, farm_id, category_id, product_id, types, start, end):
     """Events dated like the ledger: receipts by selling start, write-offs by effect."""
 
     def window(rows, field, *, start, end):
@@ -156,7 +160,7 @@ def _history_sources(*, farm_id, product_id, types, start, end):
     if "receipt" in types:
         rows = window(
             FarmProductStockBatch.objects.filter(
-                _scope_q("", farm_id=farm_id, product_id=product_id)
+                _scope_q("", farm_id=farm_id, category_id=category_id, product_id=product_id)
             ),
             "start_date",
             start=start,
@@ -189,7 +193,10 @@ def _history_sources(*, farm_id, product_id, types, start, end):
     if movement_kinds:
         rows = window(
             StoreStockMovement.objects.filter(
-                _scope_q("batch__", farm_id=farm_id, product_id=product_id), kind__in=movement_kinds
+                _scope_q(
+                    "batch__", farm_id=farm_id, category_id=category_id, product_id=product_id
+                ),
+                kind__in=movement_kinds,
             ),
             "created_at",
             start=start_at,
@@ -217,7 +224,9 @@ def _history_sources(*, farm_id, product_id, types, start, end):
     if write_off_kinds:
         rows = window(
             FarmStockWriteOff.objects.filter(
-                _scope_q("batch__", farm_id=farm_id, product_id=product_id),
+                _scope_q(
+                    "batch__", farm_id=farm_id, category_id=category_id, product_id=product_id
+                ),
                 kind__in=write_off_kinds,
             ),
             "effective_date",
@@ -252,11 +261,18 @@ def _history_kind(kind):
 
 
 @one_snapshot()
-def stock_history(*, farm_id=None, product_id=None, types=None, start=None, end=None, page=1):
+def stock_history(
+    *, farm_id=None, category_id=None, product_id=None, types=None, start=None, end=None, page=1
+):
     """One page of stock events, newest first. Filters apply before paging."""
     types = set(types or HISTORY_TYPES)
     sources = _history_sources(
-        farm_id=farm_id, product_id=product_id, types=types, start=start, end=end
+        farm_id=farm_id,
+        category_id=category_id,
+        product_id=product_id,
+        types=types,
+        start=start,
+        end=end,
     )
     if not sources:
         return [], 0
@@ -422,7 +438,7 @@ def unit_label(unit):
     }
 
 
-def _ledger_totals(*, key, farm_id, product_id, start, end):
+def _ledger_totals(*, key, farm_id, category_id, product_id, start, end):
     """Per-row period totals. A row is a ``product`` or ``farm`` and the unit of its batches.
 
     Each batch keeps the unit it was received in. A product that changed its sale mode
@@ -433,7 +449,9 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
 
     batch_key = f"farm_product__{key}_id"
     for row in (
-        FarmProductStockBatch.objects.filter(_scope_q("", farm_id=farm_id, product_id=product_id))
+        FarmProductStockBatch.objects.filter(
+            _scope_q("", farm_id=farm_id, category_id=category_id, product_id=product_id)
+        )
         .order_by()
         .values(batch_key, **_unit_values(""))
         .annotate(
@@ -449,7 +467,7 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
     sale, restock = StoreStockMovementKind.SALE, StoreStockMovementKind.RESTOCK
     for row in (
         StoreStockMovement.objects.filter(
-            _scope_q("batch__", farm_id=farm_id, product_id=product_id)
+            _scope_q("batch__", farm_id=farm_id, category_id=category_id, product_id=product_id)
         )
         .filter(created_at__lt=end_at)
         .order_by()
@@ -468,7 +486,7 @@ def _ledger_totals(*, key, farm_id, product_id, start, end):
 
     for row in (
         FarmStockWriteOff.objects.filter(
-            _scope_q("batch__", farm_id=farm_id, product_id=product_id)
+            _scope_q("batch__", farm_id=farm_id, category_id=category_id, product_id=product_id)
         )
         .filter(effective_date__lte=end)
         .order_by()
@@ -495,11 +513,6 @@ def _close(own):
         + own["returned"]
         - sum(own[kind.value] for kind in FarmStockWriteOffKind)
     )
-    received = own["received"]
-    waste = sum(own[kind.value] for kind in WASTE_KINDS)
-    # Rounded down, in whole numbers: a shown rate reaches the threshold only when the
-    # real one does (14.999% stays under 15%).
-    own["waste_rate"] = (waste * 10000 // received) / 10000 if received else None
 
 
 def _reserved_and_sellable(*, key, farm_id, product_id, keys, now, capacity=None):
@@ -531,7 +544,7 @@ def _reserved_and_sellable(*, key, farm_id, product_id, keys, now, capacity=None
     return live
 
 
-def _unclosed(*, key, farm_id, product_id, end, now):
+def _unclosed(*, key, farm_id, category_id, product_id, end, now):
     """Units the period's closing still counts, though their batch closed by ``end``.
 
     The daily closing writes them off; until it runs, the closing of a period that
@@ -542,7 +555,7 @@ def _unclosed(*, key, farm_id, product_id, end, now):
     closing = {}
     for batch in (
         FarmProductStockBatch.objects.filter(
-            _scope_q("", farm_id=farm_id, product_id=product_id),
+            _scope_q("", farm_id=farm_id, category_id=category_id, product_id=product_id),
             closed_stock_batch_q(today=today),
             start_date__lte=end,
         )
@@ -582,6 +595,24 @@ def _search_product_ids(search):
     )
 
 
+def _ordered_ledger_keys(keys, *, sort, labels, current_unit):
+    """Keep ties stable across pages, including historical units with the same sale mode."""
+    reverse_name = sort == "name_desc"
+
+    def name_key(key):
+        value, unit = key
+        # Reversing the name order must still put the current unit first.
+        is_current = unit == current_unit(key)
+        return (
+            labels[value]["name_vi"].casefold(),
+            value,
+            is_current if reverse_name else not is_current,
+            unit,
+        )
+
+    return sorted(keys, key=name_key, reverse=reverse_name)
+
+
 @one_snapshot()
 def stock_ledger(
     *,
@@ -589,10 +620,12 @@ def stock_ledger(
     end,
     group,
     farm_id=None,
+    category_id=None,
     product_id=None,
     search="",
-    sort="waste",
+    sort=DEFAULT_LEDGER_SORT,
     page=1,
+    stock_status=StockStatus.ALL,
     now=None,
 ):
     """Ledger rows for one page, the matching row count and a summary of every match.
@@ -603,9 +636,17 @@ def stock_ledger(
     total per unit the product was received in.
 
     Each row is also split by the unit stored on its batches (``row["unit"]``).
+    ``stock_status`` keeps rows by their closing stock of the period.
     """
     now = now or timezone.now()
-    totals = _ledger_totals(key=group, farm_id=farm_id, product_id=product_id, start=start, end=end)
+    totals = _ledger_totals(
+        key=group,
+        farm_id=farm_id,
+        category_id=category_id,
+        product_id=product_id,
+        start=start,
+        end=end,
+    )
     values = {value for value, _ in totals}
     if group == "product":
         matching = _search_product_ids(search)
@@ -621,21 +662,12 @@ def stock_ledger(
     units_of = defaultdict(list)
     for value, unit in keys:
         units_of[value].append(unit)
+    keys = [key for key in keys if matches_stock_status(stock_status, totals[key]["closing"])]
 
     def current_unit(key):
         return current.get(key[0] if group == "product" else product_id)
 
-    def name(key):
-        return labels[key[0]]["name_vi"].casefold()
-
-    def tie_break(key):
-        # Rows of one product or Farm stay together, its current unit first.
-        return name(key), str(key[0]), key[1] != current_unit(key), unit_label(key[1])["sale_mode"]
-
-    if sort == "name":
-        ordered = sorted(keys, key=tie_break)
-    else:
-        ordered = sorted(keys, key=lambda key: (-(totals[key]["waste_rate"] or 0), *tie_break(key)))
+    ordered = _ordered_ledger_keys(keys, sort=sort, labels=labels, current_unit=current_unit)
     offset = (page - 1) * LEDGER_PAGE_SIZE
     page_keys = ordered[offset : offset + LEDGER_PAGE_SIZE]
     # One read of current stock serves the rows, the header and the Farm picker.
@@ -648,7 +680,9 @@ def stock_ledger(
         now=now,
         capacity=capacity,
     )
-    unclosed = _unclosed(key=group, farm_id=farm_id, product_id=product_id, end=end, now=now)
+    unclosed = _unclosed(
+        key=group, farm_id=farm_id, category_id=category_id, product_id=product_id, end=end, now=now
+    )
     rows = []
     for key in page_keys:
         value, unit = key
@@ -661,22 +695,13 @@ def stock_ledger(
                 group: labels[value],
                 "unit": unit_label(unit),
                 **{number: totals[key][number] for number in LEDGER_NUMBERS},
-                "waste_rate": totals[key]["waste_rate"],
                 "unclosed": unclosed.get(key, 0),
                 **(live[value] if holds_stock else {"reserved": 0, "sellable": 0}),
             }
         )
     if group == "product":
-        # Units differ between products, so the summary counts products instead.
-        summary = {
-            "high_waste": len(
-                {
-                    value
-                    for value, unit in keys
-                    if (totals[value, unit]["waste_rate"] or 0) >= HIGH_WASTE_RATE
-                }
-            )
-        }
+        # Units differ between products, so there is nothing to add up across rows.
+        summary = {}
     else:
         by_unit = defaultdict(lambda: dict.fromkeys((*LEDGER_NUMBERS, "unclosed"), 0))
         for key in keys:

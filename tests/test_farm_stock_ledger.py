@@ -3,10 +3,11 @@ import uuid
 from datetime import datetime, time, timedelta
 
 import pytest
+from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from commerce.models import StoreStockMovement
+from commerce.models import Category, StoreStockMovement
 from farms.models import Farm, FarmProductStockBatch, FarmStockWriteOff
 from farms.stock import stock_batch_status
 from farms.write_offs import close_stock_batches
@@ -15,6 +16,7 @@ from tests.test_commerce_catalog_api import admin_api as admin_api
 from tests.test_farm_stock_write_offs import _approve, _checkout, _expire, _write_off
 from tests.test_farm_stock_write_offs import admin as admin
 from tests.test_farms_api import farm_admin_api as farm_admin_api
+from tests.test_store_orders import make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -54,6 +56,50 @@ def stock(admin, store_product, payment_settings):
     assert response.status_code == 201
     assert close_stock_batches() == 1
     return {"batch": batch, "old": old, "source": source, "order": order, "today": today}
+
+
+def test_stock_reports_filter_by_category_tree(admin, stock):
+    product = stock["source"].product
+    parent = Category.objects.create(slug="stock-parent")
+    product.category.parent = parent
+    product.category.save(update_fields=["parent"])
+    period = {"start": stock["old"].start_date, "end": stock["today"]}
+    for endpoint, count in [(LEDGER, 1), (HISTORY, 5)]:
+        for category_id in [parent.pk, product.category_id]:
+            query = {**period, "category_id": category_id, "farm_id": stock["source"].farm_id}
+            assert admin.get(endpoint, query).json()["meta"]["total"] == count
+        empty = admin.get(endpoint, {**period, "category_id": uuid.uuid4()}).json()
+        assert empty["data"] == []
+        assert empty["meta"]["total"] == 0
+        if endpoint == LEDGER:
+            assert empty["meta"]["summary"] == {}
+        assert admin.get(endpoint, {**period, "category_id": "bad"}).status_code == 400
+
+
+def test_category_scopes_totals_and_history_before_pagination(admin, stock, monkeypatch):
+    other = make_store_product(slug="apple", quantity=7)
+    other.translations.filter(locale="en").update(name="Apple")
+    other.category = Category.objects.create(slug="fruit", is_active=True)
+    other.save(update_fields=["category"])
+    # The excluded product has the newest events.
+    monkeypatch.setattr("farms.ledger.LEDGER_PAGE_SIZE", 1)
+    monkeypatch.setattr("farms.ledger.HISTORY_PAGE_SIZE", 1)
+    query = {
+        "start": stock["old"].start_date,
+        "end": stock["today"],
+        "category_id": other.category_id,
+    }
+    ledger = admin.get(LEDGER, query).json()
+    assert ledger["meta"]["total"] == 1
+    assert ledger["meta"]["summary"] == {}
+    (row,) = ledger["data"]
+    assert row["product"]["id"] == str(other.pk)
+    assert (row["received"], row["closing"], row["sellable"]) == (7, 7, 7)
+    assert admin.get(LEDGER, {**query, "search": "tomato"}).json()["meta"]["total"] == 0
+    history = admin.get(HISTORY, query).json()
+    assert history["meta"]["total"] == 1
+    assert [event["product"]["id"] for event in history["data"]] == [str(other.pk)]
+    assert admin.get(HISTORY, {**query, "type": "sale,damaged"}).json()["meta"]["total"] == 0
 
 
 def test_history_lists_every_event_newest_first(admin, stock):
@@ -146,9 +192,9 @@ def test_ledger_balances_and_carries_closing_into_the_next_period(admin, stock):
 
     month = ledger(today - timedelta(days=30), today, farm_id=str(source.farm_id))
     assert month["meta"]["total"] == 1
-    assert month["meta"]["high_waste_rate"] == 0.15
-    # Units differ between products, so the product summary counts products.
-    assert month["meta"]["summary"] == {"high_waste": 1}
+    assert "high_waste_rate" not in month["meta"]
+    # Units differ between products, so the product summary adds nothing up.
+    assert month["meta"]["summary"] == {}
     row = month["data"][0]
     assert row["product"]["id"] == str(source.product_id)
     assert {key: row[key] for key in ("opening", "received", "sold", "returned")} == {
@@ -159,7 +205,7 @@ def test_ledger_balances_and_carries_closing_into_the_next_period(admin, stock):
     }
     assert (row["expired"], row["damaged"], row["lost"], row["cancelled"]) == (5, 1, 0, 0)
     assert row["closing"] == 5
-    assert row["waste_rate"] == round(6 / 15, 4)
+    assert "waste_rate" not in row
     # Live numbers: 5 sellable units and none held for orders.
     assert (row["reserved"], row["sellable"]) == (0, 5)
     assert "sell_through" not in row and "expiring_soon" not in row
@@ -194,12 +240,87 @@ def test_ledger_live_numbers_count_waiting_orders(admin, stock, store_product):
     assert (row["reserved"], row["sellable"]) == (2, 3)
 
 
+@pytest.mark.parametrize("group", ["product", "farm"])
+def test_ledger_sorts_before_paging_without_changing_totals_or_query_count(
+    admin, stock, group, monkeypatch
+):
+    source = stock["source"]
+    start = stock["old"].start_date
+    query = {
+        "group": group,
+        "start": start,
+        "end": stock["today"],
+        "category_id": source.product.category_id,
+    }
+    if group == "product":
+        source.product.translations.filter(locale="vi").update(name="C")
+        query.update(farm_id=source.farm_id, search="Tomato")
+    else:
+        source.farm.name_vi = "C"
+        source.farm.save(update_fields=["name_vi"])
+        query["product_id"] = source.product_id
+
+    # A has opening stock only; the names order the rows.
+    for name in ("A", "B", "D"):
+        if group == "product":
+            product = make_store_product(slug=f"item-{name.lower()}", quantity=None)
+            product.translations.filter(locale="vi").update(name=name)
+            link = source.farm.products.create(product=product)
+        else:
+            farm = Farm.objects.create(name_vi=name, name_en=name)
+            link = farm.products.create(product=source.product)
+        link.stock_batches.create(
+            start_date=start - timedelta(days=1) if name == "A" else start,
+            end_date=stock["today"],
+            quantity_units=10,
+        )
+
+    def read(**params):
+        with CaptureQueriesContext(connection) as queries:
+            response = admin.get(LEDGER, {**query, **params})
+        assert response.status_code == 200, response.json()
+        return response.json(), len(queries)
+
+    baseline, count = read()
+    assert baseline["meta"]["total"] == 4
+    rows = {row[group]["name_vi"]: row for row in baseline["data"]}
+    assert all("waste_rate" not in row for row in rows.values())
+    for sort, expected in {
+        "name": "ABCD",
+        "name_asc": "ABCD",
+        "name_desc": "DCBA",
+    }.items():
+        body, query_count = read(sort=sort)
+        assert query_count == count
+        assert body["meta"] == baseline["meta"]
+        assert body["data"] == [rows[name] for name in expected]
+        if sort == "name_asc":
+            assert body == baseline
+
+    # Every row holds stock, so filtering changes neither the answer nor the queries.
+    if group == "product":
+        assert read(stock_status="in_stock") == (baseline, count)
+
+    monkeypatch.setattr("farms.ledger.LEDGER_PAGE_SIZE", 2)
+    for sort, expected in (("name_asc", "ABCD"), ("name_desc", "DCBA")):
+        first, _ = read(sort=sort)
+        second, _ = read(sort=sort, page=2)
+        assert first["data"] + second["data"] == [rows[name] for name in expected]
+        for page in (first, second):
+            assert page["meta"]["summary"] == baseline["meta"]["summary"]
+
+
 def test_ledger_validates_period_and_grouping(admin, stock):
     today = stock["today"].isoformat()
     long_ago = (stock["today"] - timedelta(days=400)).isoformat()
     assert admin.get(LEDGER, {"start": today, "end": long_ago}).status_code == 400
     assert admin.get(LEDGER, {"start": long_ago, "end": today}).status_code == 400
     assert admin.get(LEDGER, {"start": today, "end": today, "group": "farm"}).status_code == 400
+    for sort in ("sold_desc", "name_invalid", "name_asc_desc"):
+        assert admin.get(LEDGER, {"start": today, "end": today, "sort": sort}).status_code == 400
+    # A tab opened before the waste-rate sort was removed still sends it.
+    for sort in ("waste", "waste_asc", "waste_desc"):
+        assert admin.get(LEDGER, {"start": today, "end": today, "sort": sort}).status_code == 200
     # The day after the last date does not exist.
     for start, end in (("9999-12-31", "9999-12-31"), ("0001-01-01", "0001-01-01")):
         period = {"start": start, "end": end}
@@ -211,7 +332,126 @@ def test_ledger_validates_period_and_grouping(admin, stock):
     assert admin.get(LEDGER, unknown).status_code == 404
     found = admin.get(LEDGER, {"start": today, "end": today, "search": "zzz"}).json()
     assert found["meta"]["total"] == 0
-    assert found["meta"]["summary"] == {"high_waste": 0}
+    assert found["meta"]["summary"] == {}
+    period = {"start": today, "end": today}
+    assert admin.get(LEDGER, {**period, "stock_status": "bad"}).status_code == 400
+    by_farm = {**period, "group": "farm", "product_id": str(stock["source"].product_id)}
+    for stock_status in ("in_stock", "all"):
+        rejected = admin.get(LEDGER, {**by_farm, "stock_status": stock_status})
+        assert rejected.status_code == 400
+        assert "stock_status" in str(rejected.json())
+
+
+def _ledger_product(slug, *, received, written_off=0):
+    """A product whose only ledger row closes at ``received - written_off`` today."""
+    product = make_store_product(slug=slug, quantity=received)
+    if written_off:
+        FarmStockWriteOff.objects.create(
+            batch=FarmProductStockBatch.objects.get(farm_product__product=product),
+            kind="damaged",
+            quantity=written_off,
+            effective_date=timezone.localdate(),
+            reason="Dập",
+            idempotency_key=uuid.uuid4(),
+        )
+    return str(product.pk)
+
+
+def _ledger_today(client, **params):
+    day = timezone.localdate().isoformat()
+    response = client.get(LEDGER, {"start": day, "end": day, **params})
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    closing = {row["product"]["id"]: row["closing"] for row in body["data"]}
+    return closing, body["meta"]["total"]
+
+
+@pytest.fixture
+def stock_levels(stock):
+    """Closing 5 (the ``stock`` product) and 3, one sold out and one below zero."""
+    return {
+        str(stock["source"].product_id): 5,
+        _ledger_product("apple", received=3): 3,
+        _ledger_product("sold-out", received=2, written_off=2): 0,
+        # More written off than received, as after a correction.
+        _ledger_product("negative", received=2, written_off=3): -1,
+    }
+
+
+def test_ledger_in_stock_keeps_rows_with_positive_closing(admin, stock_levels):
+    expected = {key: closing for key, closing in stock_levels.items() if closing > 0}
+    assert _ledger_today(admin, stock_status="in_stock") == (expected, 2)
+
+
+def test_ledger_out_of_stock_keeps_zero_and_negative_closing(admin, stock_levels):
+    expected = {key: closing for key, closing in stock_levels.items() if closing <= 0}
+    assert sorted(expected.values()) == [-1, 0]
+    assert _ledger_today(admin, stock_status="out_of_stock") == (expected, 2)
+
+
+def test_ledger_without_stock_status_lists_all(admin, stock_levels):
+    assert _ledger_today(admin) == (stock_levels, 4)
+    assert _ledger_today(admin, stock_status="all") == (stock_levels, 4)
+
+
+def test_ledger_stock_status_filters_before_paging(admin, stock):
+    # 31 rows in stock, the ``stock`` product included, and 3 sold out.
+    for number in range(30):
+        _ledger_product(f"full-{number}", received=1)
+    for number in range(3):
+        _ledger_product(f"empty-{number}", received=1, written_off=1)
+    rows, total = _ledger_today(admin, stock_status="in_stock", page=2)
+    assert total == 31
+    assert len(rows) == 1
+    assert all(closing > 0 for closing in rows.values())
+
+
+def test_ledger_stock_status_hides_earlier_unit_row(farm_admin_api, converted_product):
+    day = timezone.localdate().isoformat()
+
+    def rows(stock_status):
+        query = {"start": day, "end": day, "stock_status": stock_status}
+        body = farm_admin_api.get(LEDGER, query, **V2).json()
+        assert body["meta"]["total"] == len(body["data"])
+        return [(row["unit"]["sale_mode"], row["closing"]) for row in body["data"]]
+
+    assert rows("in_stock") == [("weight", 5000)]
+    assert rows("out_of_stock") == [("unit", 0)]
+
+
+def test_ledger_stock_status_keeps_live_numbers_off_earlier_unit_row(
+    farm_admin_api, converted_product
+):
+    day = timezone.localdate()
+    batches = FarmProductStockBatch.objects.filter(farm_product__product=converted_product)
+    # The earlier unit closes above zero once its cancellation is gone.
+    FarmStockWriteOff.objects.filter(
+        batch__in=batches.filter(sale_mode_snapshot="unit"), kind="cancelled"
+    ).delete()
+    # An ended batch written off beyond its size pulls the current unit below zero,
+    # while the open batch is still sellable.
+    ended = batches.get(sale_mode_snapshot="weight").farm_product.stock_batches.create(
+        start_date=day - timedelta(days=1), end_date=day - timedelta(days=1), quantity_units=1
+    )
+    FarmStockWriteOff.objects.create(
+        batch=ended,
+        kind="damaged",
+        quantity=5002,
+        effective_date=day,
+        reason="Dập",
+        idempotency_key=uuid.uuid4(),
+    )
+
+    def rows(stock_status):
+        query = {"start": day.isoformat(), "end": day.isoformat(), "stock_status": stock_status}
+        body = farm_admin_api.get(LEDGER, query, **V2).json()
+        return {
+            row["unit"]["sale_mode"]: (row["closing"], row["reserved"], row["sellable"])
+            for row in body["data"]
+        }
+
+    assert rows("all") == {"weight": (-1, 0, 5000), "unit": (8, 0, 0)}
+    assert rows("in_stock") == {"unit": (8, 0, 0)}
 
 
 def test_ledger_books_returns_and_cancelled_batches_and_carries_them_over(
@@ -294,9 +534,8 @@ def test_ledger_books_returns_and_cancelled_batches_and_carries_them_over(
     ]
 
 
-def test_ledger_keeps_batches_of_an_earlier_sale_mode_on_their_own_rows(
-    admin_api, farm_admin_api, convertible_product
-):
+@pytest.fixture
+def converted_product(admin_api, farm_admin_api, convertible_product):
     # 10 units bought by the pack, then the product is removed, sold by weight and re-added.
     product = convertible_product
     product.status, product.is_active, product.is_published = "active", True, True
@@ -338,30 +577,36 @@ def test_ledger_keeps_batches_of_an_earlier_sale_mode_on_their_own_rows(
     )
     assert created.status_code == 201, created.json()
     assert close_stock_batches() == 1
+    return product
 
+
+def test_ledger_keeps_batches_of_an_earlier_sale_mode_on_their_own_rows(
+    farm_admin_api, converted_product
+):
+    product, today = converted_product, timezone.localdate()
     pack = {"sale_mode": "unit", "unit_size": "1.000", "unit_label_vi": "kg", "unit_label_en": "kg"}
     weight = {**pack, "sale_mode": "weight"}
     period = {"start": today.isoformat(), "end": today.isoformat()}
 
     def numbers(row):
-        keys = ("received", "damaged", "cancelled", "closing", "waste_rate", "sellable")
+        keys = ("received", "damaged", "cancelled", "closing", "sellable")
         return row["unit"], *(row[key] for key in keys)
 
     products = farm_admin_api.get(LEDGER, {**period, "group": "product"}, **V2).json()
     assert [numbers(row) for row in products["data"]] == [
-        (pack, 10, 2, 8, 0, 0.2, 0),
-        (weight, 5000, 0, 0, 5000, 0.0, 5000),
+        (weight, 5000, 0, 0, 5000, 5000),
+        (pack, 10, 2, 8, 0, 0),
     ]
     assert {row["product"]["sale_mode"] for row in products["data"]} == {"weight"}
     assert products["meta"]["total"] == 2
-    assert products["meta"]["summary"] == {"high_waste": 1}
+    assert products["meta"]["summary"] == {}
 
     farms = farm_admin_api.get(
         LEDGER, {**period, "group": "farm", "product_id": str(product.pk)}, **V2
     ).json()
     assert [numbers(row) for row in farms["data"]] == [
-        (pack, 10, 2, 8, 0, 0.2, 0),
-        (weight, 5000, 0, 0, 5000, 0.0, 5000),
+        (weight, 5000, 0, 0, 5000, 5000),
+        (pack, 10, 2, 8, 0, 0),
     ]
     totals = farms["meta"]["summary"]["totals"]
     # The product's current unit comes first.
@@ -509,18 +754,93 @@ def test_unclosed_counts_only_batches_that_close_within_the_period(admin, stock)
 def test_unclosed_leaves_alone_a_period_that_ended_before_the_batch_closed(admin, stock):
     source, today = stock["source"], stock["today"]
     yesterday = today - timedelta(days=1)
-    # Sold until yesterday; it closes today, so yesterday's closing is already final.
-    source.stock_batches.create(start_date=yesterday, end_date=yesterday, quantity_units=6)
-    body = admin.get(
-        LEDGER,
+    before = today - timedelta(days=2)
+    # Its last selling day is yesterday, and the stock leaves the ledger on that day.
+    source.stock_batches.create(start_date=before, end_date=yesterday, quantity_units=6)
+
+    def unclosed(end):
+        body = admin.get(
+            LEDGER,
+            {
+                "start": before.isoformat(),
+                "end": end.isoformat(),
+                "group": "farm",
+                "product_id": str(source.product_id),
+            },
+        ).json()
+        return [row["unclosed"] for row in body["data"]]
+
+    # A period that ended before that day does not wait for it; one that includes it does.
+    assert unclosed(before) == [0]
+    assert unclosed(yesterday) == [6]
+
+
+def test_expired_stock_leaves_the_ledger_on_the_last_day_of_its_batch(admin, stock):
+    source, today = stock["source"], stock["today"]
+    start, end = today - timedelta(days=9), today - timedelta(days=3)
+    after = end + timedelta(days=1)
+
+    def numbers(first, last):
+        body = admin.get(
+            LEDGER,
+            {
+                "start": first.isoformat(),
+                "end": last.isoformat(),
+                "group": "farm",
+                "product_id": str(source.product_id),
+            },
+        ).json()
+        totals = body["meta"]["summary"]["totals"][0]
+        return {key: totals[key] for key in ("opening", "received", "expired", "closing")}
+
+    before = numbers(start, end), numbers(after, today)
+    source.stock_batches.create(start_date=start, end_date=end, quantity_units=6)
+    assert close_stock_batches() >= 1
+    week, next_week = numbers(start, end), numbers(after, today)
+
+    # The week of the batch books its loss and ends without the stock; the next one never sees it.
+    assert week["received"] - before[0]["received"] == 6
+    assert week["expired"] - before[0]["expired"] == 6
+    assert week["closing"] == before[0]["closing"]
+    assert next_week == before[1]
+    history = admin.get(
+        HISTORY,
         {
-            "start": yesterday.isoformat(),
-            "end": yesterday.isoformat(),
-            "group": "farm",
+            "start": after.isoformat(),
+            "end": today.isoformat(),
             "product_id": str(source.product_id),
+            "type": "expired",
         },
     ).json()
-    assert [row["unclosed"] for row in body["data"]] == [0]
+    assert all(entry["batch"]["end_date"] != end.isoformat() for entry in history["data"])
+
+
+def test_migration_moves_expired_write_offs_to_the_last_day_and_back(admin, stock):
+    from django.apps import apps
+
+    source = stock["source"]
+    end = stock["today"] - timedelta(days=4)
+    batch = source.stock_batches.create(
+        start_date=end - timedelta(days=2), end_date=end, quantity_units=6
+    )
+
+    def write_off(kind, day):
+        return FarmStockWriteOff.objects.create(
+            batch=batch, kind=kind, quantity=1, effective_date=day, idempotency_key=uuid.uuid4()
+        )
+
+    old = write_off("expired", end + timedelta(days=1))
+    late = write_off("expired", end + timedelta(days=3))
+    cancelled = write_off("cancelled", end + timedelta(days=1))
+
+    migration = importlib.import_module("farms.migrations.0013_expired_write_off_on_last_day")
+    migration.to_last_day(apps, None)
+    dates = lambda: [  # noqa: E731
+        FarmStockWriteOff.objects.get(pk=row.pk).effective_date for row in (old, late, cancelled)
+    ]
+    assert dates() == [end, end + timedelta(days=3), end + timedelta(days=1)]
+    migration.to_next_day(apps, None)
+    assert dates() == [end + timedelta(days=1), end + timedelta(days=3), end + timedelta(days=1)]
 
 
 def test_unclosed_leaves_out_units_returned_after_the_closing_day(
@@ -583,15 +903,16 @@ def test_ledger_keeps_units_apart_that_differ_only_by_accent_or_case(admin, stoc
     )
     current = FarmProductStockBatch.objects.get(pk=stock["batch"].pk)
     today = stock["today"]
-    body = admin.get(
-        LEDGER,
-        {
-            "start": (today - timedelta(days=10)).isoformat(),
-            "end": today.isoformat(),
-            "group": "farm",
-            "product_id": str(stock["source"].product_id),
-        },
-    ).json()
+    query = {
+        "start": (today - timedelta(days=10)).isoformat(),
+        "end": today.isoformat(),
+        "group": "farm",
+        "product_id": str(stock["source"].product_id),
+    }
+    body = admin.get(LEDGER, query).json()
+    for sort in ("name_asc", "name_desc"):
+        rows = admin.get(LEDGER, {**query, "sort": sort}).json()["data"]
+        assert [row["received"] for row in rows] == [10, 5]
 
     labels = {
         (row["unit"]["unit_label_vi"], row["unit"]["unit_label_en"]): row["received"]
@@ -730,15 +1051,3 @@ def test_migration_reads_the_0006_backfill_and_skips_odd_audit_contexts(store_pr
     migration.record_removal_days(apps, None)
 
     assert FarmProductStockBatch.objects.get(pk=batch.pk).retired_at == classified_at
-
-
-def test_waste_rate_is_rounded_down_so_the_threshold_means_the_real_rate():
-    from farms.ledger import HIGH_WASTE_RATE, _close
-
-    own = dict.fromkeys(NUMBERS, 0) | {"received": 100_000, "damaged": 14_999}
-    _close(own)
-    assert own["waste_rate"] == 0.1499
-    assert own["waste_rate"] < HIGH_WASTE_RATE
-    own = dict.fromkeys(NUMBERS, 0) | {"received": 20, "damaged": 3}
-    _close(own)
-    assert own["waste_rate"] == HIGH_WASTE_RATE

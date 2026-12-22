@@ -234,3 +234,171 @@ def test_a_frozen_package_still_gets_farms_but_no_points(admin, member, store_pr
     # The order itself stays refused, as before points existed.
     error = quote_body(admin, body_for(store_product, member), code=409)["errors"][0]
     assert error["code"] == "store_membership_frozen"
+
+
+def grant(units):
+    """Give the member ``units`` points in the single cycle (two points per unit)."""
+    MembershipCycleQuota.objects.update(granted_units=units, remaining_units=units)
+
+
+def prepare_to(admin, order, *quantities, key=None):
+    farm_id = str(Product.objects.first().farm_offers.get().farm_id)
+    lines = StoreOrder.objects.get(pk=order["id"]).lines.order_by("position")
+    body = {
+        "lines": [
+            {"line_id": str(line.pk), "quantity": quantity, "farm_id": farm_id}
+            for line, quantity in zip(lines, quantities, strict=True)
+        ]
+    }
+    if key:
+        body["idempotency_key"] = str(key)
+    response = act(admin, order, "prepare", **body)
+    assert response.status_code == 200, response.data
+    return StoreOrder.objects.get(pk=order["id"])
+
+
+def split(line):
+    line.refresh_from_db()
+    return line.quantity, line.quota_quantity, line.cash_quantity
+
+
+def test_raised_quota_line_spends_more_points(admin, member, store_product, payment_settings):
+    grant(8)
+    order = create_recorded(admin, body_for(store_product, member, quantity=2))
+    assert points() == 8
+
+    prepared = prepare_to(admin, order, 4)
+
+    line = prepared.lines.get()
+    assert split(line) == (4, 4, 0)
+    assert line.quota_units == 8
+    assert points() == 0
+    assert sum(item.units for item in MembershipUsageAllocation.objects.all()) == 8
+    assert prepared.subtotal_vnd == 0
+
+
+def test_raised_quota_line_splits_when_points_run_short(
+    admin, member, store_product, payment_settings
+):
+    grant(6)
+    order = create_recorded(admin, body_for(store_product, member, quantity=2))
+
+    prepared = prepare_to(admin, order, 5)
+
+    line = prepared.lines.get()
+    assert split(line) == (5, 3, 2)
+    assert points() == 0
+    assert prepared.subtotal_vnd == 2 * line.unit_price_vnd_snapshot
+
+
+def test_raised_line_pays_cash_when_the_membership_is_no_longer_active(
+    admin, member, store_product, payment_settings
+):
+    grant(8)
+    order = create_recorded(admin, body_for(store_product, member, quantity=2))
+    # The term ends today: its points can no longer be spent.
+    today = timezone.localdate()
+    Membership.objects.update(start_date=today - timedelta(days=60), end_date=today)
+
+    line = prepare_to(admin, order, 3).lines.get()
+
+    assert split(line) == (3, 2, 1)
+    assert points() == 4
+
+
+def test_cash_line_never_takes_points(admin, member, store_product, payment_settings):
+    grant(8)
+    order = create_recorded(admin, body_for(store_product, member, quantity=2, use_quota=False))
+
+    line = prepare_to(admin, order, 3).lines.get()
+
+    assert split(line) == (3, 0, 3)
+    assert points() == 8
+
+
+def test_two_raised_lines_of_one_group_share_the_points(
+    admin, member, store_product, payment_settings
+):
+    grant(6)
+    other = clone_product(store_product)
+    body = body_for(store_product, member, quantity=1)
+    body["lines"].append(
+        {
+            "product_id": str(other.pk),
+            "quantity": 1,
+            "unit_price_vnd": "40000",
+            "farm_id": body["lines"][0]["farm_id"],
+            "use_quota": True,
+        }
+    )
+    order = create_recorded(admin, body)
+
+    first, second = prepare_to(admin, order, 2, 2).lines.order_by("position")
+
+    assert (split(first), split(second)) == ((2, 2, 0), (2, 1, 1))
+    assert points() == 0
+
+
+def test_cancel_after_a_raised_prepare_returns_every_point(
+    admin, member, store_product, payment_settings
+):
+    grant(8)
+    order = create_recorded(admin, body_for(store_product, member, quantity=2))
+    prepare_to(admin, order, 4)
+    assert points() == 0
+
+    assert act(admin, order, "cancel", reason="Khách đổi ý").status_code == 200
+    assert points() == 8
+
+
+def test_replayed_raised_prepare_spends_once(admin, member, store_product, payment_settings):
+    grant(8)
+    order = create_recorded(admin, body_for(store_product, member, quantity=2))
+    key = uuid4()
+
+    prepare_to(admin, order, 4, key=key)
+    prepare_to(admin, order, 4, key=key)
+
+    assert points() == 0
+    assert MembershipUsageAllocation.objects.count() == 1
+
+
+@pytest.mark.parametrize("prepared,expected", [(3, (3, 2, 1)), (4, (4, 3, 1))])
+def test_only_raised_units_move_to_points(
+    admin, member, store_product, payment_settings, prepared, expected
+):
+    # Ordered 3 with points for 2; the member gets more points before preparation.
+    order = create_recorded(admin, body_for(store_product, member, quantity=3))
+    grant(8)
+
+    line = prepare_to(admin, order, prepared).lines.get()
+
+    assert split(line) == expected
+
+
+def test_points_a_lowered_line_gives_up_pay_for_a_raised_line(
+    admin, member, store_product, payment_settings
+):
+    grant(6)
+    other = clone_product(store_product)
+    body = body_for(store_product, member, quantity=2)
+    body["lines"].append(
+        {
+            "product_id": str(other.pk),
+            "quantity": 1,
+            "unit_price_vnd": "40000",
+            "farm_id": body["lines"][0]["farm_id"],
+            "use_quota": True,
+        }
+    )
+    order = create_recorded(admin, body)
+    assert points() == 6  # all six held, none spent yet
+
+    first, second = prepare_to(admin, order, 1, 2).lines.order_by("position")
+
+    # The two points the first line no longer needs pay the second line's extra unit.
+    assert (split(first), split(second)) == ((1, 1, 0), (2, 2, 0))
+    assert points() == 0
+    assert not StoreQuotaReservation.objects.filter(
+        released_at__isnull=True, consumed_at__isnull=True
+    ).exists()

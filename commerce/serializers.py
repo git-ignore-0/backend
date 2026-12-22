@@ -8,8 +8,10 @@ from commerce.inventory import MAX_INVENTORY_WIRE_QUANTITY
 from commerce.models import (
     MAX_STORE_ORDER_AMOUNT_VND,
     PUBLIC_STORE_MAX_PRICE_VND,
+    STORE_ADMIN_NOTE_MAX_LENGTH,
     STORE_CHECKOUT_MAX_LINES,
     STORE_CHECKOUT_MAX_QUANTITY,
+    STORE_CUSTOMER_NOTE_MAX_LENGTH,
     ProductStatus,
     StoreOrderInitialStatus,
     StoreOrderSource,
@@ -18,6 +20,7 @@ from commerce.models import (
     StorePaymentStatus,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
+from commerce.stock_status import StockStatus
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from config.sorting import sort_choices
 from members.administrative_units import province_exists, ward_choices
@@ -31,6 +34,7 @@ ADMIN_ORDER_KINDS = ("new", "historical")
 # Public column name -> field. "created" is when the order was placed, which Admins may backdate.
 ADMIN_STORE_ORDER_SORT_COLUMNS = {
     "created": "placed_at",
+    "recipient": "recipient_name_snapshot",
     "delivery_date": "delivery_date",
     "total": "total_vnd",
 }
@@ -65,6 +69,36 @@ class StoreOrderQuantityField(serializers.IntegerField):
         if type(data) is not int:
             self.fail("invalid")
         return super().to_internal_value(data)
+
+
+class LineFeedCharField(serializers.CharField):
+    """Plain text stored with LF line breaks: multipart forms send CRLF."""
+
+    def to_internal_value(self, data):
+        if type(data) is not str:
+            self.fail("invalid")
+        return super().to_internal_value(data.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+class StoreCustomerNoteField(LineFeedCharField):
+    """Plain text with LF line breaks and no surrounding space; limits count code points."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            allow_blank=True, max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH, required=False, **kwargs
+        )
+
+
+class CustomerNoteSerializer(StrictSerializer):
+    """An empty note is no note, so it is dropped before it can reach a fingerprint or signature."""
+
+    customer_note = StoreCustomerNoteField()
+
+    def to_internal_value(self, data):
+        attrs = super().to_internal_value(data)
+        if not attrs.get("customer_note"):
+            attrs.pop("customer_note", None)
+        return attrs
 
 
 def validate_administrative_codes(*, province_code, ward_code):
@@ -283,6 +317,7 @@ class ProductQuerySerializer(StrictSerializer):
     product_ids = serializers.CharField(
         max_length=37 * STORE_CHECKOUT_MAX_LINES - 1, required=False
     )
+    stock_status = serializers.ChoiceField(choices=StockStatus.choices, default=StockStatus.ALL)
 
     def validate_product_ids(self, value):
         ids = serializers.ListField(
@@ -298,6 +333,9 @@ class ProductQuerySerializer(StrictSerializer):
             raise serializers.ValidationError({"status": "Use one status filter format."})
         if "product_ids" in attrs and "order_kind" not in attrs:
             raise serializers.ValidationError({"product_ids": "Requires an order kind."})
+        if "product_ids" in attrs and attrs["stock_status"] != StockStatus.ALL:
+            # A check of chosen products must report them whatever their stock.
+            raise serializers.ValidationError({"stock_status": "Not available with product_ids."})
         return attrs
 
 
@@ -312,9 +350,9 @@ class PublicStoreProductQuerySerializer(PublicStoreLocaleSerializer):
     category_id = serializers.UUIDField(required=False)
     csa_eligible = StrictBooleanField(required=False)
     sort = serializers.ChoiceField(
-        choices=["default", "price_asc", "price_desc", "name"],
+        choices=["name", "price_asc", "price_desc", "default"],
         required=False,
-        default="default",
+        default="name",
     )
     page = serializers.IntegerField(min_value=1, max_value=10_000, required=False, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=48, required=False, default=12)
@@ -382,6 +420,12 @@ class StoreGuestAddressSerializer(ShippingAddressSerializer):
     pass
 
 
+class GuestContactQuerySerializer(StrictSerializer):
+    search = serializers.CharField(max_length=100, allow_blank=True, default="")
+    page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
+    page_size = serializers.IntegerField(min_value=1, max_value=50, default=20)
+
+
 class StoreQuoteLineSerializer(StoreSaleLineSerializer):
     use_quota = serializers.BooleanField()
 
@@ -403,7 +447,7 @@ class StoreQuoteSerializer(StrictSerializer):
     )
 
 
-class StoreCheckoutSerializer(StrictSerializer):
+class StoreCheckoutSerializer(CustomerNoteSerializer):
     delivery_date = serializers.DateField()
     coupon_code = StoreCouponCodeField(required=False, max_length=64)
     idempotency_key = serializers.UUIDField()
@@ -454,7 +498,7 @@ class AdminStoreOrderFarmOptionsSerializer(StrictSerializer):
     )
 
 
-class AdminStoreOrderQuoteSerializer(StrictSerializer):
+class AdminStoreOrderQuoteSerializer(CustomerNoteSerializer):
     kind = serializers.ChoiceField(choices=["recorded"])
     buyer_user_id = serializers.UUIDField(required=False)
     guest = StoreGuestAddressSerializer(required=False)
@@ -463,7 +507,10 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
     placed_at = serializers.DateTimeField(default_timezone=VIETNAM)
     delivered_at = serializers.DateTimeField(required=False, default_timezone=VIETNAM)
     admin_note = serializers.CharField(
-        max_length=2000, allow_blank=True, required=False, trim_whitespace=True
+        max_length=STORE_ADMIN_NOTE_MAX_LENGTH,
+        allow_blank=True,
+        required=False,
+        trim_whitespace=True,
     )
     locale = serializers.ChoiceField(choices=["vi", "en"], default="vi")
     include_line_snapshot = serializers.BooleanField(required=False)
@@ -473,11 +520,17 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
     shipping_fee_vnd = StoreOrderMoneyField(
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
+    coupon_code = StoreCouponCodeField(required=False, max_length=64)
 
     def validate(self, attrs):
         if ("buyer_user_id" in attrs) == ("guest" in attrs):
             raise serializers.ValidationError("Provide exactly one of buyer_user_id or guest.")
         delivered = attrs["initial_status"] == StoreOrderInitialStatus.DELIVERED
+        # Codes follow the website: members only, and on goods still to be prepared.
+        if "coupon_code" in attrs and (delivered or "guest" in attrs):
+            raise serializers.ValidationError(
+                {"coupon_code": "Only allowed for preparing orders of an account."}
+            )
         if delivered:
             if "delivered_at" not in attrs:
                 raise serializers.ValidationError({"delivered_at": "This field is required."})
@@ -514,9 +567,15 @@ class AdminStoreOrderQuoteSerializer(StrictSerializer):
 class AdminStoreOrderCreateSerializer(AdminStoreOrderQuoteSerializer):
     idempotency_key = serializers.UUIDField()
     confirmation = serializers.RegexField(r"\A[a-f0-9]{64}\Z", max_length=64, trim_whitespace=False)
+    # Keep this guest in the saved list. Not part of the quote, so not of its confirmation.
+    save_guest_contact = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        if attrs.get("save_guest_contact") and "guest" not in attrs:
+            raise serializers.ValidationError(
+                {"save_guest_contact": "Only allowed for guest orders."}
+            )
         # A quote may ask the Backend to suggest prices and Farms; creation may not.
         required = {}
         if "shipping_fee_vnd" not in attrs:
@@ -619,6 +678,37 @@ class StoreActionSerializer(StrictSerializer):
     idempotency_key = serializers.UUIDField()
 
 
+class StoreReturnRequestSerializer(StoreActionSerializer):
+    reason = LineFeedCharField(max_length=1000, trim_whitespace=True)
+    images = serializers.ListField(
+        child=serializers.FileField(), min_length=1, max_length=3, allow_empty=False
+    )
+
+
+class StoreReturnAllocationSerializer(StrictSerializer):
+    allocation_id = serializers.UUIDField()
+    disposition = serializers.ChoiceField(choices=["restock", "discard"])
+
+
+class StoreReturnApproveSerializer(StoreActionSerializer):
+    allocations = StoreReturnAllocationSerializer(many=True, max_length=500)
+    # Only for a buyer without an account, who cannot send the request themselves.
+    reason = serializers.CharField(
+        max_length=1000, allow_blank=True, default="", trim_whitespace=True
+    )
+    # Required when money is refunded: the Admin has paid it back.
+    refund_confirmed = serializers.BooleanField(default=False)
+
+    def validate_allocations(self, value):
+        if len(value) != len({item["allocation_id"] for item in value}):
+            raise serializers.ValidationError("Each allocation may appear only once.")
+        return value
+
+
+class StoreReturnRejectSerializer(StoreActionSerializer):
+    reason = serializers.CharField(max_length=1000, trim_whitespace=True)
+
+
 class StoreCancelSerializer(StoreActionSerializer):
     reason = serializers.CharField(max_length=1000, trim_whitespace=True)
     # Required when the payment was already received: the Admin has paid it back.
@@ -633,7 +723,7 @@ class StoreRecordPaymentSerializer(StoreActionSerializer):
 
 
 class StoreEditNoteSerializer(StoreActionSerializer):
-    admin_note = serializers.CharField(max_length=2000, allow_blank=True)
+    admin_note = serializers.CharField(max_length=STORE_ADMIN_NOTE_MAX_LENGTH, allow_blank=True)
     expected_updated_at = serializers.DateTimeField()
 
 

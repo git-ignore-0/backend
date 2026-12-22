@@ -1,9 +1,11 @@
 import pytest
 from allauth.account.models import EmailAddress
+from django.contrib.auth.hashers import make_password
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, Application
 
-from identity.models import AccountStatus, User
+from identity.models import User
+from identity.services import create_active_account
 
 
 @pytest.fixture
@@ -26,14 +28,21 @@ def csa_terms_documents(db):
     ensure_published_csa_terms()
 
 
+@pytest.fixture(scope="session")
+def active_user_password_hash():
+    # Reuse only the encoded fixture password. Authentication still uses Django's real hasher.
+    return make_password("StrongPassword12")
+
+
 @pytest.fixture
-def active_user(db):
-    user = User.objects.create_user(
+def active_user(db, active_user_password_hash):
+    user = User(
         email="member@example.com",
         name="Nông Dân Xanh",
-        password="StrongPassword12",
-        status=AccountStatus.ACTIVE,
+        password=active_user_password_hash,
     )
+    user.full_clean(exclude={"password"})
+    create_active_account(user)
     EmailAddress.objects.create(user=user, email=user.email, primary=True, verified=True)
     return user
 
@@ -111,6 +120,7 @@ def isolated_auth_rate_limits():
 # once they hold the order lock. These modules call them directly with ``active_user``.
 SERVICE_ADMIN_MODULES = {
     "test_store_workflow",
+    "test_referral_store_revoke",
     "test_store_referral_rewards",
     "test_csa_rounds",
     "test_fractional_csa",

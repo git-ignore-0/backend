@@ -1,10 +1,52 @@
 import pytest
 from allauth.account.models import EmailAddress
 from allauth.account.signals import email_confirmed
+from django.contrib.auth.hashers import get_hasher, identify_hasher
 from django.db import DEFAULT_DB_ALIAS, IntegrityError, connections, transaction
 
 from identity.models import AccountStatus, AuditLog, IdentityEvent, User
 from identity.services import InvalidAccountTransition, transition_account
+
+
+@pytest.mark.parametrize("mutation", ["disable_password", "remove_email"])
+def test_active_user_starts_verified_with_a_fresh_account_in_each_test(active_user, mutation):
+    # Each case mutates different state. Both must start intact, in either order.
+    assert active_user.can_authenticate() and active_user.email_verified
+    assert active_user.check_password("StrongPassword12")
+    assert not active_user.check_password("wrong password")
+    address = EmailAddress.objects.get(user=active_user)
+    assert address.primary and address.verified and address.email == active_user.email
+    assert IdentityEvent.objects.get(user=active_user).type == "user.activated"
+    assert AuditLog.objects.get(user=active_user).action == "user.activated"
+
+    if mutation == "disable_password":
+        active_user.set_unusable_password()
+        active_user.save(update_fields=["password"])
+        assert not active_user.has_usable_password()
+    else:
+        address.delete()
+        assert not active_user.email_verified
+
+
+@pytest.mark.django_db(transaction=True)
+def test_active_user_matches_manager_activation_without_an_outer_transaction(active_user):
+    assert not transaction.get_connection().in_atomic_block
+    control = User.objects.create_user(
+        email="control@example.com", name="Control", password="StrongPassword12"
+    )
+    active_user.refresh_from_db()
+    assert active_user.pk != control.pk
+    for field in ("status", "is_active", "is_staff", "is_superuser", "session_auth_version"):
+        assert getattr(active_user, field) == getattr(control, field)
+    for user in (active_user, control):
+        assert identify_hasher(user.password).algorithm == get_hasher().algorithm
+        assert user.check_password("StrongPassword12")
+        event = IdentityEvent.objects.get(user=user)
+        assert event.type == "user.activated"
+        assert event.payload == {"user_id": str(user.pk), "status": "active"}
+        audit = AuditLog.objects.get(user=user)
+        assert audit.action == "user.activated"
+        assert audit.context == {"source": "account_creation"}
 
 
 @pytest.mark.django_db

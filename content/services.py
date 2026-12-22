@@ -16,7 +16,7 @@ from django.db import transaction
 from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.text import slugify
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from content.models import (
     SUPPORTED_LOCALES,
@@ -488,6 +488,11 @@ def _media_asset_file_names(asset):
     }
 
 
+def discard_media_files(assets):
+    """Remove the files of new assets whose transaction is about to roll back."""
+    _delete_media_files([name for asset in assets for name in _media_asset_file_names(asset)])
+
+
 @transaction.atomic
 def delete_orphan_media_asset(*, asset_id, storage_prefix):
     """Delete an unreferenced asset belonging to one media namespace."""
@@ -625,8 +630,18 @@ def reorder_tracker_farms(*, actor, items):
     return tracker_farm_queryset()
 
 
+def _upright(image):
+    """Turn a phone picture the way it was taken; the saved copies carry no EXIF."""
+    try:
+        return ImageOps.exif_transpose(image)
+    except Exception:  # Pillow raises many types while rewriting malformed camera data.
+        logger.warning("Kept an image with malformed EXIF as stored", exc_info=True)
+        return image
+
+
 def store_media_image(upload, *, actor, storage_prefix: str) -> MediaAsset:
-    if storage_prefix not in {"farms", "products", "rewards", "testimonials", "workshops"}:
+    prefixes = {"farms", "products", "returns", "rewards", "testimonials", "workshops"}
+    if storage_prefix not in prefixes:
         raise ValueError("Unsupported media storage prefix.")
     if upload.size > settings.CONTENT_MAX_UPLOAD_BYTES:
         raise ValueError("Image exceeds the upload size limit.")
@@ -645,38 +660,43 @@ def store_media_image(upload, *, actor, storage_prefix: str) -> MediaAsset:
     if image.format not in {"JPEG", "PNG", "WEBP"}:
         raise ValueError("Only JPEG, PNG and WebP images are allowed.")
 
-    image = image.convert("RGB")
+    image = _upright(image).convert("RGB")
     asset_id = uuid.uuid4()
     variants = []
     largest_name = None
     largest_dimensions = None
-    for target_width in (480, 960, 1600):
-        width = min(target_width, image.width)
-        if any(item["width"] == width for item in variants):
-            continue
-        height = round(image.height * width / image.width)
-        resized = image.resize((width, height), Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        resized.save(output, "WEBP", quality=84, method=6)
-        name = default_storage.save(
-            f"{storage_prefix}/{timezone.now():%Y/%m}/{asset_id}-{width}.webp",
-            ContentFile(output.getvalue()),
-        )
-        variants.append({"file": name, "width": width, "height": height})
-        largest_name = name
-        largest_dimensions = (width, height)
-        if width == image.width:
-            break
+    try:
+        for target_width in (480, 960, 1600):
+            width = min(target_width, image.width)
+            if any(item["width"] == width for item in variants):
+                continue
+            height = round(image.height * width / image.width)
+            resized = image.resize((width, height), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            resized.save(output, "WEBP", quality=84, method=6)
+            name = default_storage.save(
+                f"{storage_prefix}/{timezone.now():%Y/%m}/{asset_id}-{width}.webp",
+                ContentFile(output.getvalue()),
+            )
+            variants.append({"file": name, "width": width, "height": height})
+            largest_name = name
+            largest_dimensions = (width, height)
+            if width == image.width:
+                break
 
-    return MediaAsset.objects.create(
-        id=asset_id,
-        file=largest_name,
-        variants=variants,
-        width=largest_dimensions[0],
-        height=largest_dimensions[1],
-        original_name=upload.name[:255],
-        created_by=actor,
-    )
+        return MediaAsset.objects.create(
+            id=asset_id,
+            file=largest_name,
+            variants=variants,
+            width=largest_dimensions[0],
+            height=largest_dimensions[1],
+            original_name=upload.name[:255],
+            created_by=actor,
+        )
+    except Exception:
+        # The caller never learns these names, so a half-saved picture is removed here.
+        _delete_media_files([item["file"] for item in variants])
+        raise
 
 
 def store_workshop_image(upload, *, actor) -> MediaAsset:

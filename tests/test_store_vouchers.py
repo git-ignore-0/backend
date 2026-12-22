@@ -16,7 +16,6 @@ from rest_framework.test import APIClient
 
 from commerce import store_orders
 from commerce.models import ShippingAddress, StoreOrder, StoreStockReservation
-from content.models import AdminCreationReceipt
 from identity.models import AccountStatus, User
 from memberships import coupons
 from memberships.coupons import (
@@ -261,32 +260,19 @@ def test_discount_cannot_cover_even_one_dong_of_shipping(store_product, active_u
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("source", ["admin", "csa_round"])
-def test_only_customer_orders_can_have_a_coupon(store_product, active_user, source):
+def test_csa_round_orders_cannot_have_a_coupon(store_product, active_user):
     order = plain_order(store_product)
-    changes = {"source": source, "buyer_user": active_user}
-    if source == "admin":
-        changes.update(
-            admin_initial_status="preparing",
-            admin_creation_receipt=AdminCreationReceipt.objects.create(
-                actor=active_user,
-                action="create_store_order",
-                key=uuid.uuid4(),
-                request_fingerprint="a" * 64,
-                resource_id=order.pk,
-            ),
-        )
-    else:
-        changes.update(
-            subtotal_vnd=0,
-            total_vnd=0,
-            ordered_subtotal_vnd=0,
-            ordered_total_vnd=0,
-            shipping_fee_vnd=0,
-            payment_status="not_required",
-        )
     rows = StoreOrder.objects.filter(pk=order.pk)
-    rows.update(**changes)
+    rows.update(
+        source="csa_round",
+        buyer_user=active_user,
+        subtotal_vnd=0,
+        total_vnd=0,
+        ordered_subtotal_vnd=0,
+        ordered_total_vnd=0,
+        shipping_fee_vnd=0,
+        payment_status="not_required",
+    )
     coupon = make_coupon()
     with pytest.raises(DatabaseError, match="store_coupon_snapshot_complete"), transaction.atomic():
         rows.update(coupon=coupon, coupon_snapshot=store_coupon_snapshot(coupon))
@@ -568,6 +554,9 @@ def prepared(order, actor, quantity=None):
         ({"discount_type": "fixed", "discount_value": 250_000}, 2, 200_000),
         # Falling below the minimum is the shop's shortage, so the discount stays.
         ({"minimum_amount": 300_000}, 2, 20_000),
+        # Preparing more than ordered discounts the larger goods, within the cap.
+        ({}, 5, 50_000),
+        ({"maximum_discount_amount": 45_000}, 5, 45_000),
     ],
 )
 def test_preparation_recomputes_the_discount_on_the_prepared_goods(

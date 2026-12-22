@@ -23,12 +23,15 @@ from commerce.models import (
 )
 from commerce.sale_quantity import SaleMode
 from commerce.store_orders import (
+    QUOTA_SPEND_ORDER,
     _address_for_checkout,
     _lock_checkout_identity,
     _reference_code,
     _store_line_snapshots,
     invoice_line_translations,
     prefetch_invoice_names,
+    quota_kept_by_group,
+    split_kept,
 )
 from farms.models import Farm, FarmProduct
 from identity.locks import lock_user_for_shared_read
@@ -816,6 +819,12 @@ def _reverse_usage(selection, actor, reason):
     selection.current_usage = None
 
 
+def reverse_delivered_usage(selection, actor, reason):
+    """Give back the quota of a delivered order that was returned; the round stays as it was."""
+    _reverse_usage(selection, actor, reason)
+    selection.save(update_fields=["current_usage", "updated_at"])
+
+
 def _apply_usage(selection, actor, parts):
     """Spend quota for the selection.
 
@@ -829,14 +838,15 @@ def _apply_usage(selection, actor, parts):
         created_by=actor,
     )
     snapshots = dict(selection.membership.product_snapshots.values_list("product_id", "id"))
-    by_snapshot = defaultdict(list)
+    # One allocation per cycle quota: a raise at preparation may draw on a row already kept.
+    by_snapshot = defaultdict(lambda: defaultdict(Decimal))
     for product_id, snapshot_id, quota_id, units in parts:
-        by_snapshot[snapshots.get(product_id, snapshot_id)].append((quota_id, units))
+        by_snapshot[snapshots.get(product_id, snapshot_id)][quota_id] += units
     for snapshot_id, group in by_snapshot.items():
         line = MembershipUsageLine.objects.create(
-            order=usage, product_snapshot_id=snapshot_id, units=sum(units for _, units in group)
+            order=usage, product_snapshot_id=snapshot_id, units=sum(group.values())
         )
-        for quota_id, units in group:
+        for quota_id, units in sorted(group.items()):
             quota = MembershipCycleQuota.objects.select_for_update().get(pk=quota_id)
             if quota.remaining_units < units:
                 _fail("csa_quota_insufficient")
@@ -867,33 +877,50 @@ def _consume(selection, actor):
     selection.quota_holds.all().delete()
 
 
-def keep_prepared_usage(selection, lines, actor):
-    """Return the quota of quantities taken off when the order is prepared.
+def split_usage(usage_id, kept):
+    """Split an applied usage into what ``kept`` (points per quota group) keeps and the rest."""
+    allocations = (
+        MembershipUsageAllocation.objects.filter(line__order_id=usage_id)
+        .select_related("line__product_snapshot", "cycle_quota__cycle")
+        .order_by(*QUOTA_SPEND_ORDER)
+    )
+    return split_kept(
+        allocations, kept, key=lambda allocation: allocation.line.product_snapshot.product_id
+    )
+
+
+def keep_prepared_usage(selection, lines, actor, extra=None):
+    """Settle the order's quota at preparation: give back what was taken off, add raises.
 
     The applied usage is reversed and a new one records what the order keeps, so the
-    returned part stays on record as a reversal.
+    returned part stays on record as a reversal. ``extra`` maps line ids to the
+    (cycle quota, points) that raised units spend, from ``raise_prepared_quota``.
     """
+    raised = [
+        (quota.product_snapshot.product_id, quota.product_snapshot_id, quota.pk, units)
+        for parts in (extra or {}).values()
+        for quota, units in parts
+    ]
     usage = MembershipUsageOrder.objects.select_for_update().get(pk=selection.current_usage_id)
-    kept = defaultdict(Decimal)
-    for line in lines:
-        kept[line.quota_group_id] += line.quota_units
-    used = Decimal(0)
-    parts = []
-    for allocation in (
-        MembershipUsageAllocation.objects.filter(line__order=usage)
-        .select_related("line__product_snapshot", "cycle_quota__cycle")
-        .order_by("cycle_quota__cycle__sequence", "cycle_quota_id")
-    ):
-        snapshot = allocation.line.product_snapshot
-        used += allocation.units
-        take = min(allocation.units, kept[snapshot.product_id])
-        if take:
-            kept[snapshot.product_id] -= take
-            parts.append((snapshot.product_id, snapshot.pk, allocation.cycle_quota_id, take))
-    if sum(units for *_, units in parts) == used:
+    kept = quota_kept_by_group(lines)
+    for product_id, *_, units in raised:
+        kept[product_id] -= units
+    split = split_usage(usage.pk, kept)
+    used = sum(allocation.units for allocation, *_ in split)
+    parts = [
+        (
+            allocation.line.product_snapshot.product_id,
+            allocation.line.product_snapshot_id,
+            allocation.cycle_quota_id,
+            take,
+        )
+        for allocation, take, _spare in split
+        if take
+    ]
+    if sum(units for *_, units in parts) == used and not raised:
         return
     _reverse_usage(selection, actor, f"Order {selection.order.reference_code} prepared")
-    _apply_usage(selection, actor, parts)
+    _apply_usage(selection, actor, parts + raised)
     selection.save(update_fields=["current_usage", "updated_at"])
 
 

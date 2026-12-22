@@ -10,6 +10,9 @@ from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.sale_quantity import STORE_CHECKOUT_MAX_QUANTITY as STORE_CHECKOUT_MAX_QUANTITY
 
 STORE_CHECKOUT_MAX_LINES = 50
+STORE_CUSTOMER_NOTE_MAX_LENGTH = 120
+# What an Admin may now type; the column keeps its older width so existing notes stay valid.
+STORE_ADMIN_NOTE_MAX_LENGTH = 500
 STORE_LEGACY_ALLOCATION_MAX_QUANTITY = 999_999
 PUBLIC_STORE_MAX_PRICE_VND = 1_000_000_000
 # Order clients use safe integer arithmetic even for VND serialized as strings.
@@ -76,6 +79,25 @@ class ShippingAddress(models.Model):
 
     def __str__(self):
         return f"{self.user_id}: {self.ward_code}"
+
+
+class GuestContact(models.Model):
+    """A guest an Admin saved to fill in later orders; no order points to it."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    recipient_name = models.CharField(max_length=200)
+    phone_e164 = models.CharField(max_length=16, unique=True)
+    province_code = models.CharField(max_length=2)
+    ward_code = models.CharField(max_length=5)
+    address = models.CharField(max_length=500)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["recipient_name", "id"]
+
+    def __str__(self):
+        return self.recipient_name
 
 
 class Category(models.Model):
@@ -259,13 +281,15 @@ class StoreOrderStatus(models.TextChoices):
     DELIVERED = "delivered", "Delivered"
     COMPLETED = "completed", "Completed"
     CANCELLED = "cancelled", "Cancelled"
+    # A completed order whose return an Admin approved.
+    RETURNED = "returned", "Returned"
 
 
 class StorePaymentStatus(models.TextChoices):
     NOT_REQUIRED = "not_required", "Not required"
     UNCONFIRMED = "unconfirmed", "Unconfirmed"
     RECEIVED = "received", "Received"
-    # The order was cancelled after the payment arrived and the Admin paid it back.
+    # The order was cancelled or returned after the payment arrived and the Admin paid it back.
     REFUNDED = "refunded", "Refunded"
 
 
@@ -299,6 +323,7 @@ class StoreStockMovementCause(models.TextChoices):
 
     NONE = "", "Order flow"
     ORDER_DELETED = "order_deleted", "Order deleted"
+    ORDER_RETURNED = "order_returned", "Order returned"
 
 
 class VisibleStoreOrderManager(models.Manager):
@@ -360,6 +385,14 @@ class StoreOrder(models.Model):
         max_length=20, blank=True, choices=StorePaymentMethod.choices, editable=False
     )
     admin_note = models.CharField(max_length=2000, blank=True, editable=False)
+    # What the buyer asked for when the order was created. Never edited afterwards.
+    customer_note = models.CharField(
+        max_length=STORE_CUSTOMER_NOTE_MAX_LENGTH,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
     locale = models.CharField(max_length=2, choices=[("vi", "Vietnamese"), ("en", "English")])
     recipient_name_snapshot = models.CharField(max_length=200)
     phone_e164_snapshot = models.CharField(max_length=16)
@@ -450,6 +483,14 @@ class StoreOrder(models.Model):
         on_delete=models.SET_NULL,
     )
     cancellation_reason = models.TextField(blank=True)
+    returned_at = models.DateTimeField(null=True, blank=True)
+    returned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_orders_returned",
+        on_delete=models.SET_NULL,
+    )
     reconciliation_note = models.TextField(blank=True)
     # Soft deletion of an Admin-created order: hidden everywhere, kept for stock history.
     deleted_at = models.DateTimeField(null=True, blank=True, editable=False)
@@ -477,6 +518,7 @@ class StoreOrder(models.Model):
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
             models.Index(fields=["placed_at", "id"], name="commerce_order_placed_idx"),
+            models.Index(fields=["returned_at"], name="store_returned_idx"),
         ]
         constraints = [
             models.CheckConstraint(
@@ -494,10 +536,6 @@ class StoreOrder(models.Model):
                     & Q(admin_creation_receipt__isnull=True, admin_initial_status="")
                 ),
                 name="store_order_admin_source_complete",
-            ),
-            models.CheckConstraint(
-                condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(total_vnd=0),
-                name="store_csa_round_order_free",
             ),
             models.CheckConstraint(
                 # The order keeps a copy of its round's delivery date (see csa_rounds).
@@ -537,7 +575,7 @@ class StoreOrder(models.Model):
             ),
             models.CheckConstraint(
                 condition=~Q(payment_status=StorePaymentStatus.REFUNDED)
-                | Q(status=StoreOrderStatus.CANCELLED),
+                | Q(status__in=[StoreOrderStatus.CANCELLED, StoreOrderStatus.RETURNED]),
                 name="store_order_refunded_cancelled",
             ),
             models.CheckConstraint(
@@ -568,12 +606,10 @@ class StoreOrder(models.Model):
                 name="commerce_store_order_total_exact",
             ),
             models.CheckConstraint(
-                condition=Q(
-                    Exact(
-                        models.F("ordered_total_vnd") + models.F("ordered_discount_amount_vnd"),
-                        models.F("ordered_subtotal_vnd") + models.F("shipping_fee_vnd"),
-                    ),
-                    subtotal_vnd__lte=models.F("ordered_subtotal_vnd"),
+                # Preparation may raise the goods above what was ordered.
+                condition=Exact(
+                    models.F("ordered_total_vnd") + models.F("ordered_discount_amount_vnd"),
+                    models.F("ordered_subtotal_vnd") + models.F("shipping_fee_vnd"),
                 ),
                 name="store_order_ordered_total_exact",
             ),
@@ -595,7 +631,7 @@ class StoreOrder(models.Model):
                     coupon__isnull=False,
                     coupon_snapshot__isnull=False,
                     buyer_user__isnull=False,
-                    source=StoreOrderSource.CUSTOMER,
+                    source__in=[StoreOrderSource.CUSTOMER, StoreOrderSource.ADMIN],
                 ),
                 name="store_coupon_snapshot_complete",
             ),
@@ -679,15 +715,13 @@ class StoreOrderLine(models.Model):
                 condition=Q(cash_quantity=models.F("quantity") - models.F("quota_quantity")),
                 name="commerce_order_line_split_exact",
             ),
+            # Preparation may give more or less than ordered, so only the order's split is fixed.
             models.CheckConstraint(
                 condition=Q(
                     ordered_cash_quantity=models.F("ordered_quantity")
                     - models.F("ordered_quota_quantity"),
-                    quantity__lte=models.F("ordered_quantity"),
-                    quota_quantity__lte=models.F("ordered_quota_quantity"),
-                    cash_quantity__lte=models.F("ordered_cash_quantity"),
                 ),
-                name="commerce_order_line_within_ordered",
+                name="commerce_order_line_ordered_split_exact",
             ),
         ]
 
@@ -850,6 +884,72 @@ class StoreOrderAction(models.Model):
 
     def __str__(self):
         return f"{self.order_id}:{self.action}:{self.idempotency_key}"
+
+
+class StoreReturnStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+
+
+class StoreReturnRequest(models.Model):
+    """The one request to return an order; the order changes only when it is approved."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.OneToOneField(
+        StoreOrder, related_name="return_request", on_delete=models.PROTECT
+    )
+    status = models.CharField(
+        max_length=10, choices=StoreReturnStatus.choices, default=StoreReturnStatus.PENDING
+    )
+    reason = models.TextField()
+    # None when the Admin records the return of a buyer without an account.
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_return_requests",
+        on_delete=models.SET_NULL,
+    )
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="store_return_decisions",
+        on_delete=models.SET_NULL,
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True)
+    refund_vnd = models.PositiveBigIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=StoreReturnStatus.values),
+                name="store_return_status_valid",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.order_id}:{self.status}"
+
+
+class StoreReturnImage(models.Model):
+    request = models.ForeignKey(StoreReturnRequest, related_name="images", on_delete=models.CASCADE)
+    asset = models.ForeignKey("content.MediaAsset", related_name="+", on_delete=models.PROTECT)
+    position = models.PositiveSmallIntegerField()
+
+    class Meta:
+        ordering = ["position"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["request", "position"], name="store_return_image_position"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.request_id}:{self.position}"
 
 
 class StoreGuestLookupSession(models.Model):
