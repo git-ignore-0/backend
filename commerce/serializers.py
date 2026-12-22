@@ -345,9 +345,9 @@ class PublicStoreProductQuerySerializer(PublicStoreLocaleSerializer):
     category_id = serializers.UUIDField(required=False)
     csa_eligible = StrictBooleanField(required=False)
     sort = serializers.ChoiceField(
-        choices=["default", "price_asc", "price_desc", "name"],
+        choices=["name", "price_asc", "price_desc", "default"],
         required=False,
-        default="default",
+        default="name",
     )
     page = serializers.IntegerField(min_value=1, max_value=10_000, required=False, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=48, required=False, default=12)

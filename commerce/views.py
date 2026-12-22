@@ -31,6 +31,7 @@ from commerce.public_catalog import (
     public_product_capacity_page,
     public_product_payload,
     public_product_queryset,
+    public_store_product_page,
     with_public_product_capacity,
 )
 from commerce.sale_quantity import SaleMode, minimum_order_price_expression
@@ -162,7 +163,8 @@ class PublicStoreProductListView(APIView):
                 csa_quota_cost__gt=0,
             )
             rows = rows.filter(eligible if data["csa_eligible"] else ~eligible)
-        sort = data["sort"]
+        # "default" is the legacy name of the A-Z sort, kept for clients deployed before it.
+        sort = "name" if data["sort"] == "default" else data["sort"]
         price_field = "retail_price_vnd"
         if contract_version == 2 and (
             "price_min" in data or "price_max" in data or sort in {"price_asc", "price_desc"}
@@ -174,7 +176,6 @@ class PublicStoreProductListView(APIView):
         if "price_max" in data:
             rows = rows.filter(**{f"{price_field}__lte": data["price_max"]})
         ordering = {
-            "default": ("-updated_at", "id"),
             "price_asc": (price_field, "id"),
             "price_desc": (f"-{price_field}", "id"),
             "name": ("localized_name", "id"),
@@ -184,7 +185,7 @@ class PublicStoreProductListView(APIView):
         rows = rows.order_by(*ordering)
         page = data["page"]
         page_size = data["page_size"]
-        items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
+        items, total = public_store_product_page(rows, page=page, page_size=page_size)
         return no_store(
             Response(
                 {

@@ -31,6 +31,18 @@ def public_product_capacity_page(products, *, page, page_size):
     return _read_products_with_capacity(products, window=window)
 
 
+def public_store_product_page(products, *, page, page_size):
+    """Page the Store catalog with products a customer can buy before the rest.
+
+    Capacity is computed in Python, so every match is read; the sort is stable and
+    keeps the requested order inside each group.
+    """
+    items, total = _read_products_with_capacity(products)
+    items.sort(key=lambda product: not max_order_quantity(product, product.available_quantity))
+    start = (page - 1) * page_size
+    return items[start : start + page_size], total
+
+
 def _read_products_with_capacity(products, *, window=None):
     for _ in range(2):
         rows = products.all()
@@ -183,18 +195,24 @@ def public_quota_group_payload(group, cost, locale):
     }
 
 
-def product_quantity_payload(product, *, available_quantity=None):
+def max_order_quantity(product, available_quantity):
+    """Largest quantity one order can buy now; 0 when stock is below the minimum."""
     minimum, max_supported = purchase_quantity_bounds(product)
+    maximum = min(max_supported, available_quantity)
+    return maximum if maximum >= minimum else 0
+
+
+def product_quantity_payload(product, *, available_quantity=None):
+    minimum, _max_supported = purchase_quantity_bounds(product)
     payload = {
         "sale_mode": product.sale_mode,
         "min_order_quantity": minimum,
         "price_basis_quantity": price_basis_quantity(product.sale_mode),
     }
     if available_quantity is not None:
-        maximum = min(max_supported, available_quantity)
         payload.update(
             available_quantity=inventory_wire_quantity(available_quantity),
-            max_order_quantity=maximum if maximum >= minimum else 0,
+            max_order_quantity=max_order_quantity(product, available_quantity),
         )
     return payload
 
