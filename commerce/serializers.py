@@ -20,6 +20,7 @@ from commerce.models import (
     StorePaymentStatus,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
+from commerce.stock_status import StockStatus
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from config.sorting import sort_choices
 from members.administrative_units import province_exists, ward_choices
@@ -316,6 +317,7 @@ class ProductQuerySerializer(StrictSerializer):
     product_ids = serializers.CharField(
         max_length=37 * STORE_CHECKOUT_MAX_LINES - 1, required=False
     )
+    stock_status = serializers.ChoiceField(choices=StockStatus.choices, default=StockStatus.ALL)
 
     def validate_product_ids(self, value):
         ids = serializers.ListField(
@@ -331,6 +333,9 @@ class ProductQuerySerializer(StrictSerializer):
             raise serializers.ValidationError({"status": "Use one status filter format."})
         if "product_ids" in attrs and "order_kind" not in attrs:
             raise serializers.ValidationError({"product_ids": "Requires an order kind."})
+        if "product_ids" in attrs and attrs["stock_status"] != StockStatus.ALL:
+            # A check of chosen products must report them whatever their stock.
+            raise serializers.ValidationError({"stock_status": "Not available with product_ids."})
         return attrs
 
 

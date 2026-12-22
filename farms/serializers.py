@@ -3,6 +3,7 @@ from rest_framework import serializers
 from commerce.models import ProductStatus
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.serializers import StrictSerializer
+from commerce.stock_status import StockStatus
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from config.sorting import sort_choices
 from content.models import TRACKER_FARM_MAX_PHOTOS, TRACKER_SIGNUP_COUNT_MAX
@@ -332,6 +333,7 @@ class StockLedgerQuerySerializer(StrictSerializer):
         default=DEFAULT_LEDGER_SORT,
     )
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
+    stock_status = serializers.ChoiceField(choices=StockStatus.choices, default=StockStatus.ALL)
 
     def validate_sort(self, value):
         return DEFAULT_LEDGER_SORT if value in LEGACY_WASTE_SORTS else value
@@ -347,4 +349,9 @@ class StockLedgerQuerySerializer(StrictSerializer):
         if data["group"] == "farm" and "product_id" not in data:
             # ``farm_id`` then narrows the product's ledger to one Farm.
             raise serializers.ValidationError({"product_id": "Grouping by Farm needs one product."})
+        if data["group"] == "farm" and "stock_status" in self.initial_data:
+            # The product's totals cover every row, so its rows are not filtered.
+            raise serializers.ValidationError(
+                {"stock_status": "Not available when grouping by Farm."}
+            )
         return data

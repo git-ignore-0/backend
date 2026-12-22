@@ -27,6 +27,7 @@ from commerce.models import (
 )
 from commerce.public_catalog import (
     product_quantity_payload,
+    product_stock_status_page,
     public_category_payloads,
     public_product_capacity_page,
     public_product_payload,
@@ -77,6 +78,7 @@ from commerce.shipping import (
     shipping_address_payload,
     shipping_settings_payload,
 )
+from commerce.stock_status import StockStatus
 from config.sorting import sort_ordering
 from content.creation_receipts import (
     CreationIdempotencyConflict,
@@ -611,7 +613,11 @@ class AdminProductViewSet(viewsets.ViewSet):
             rows = rows.order_by(*sort_ordering(sort, ADMIN_PRODUCT_SORT_COLUMNS))
         page = data["page"]
         page_size = STORE_CHECKOUT_MAX_LINES if "product_ids" in data else 30
-        if order_kind == "new" and contract_version == 2:
+        if data["stock_status"] != StockStatus.ALL:
+            items, total = product_stock_status_page(
+                rows, stock_status=data["stock_status"], page=page, page_size=page_size
+            )
+        elif order_kind == "new" and contract_version == 2:
             items, total = public_product_capacity_page(rows, page=page, page_size=page_size)
         else:
             # Counting ids keeps the per-row name lookup of a sort by name out of the query.

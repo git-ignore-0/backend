@@ -74,6 +74,7 @@ class AdminStockLedgerView(AdminFarmCommerceView):
             search=filters["search"],
             sort=filters["sort"],
             page=page,
+            stock_status=filters["stock_status"],
         )
         # Rows carry the unit of their batches, which may differ from the product's.
         sale_modes = {row["unit"]["sale_mode"] for row in rows}

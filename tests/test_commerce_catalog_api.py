@@ -26,6 +26,9 @@ from memberships.models import MembershipPackage
 from memberships.models import Product as MembershipProduct
 from memberships.models import ProductTranslation as MembershipProductTranslation
 from memberships.serializers import PackageWriteSerializer
+from tests.test_store_orders import guest_payload, make_store_product
+from tests.test_store_orders import payment_settings as payment_settings
+from tests.test_store_orders import supported_area as supported_area
 
 
 @pytest.fixture
@@ -1459,3 +1462,107 @@ def test_admin_product_list_count_skips_the_name_lookup(admin_api):
 @pytest.mark.parametrize("query", [{"sort": "sku_asc"}, {"locale": "fr"}])
 def test_admin_product_list_rejects_unknown_sort(admin_api, query):
     assert admin_api.get("/api/v1/admin/store-products", query).status_code == 400
+
+
+def listed_by_stock(client, *, headers=None, **query):
+    """SKUs and the total of one page of the order picker's product list."""
+    response = client.get(
+        "/api/v1/admin/store-products",
+        {"order_kind": "historical", **query},
+        **(headers or {}),
+    )
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    return {item["sku"] for item in body["data"]}, body["meta"]["total"]
+
+
+@pytest.fixture
+def stocked_and_empty_products():
+    make_store_product(slug="stocked")
+    make_store_product(slug="empty", quantity=None)
+
+
+def test_admin_products_in_stock_lists_products_with_stock_today(
+    admin_api, stocked_and_empty_products
+):
+    assert listed_by_stock(admin_api, stock_status="in_stock") == ({"STOCKED"}, 1)
+    assert listed_by_stock(admin_api, stock_status="out_of_stock") == ({"EMPTY"}, 1)
+
+
+def test_admin_products_fully_held_stock_is_out_of_stock(admin_api, payment_settings):
+    product = make_store_product(slug="held")
+    checkout = APIClient().post(
+        "/api/v1/public/store-checkouts", guest_payload(product, quantity=10), format="json"
+    )
+    assert checkout.status_code == 201, checkout.json()
+
+    assert listed_by_stock(admin_api, stock_status="in_stock") == (set(), 0)
+    assert listed_by_stock(admin_api, stock_status="out_of_stock") == ({"HELD"}, 1)
+
+
+def test_admin_products_in_stock_counts_weight_below_one_unit(admin_api):
+    # 300 g of a product priced by the kg.
+    make_store_product(slug="pork", sale_mode="weight", min_order_quantity=100, quantity=300)
+    headers = {"HTTP_X_NFV_COMMERCE_CONTRACT": "2"}
+
+    listed = listed_by_stock(admin_api, headers=headers, stock_status="in_stock")
+
+    assert listed == ({"PORK"}, 1)
+
+
+def test_admin_products_stock_status_filters_before_paging(admin_api):
+    for index in range(31):
+        make_store_product(slug=f"stocked-{index}")
+    for index in range(5):
+        make_store_product(slug=f"empty-{index}", quantity=None)
+
+    first, first_total = listed_by_stock(admin_api, stock_status="in_stock")
+    second, second_total = listed_by_stock(admin_api, stock_status="in_stock", page=2)
+
+    assert (len(first), first_total) == (30, 31)
+    assert (len(second), second_total) == (1, 31)
+    assert first | second == {f"STOCKED-{index}" for index in range(31)}
+
+
+@pytest.mark.parametrize("query", [{}, {"stock_status": "all"}])
+def test_admin_products_without_stock_status_unchanged(
+    admin_api, stocked_and_empty_products, query
+):
+    response = admin_api.get(
+        "/api/v1/admin/store-products",
+        {"order_kind": "historical", **query},
+        HTTP_X_NFV_COMMERCE_CONTRACT="2",
+    )
+    body = response.json()
+    assert body["meta"] == {"page": 1, "page_size": 30, "total": 2}
+    assert {item["sku"] for item in body["data"]} == {"STOCKED", "EMPTY"}
+    # No stock is read when nothing is filtered by it.
+    assert all("available_quantity" not in item for item in body["data"])
+
+
+def test_admin_products_rejects_unknown_stock_status(admin_api):
+    response = admin_api.get("/api/v1/admin/store-products", {"stock_status": "bad"})
+
+    assert response.status_code == 400
+    assert "stock_status" in response.json()
+
+
+def test_admin_products_rejects_stock_status_with_product_ids(admin_api):
+    product = make_store_product(slug="checked")
+    query = {"order_kind": "historical", "product_ids": str(product.pk)}
+    endpoint = "/api/v1/admin/store-products"
+
+    response = admin_api.get(endpoint, {**query, "stock_status": "in_stock"})
+
+    assert response.status_code == 400
+    assert "stock_status" in response.json()
+    assert admin_api.get(endpoint, {**query, "stock_status": "all"}).status_code == 200
+
+
+@pytest.mark.parametrize("products", [5, 36])
+def test_admin_products_stock_status_query_count(admin_api, django_assert_num_queries, products):
+    for index in range(products):
+        make_store_product(slug=f"stocked-{index}")
+
+    with django_assert_num_queries(6):
+        listed_by_stock(admin_api, stock_status="in_stock")

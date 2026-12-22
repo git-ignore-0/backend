@@ -10,6 +10,7 @@ from commerce.models import (
     ProductTranslation,
 )
 from commerce.sale_quantity import price_basis_quantity, purchase_quantity_bounds
+from commerce.stock_status import matches_stock_status
 from content.serializers import media_payload
 from farms.models import FarmProduct
 
@@ -39,8 +40,27 @@ def public_store_product_page(products, *, page, page_size):
     """
     items, total = _read_products_with_capacity(products)
     items.sort(key=lambda product: not max_order_quantity(product, product.available_quantity))
+    return _page(items, page=page, page_size=page_size), total
+
+
+def product_stock_status_page(products, *, stock_status, page, page_size):
+    """Page the products whose free stock today matches ``stock_status``.
+
+    Free stock is the most one Farm has left after order and CSA holds. Every match is
+    read so that filtering comes before paging; the total counts the kept products.
+    """
+    items, _ = _read_products_with_capacity(products)
+    items = [
+        product
+        for product in items
+        if matches_stock_status(stock_status, product.available_quantity)
+    ]
+    return _page(items, page=page, page_size=page_size), len(items)
+
+
+def _page(items, *, page, page_size):
     start = (page - 1) * page_size
-    return items[start : start + page_size], total
+    return items[start : start + page_size]
 
 
 def _read_products_with_capacity(products, *, window=None):

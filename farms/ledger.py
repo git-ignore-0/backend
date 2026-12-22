@@ -37,6 +37,7 @@ from commerce.models import (
     StoreStockMovement,
     StoreStockMovementKind,
 )
+from commerce.stock_status import StockStatus, matches_stock_status
 from farms.models import (
     Farm,
     FarmProduct,
@@ -624,6 +625,7 @@ def stock_ledger(
     search="",
     sort=DEFAULT_LEDGER_SORT,
     page=1,
+    stock_status=StockStatus.ALL,
     now=None,
 ):
     """Ledger rows for one page, the matching row count and a summary of every match.
@@ -634,6 +636,7 @@ def stock_ledger(
     total per unit the product was received in.
 
     Each row is also split by the unit stored on its batches (``row["unit"]``).
+    ``stock_status`` keeps rows by their closing stock of the period.
     """
     now = now or timezone.now()
     totals = _ledger_totals(
@@ -659,6 +662,7 @@ def stock_ledger(
     units_of = defaultdict(list)
     for value, unit in keys:
         units_of[value].append(unit)
+    keys = [key for key in keys if matches_stock_status(stock_status, totals[key]["closing"])]
 
     def current_unit(key):
         return current.get(key[0] if group == "product" else product_id)
