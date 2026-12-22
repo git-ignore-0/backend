@@ -20,27 +20,23 @@ def test_fractional_schema_preserves_existing_integer_point_values(
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
     try:
-        executor.migrate(
+        historical = executor.migrate(
             [
                 ("commerce", "0005_storeorder_referral_rewards_eligible"),
                 ("memberships", "0031_store_usage_link"),
             ]
-        )
-        historical = (
-            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
-        )
+        ).apps
         membership, _ = legacy_membership(historical, user=active_user, product=store_product)
-        executor = MigrationExecutor(connection)
-        executor.migrate(latest)
-        store_product.refresh_from_db()
-        quota = MembershipCycleQuota.objects.get(cycle__membership_id=membership.pk)
-        assert quota.cycle.membership.user_id == active_user.pk
-        assert store_product.csa_quota_cost == Decimal("2.00")
-        assert quota.remaining_units == Decimal("4.00")
-        assert quota.granted_units == 4
-        assert quota.expired_units == Decimal("0.00")
     finally:
         MigrationExecutor(connection).migrate(latest)
+
+    store_product.refresh_from_db()
+    quota = MembershipCycleQuota.objects.get(cycle__membership_id=membership.pk)
+    assert quota.cycle.membership.user_id == active_user.pk
+    assert store_product.csa_quota_cost == Decimal("2.00")
+    assert quota.remaining_units == Decimal("4.00")
+    assert quota.granted_units == 4
+    assert quota.expired_units == Decimal("0.00")
 
 
 @pytest.mark.django_db(transaction=True)
@@ -56,10 +52,7 @@ def test_rollback_refuses_to_truncate_fractional_points(
     try:
         # Cross U03 while empty; then create historical ownership before exercising
         # the fractional rollback guard itself, rather than U03's separate guard.
-        executor.migrate([("memberships", "0045_farm_stock_assignment")])
-        historical = (
-            MigrationExecutor(connection)._create_project_state(with_applied_migrations=True).apps
-        )
+        historical = executor.migrate([("memberships", "0045_farm_stock_assignment")]).apps
         membership, _ = legacy_membership(historical, user=active_user, product=store_product)
         if scope == "commerce":
             Product.objects.filter(pk=store_product.pk).update(csa_quota_cost=Decimal("0.25"))

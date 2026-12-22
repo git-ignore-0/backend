@@ -37,13 +37,15 @@ jobs:
           .venv/bin/python -m pip install --upgrade 'pip>=26.2' 'setuptools>=84.1.0'
           .venv/bin/python -m pip install -e '.[dev,mysql]'
       - name: Check formatting
-        run: .venv/bin/ruff format --check config content identity scripts tests manage.py passenger_wsgi.py
+        run: .venv/bin/ruff format --check .
       - name: Lint
         run: .venv/bin/ruff check .
       - name: Check for missing migrations
         run: .venv/bin/python manage.py makemigrations --check
       - name: Run Django system checks
         run: .venv/bin/python manage.py check
+      - name: Test staged checks
+        run: bash tests/git-checks.test.sh
       - name: Test FTPS deployment script
         run: |
           bash -n scripts/deploy-test-ftps.sh

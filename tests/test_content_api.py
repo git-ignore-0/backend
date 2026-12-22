@@ -652,6 +652,15 @@ def test_public_workshop_uses_null_when_registration_url_is_missing(admin_api):
     assert response.json()["data"]["registration_url"] is None
 
 
+def test_workshop_rejects_tiff_even_with_a_png_name_and_content_type():
+    output = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(output, format="TIFF")
+    upload = SimpleUploadedFile("banner.png", output.getvalue(), content_type="image/png")
+
+    with pytest.raises(ValueError, match="Only JPEG, PNG and WebP"):
+        store_workshop_image(upload, actor=None)
+
+
 def test_oversized_image_is_rejected_before_decoding(monkeypatch, settings):
     class OversizedImage:
         width = 5000
