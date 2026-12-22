@@ -66,7 +66,24 @@ jobs:
       - *python
       - *install
       - name: Audit installed dependencies
-        run: .venv/bin/pip-audit
+        shell: bash
+        run: |
+          # GHSA-rr9w-vmjp-9cg9 affects ImageMath integer division/modulo.
+          # No ImageMath path found in NFV uploads. Remove on 13.1.0 release
+          # or 2027-01-05 UTC, whichever comes first. Never auto-renew.
+          args=()
+          if installed=$(.venv/bin/python -c 'from importlib.metadata import version; print(version("Pillow"))') &&
+              [[ "$installed" == 13.0.0 ]] && today=$(date -u +%Y%m%d) &&
+              [[ "$today" =~ ^[0-9]{8}$ && "$today" < 20270105 ]]; then
+            # If PyPI cannot confirm this is still current, audit without exclusions.
+            if latest=$(curl -fsS --max-time 15 https://pypi.org/pypi/pillow/json |
+                .venv/bin/python -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])') &&
+                [[ "$latest" == 13.0.0 ]]; then
+              echo "::warning::Temporary Pillow 13.0.0 exception for CVE-2026-137940 until 2027-01-05 UTC"
+              args+=(--ignore-vuln CVE-2026-137940)
+            fi
+          fi
+          .venv/bin/pip-audit "${args[@]}"
 
   tests:
     name: pytest (${{ matrix.name }})
