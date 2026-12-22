@@ -554,6 +554,9 @@ def prepared(order, actor, quantity=None):
         ({"discount_type": "fixed", "discount_value": 250_000}, 2, 200_000),
         # Falling below the minimum is the shop's shortage, so the discount stays.
         ({"minimum_amount": 300_000}, 2, 20_000),
+        # Preparing more than ordered discounts the larger goods, within the cap.
+        ({}, 5, 50_000),
+        ({"maximum_discount_amount": 45_000}, 5, 45_000),
     ],
 )
 def test_preparation_recomputes_the_discount_on_the_prepared_goods(

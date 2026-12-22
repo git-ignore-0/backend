@@ -538,10 +538,6 @@ class StoreOrder(models.Model):
                 name="store_order_admin_source_complete",
             ),
             models.CheckConstraint(
-                condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(total_vnd=0),
-                name="store_csa_round_order_free",
-            ),
-            models.CheckConstraint(
                 # The order keeps a copy of its round's delivery date (see csa_rounds).
                 condition=~Q(source=StoreOrderSource.CSA_ROUND) | Q(delivery_date__isnull=False),
                 name="store_csa_round_order_dated",
@@ -610,12 +606,10 @@ class StoreOrder(models.Model):
                 name="commerce_store_order_total_exact",
             ),
             models.CheckConstraint(
-                condition=Q(
-                    Exact(
-                        models.F("ordered_total_vnd") + models.F("ordered_discount_amount_vnd"),
-                        models.F("ordered_subtotal_vnd") + models.F("shipping_fee_vnd"),
-                    ),
-                    subtotal_vnd__lte=models.F("ordered_subtotal_vnd"),
+                # Preparation may raise the goods above what was ordered.
+                condition=Exact(
+                    models.F("ordered_total_vnd") + models.F("ordered_discount_amount_vnd"),
+                    models.F("ordered_subtotal_vnd") + models.F("shipping_fee_vnd"),
                 ),
                 name="store_order_ordered_total_exact",
             ),
@@ -721,15 +715,13 @@ class StoreOrderLine(models.Model):
                 condition=Q(cash_quantity=models.F("quantity") - models.F("quota_quantity")),
                 name="commerce_order_line_split_exact",
             ),
+            # Preparation may give more or less than ordered, so only the order's split is fixed.
             models.CheckConstraint(
                 condition=Q(
                     ordered_cash_quantity=models.F("ordered_quantity")
                     - models.F("ordered_quota_quantity"),
-                    quantity__lte=models.F("ordered_quantity"),
-                    quota_quantity__lte=models.F("ordered_quota_quantity"),
-                    cash_quantity__lte=models.F("ordered_cash_quantity"),
                 ),
-                name="commerce_order_line_within_ordered",
+                name="commerce_order_line_ordered_split_exact",
             ),
         ]
 

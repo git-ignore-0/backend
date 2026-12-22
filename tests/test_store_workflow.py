@@ -323,15 +323,55 @@ def test_prepare_takes_less_recomputes_the_total_and_releases_the_rest(store_pro
     assert not line.stock_reservations.filter(released_at__isnull=True).exists()
 
 
-@pytest.mark.parametrize("quantity", [0, 3])
-def test_prepare_rejects_zero_and_more_than_ordered(store_product, active_user, quantity):
+@pytest.mark.parametrize("quantity", [0, 1000])
+def test_prepare_rejects_zero_and_above_the_cap(store_product, active_user, quantity):
     order, _ = checkout(store_product)
     confirm(order, active_user)
-    with pytest.raises(services.StoreOrderError, match="store_prepare_quantity_invalid"):
+    with pytest.raises(services.StoreOrderError, match="store_prepare_quantity_invalid") as error:
         prepare(order, active_user, quantity=quantity)
+    assert error.value.context["maximum_quantity"] == 999
     order.refresh_from_db()
     assert order.status == "preparing"
     assert stock(store_product) == 8
+
+
+def test_prepare_takes_more_and_charges_the_extra_at_the_order_price(store_product, active_user):
+    order, _ = checkout(store_product)
+    confirm(order, active_user)
+    # A later price change does not reach the extra units.
+    store_product.retail_price_vnd = 99_000
+    store_product.save(update_fields=["retail_price_vnd", "updated_at"])
+    prepared = prepare(order, active_user, quantity=3)
+    line = prepared.lines.get()
+    assert (line.quantity, line.quota_quantity, line.cash_quantity, line.cash_subtotal_vnd) == (
+        3,
+        0,
+        3,
+        135_000,
+    )
+    assert line.ordered_quantity == 2
+    assert (prepared.subtotal_vnd, prepared.shipping_fee_vnd, prepared.total_vnd) == (
+        135_000,
+        30_000,
+        165_000,
+    )
+    assert prepared.payment_status == "unconfirmed"
+    assert stock(store_product) == 7
+    assert StoreStockMovement.objects.get(kind="sale").quantity == 3
+
+
+def test_prepare_more_than_the_free_stock_is_stale(store_product, active_user):
+    order, _ = checkout(store_product)
+    payload = guest_payload(store_product, quantity=5, expected_available=8)
+    response = APIClient().post("/api/v1/public/store-checkouts", payload, format="json")
+    assert response.status_code == 201, response.data
+    confirm(order, active_user)
+    # The other order holds 5 of the 10, so this one can take 5 at most.
+    with pytest.raises(services.StoreOrderError, match="store_allocation_stale") as error:
+        prepare(order, active_user, quantity=6)
+    assert error.value.context["available_quantity"] == 5
+    assert prepare(order, active_user, quantity=5).lines.get().quantity == 5
+    assert stock(store_product) == 0
 
 
 def test_prepare_requires_every_line_and_a_farm_with_stock(store_product, active_user):
@@ -356,7 +396,9 @@ def test_prepare_requires_every_line_and_a_farm_with_stock(store_product, active
     assert order.status == "preparing"
 
 
-def test_weighed_line_can_be_prepared_below_the_minimum(active_user, supported_area, settings):
+@pytest.mark.parametrize("weighed", [400, 1_250])
+def test_weighed_line_is_charged_what_was_weighed(active_user, supported_area, settings, weighed):
+    """Below the Product's minimum or above the order, the weighed amount is what sells."""
     from tests.test_store_orders import make_store_product
 
     settings.COMMERCE_WEIGHT_ENABLED = True
@@ -381,12 +423,12 @@ def test_weighed_line_can_be_prepared_below_the_minimum(active_user, supported_a
     assert response.status_code == 201, response.data
     order = StoreOrder.objects.get(pk=response.data["data"]["id"])
     confirm(order, active_user)
-    prepared = prepare(order, active_user, quantity=400)
+    prepared = prepare(order, active_user, quantity=weighed)
     line = prepared.lines.get()
-    assert (line.quantity, line.ordered_quantity) == (400, 600)
-    assert line.cash_subtotal_vnd == line_subtotal_vnd("weight", 400, 180_500)
+    assert (line.quantity, line.ordered_quantity) == (weighed, 600)
+    assert line.cash_subtotal_vnd == line_subtotal_vnd("weight", weighed, 180_500)
     assert prepared.total_vnd == line.cash_subtotal_vnd + 30_000
-    assert stock(product) == 1_600
+    assert stock(product) == 2_000 - weighed
 
 
 @pytest.mark.parametrize("status", ["pending_review", "preparing", "pending_delivery", "shipping"])
@@ -578,6 +620,23 @@ def test_quota_and_cash_line_gives_up_cash_first(
     assert (reservation.units, reservation.consumed_at is not None) == (2 * quota, True)
 
 
+def test_raised_points_order_pays_the_extra_in_cash(store_product, member, access_token):
+    from memberships.models import MembershipCycleQuota
+
+    order = member_checkout(member, access_token, store_product, quantity=2)
+    assert (order.total_vnd, order.payment_status) == (0, "not_required")
+    confirm(order, member)
+    prepared = prepare(order, member, quantity=3)
+    line = prepared.lines.get()
+    assert (line.quantity, line.quota_quantity, line.cash_quantity) == (3, 2, 1)
+    assert line.quota_units == 4
+    assert MembershipCycleQuota.objects.get().remaining_units == 0
+    # Nothing was due before; the extra unit is now owed like any order.
+    assert (prepared.total_vnd, prepared.payment_status) == (45_000, "unconfirmed")
+    start_delivery(order, member)
+    assert deliver(order, member).status == "delivered"
+
+
 def test_prepared_to_zero_total_completes_on_delivery(store_product, member, access_token):
     order = member_checkout(member, access_token, store_product, quantity=3)
     assert order.payment_status == "unconfirmed"
@@ -694,7 +753,7 @@ def test_csa_round_order_returns_part_of_its_quota_when_prepared(context):
     assert StoreStockMovement.objects.get(kind="restock").quantity == 1
 
 
-def _prepared_csa_order(context):
+def _csa_order_for_three(context):
     from memberships import csa_rounds
     from memberships.models import CSASelection
     from tests.test_csa_rounds import save
@@ -704,6 +763,87 @@ def _prepared_csa_order(context):
     csa_rounds.process_round(round_.pk, now=round_.closes_at)
     order = CSASelection.objects.get().order
     confirm(order, user)
+    return user, order
+
+
+def test_raised_csa_order_spends_more_points_then_cash(context):
+    from memberships.models import CSASelection, MembershipCycleQuota
+
+    user, order = _csa_order_for_three(context)
+    assert MembershipCycleQuota.objects.get().remaining_units == 1
+    prepared = prepare(order, user, quantity=5)
+    line = prepared.lines.get()
+    assert (line.quantity, line.quota_quantity, line.cash_quantity) == (5, 4, 1)
+    assert line.cash_subtotal_vnd == line.unit_price_vnd_snapshot
+    assert MembershipCycleQuota.objects.get().remaining_units == 0
+    usage = CSASelection.objects.get().current_usage
+    assert (usage.status, usage.lines.get().units) == ("applied", 4)
+    assert (prepared.total_vnd, prepared.payment_status) == (
+        line.unit_price_vnd_snapshot,
+        "unconfirmed",
+    )
+    start_delivery(order, user)
+    assert deliver(order, user).status == "delivered"
+
+
+def test_raised_csa_order_with_points_left_stays_free(context):
+    from memberships.models import MembershipCycleQuota
+
+    user, order = _csa_order_for_three(context)
+    prepared = prepare(order, user, quantity=4)
+    line = prepared.lines.get()
+    assert (line.quantity, line.quota_quantity, line.cash_quantity) == (4, 4, 0)
+    assert MembershipCycleQuota.objects.get().remaining_units == 0
+    assert (prepared.total_vnd, prepared.payment_status) == (0, "not_required")
+
+
+def test_csa_points_a_lowered_line_gives_up_pay_for_a_raised_line(context):
+    from memberships import csa_rounds
+    from memberships.models import CSASelection, MembershipCycleQuota
+    from tests.test_admin_store_order_quota import clone_product
+
+    user, product, _, round_, _ = context
+    other = clone_product(product)
+    csa_rounds.save_selection(
+        round_id=round_.pk,
+        user=user,
+        lines=[{"product_id": product.pk, "quantity": 2}, {"product_id": other.pk, "quantity": 2}],
+    )
+    csa_rounds.process_round(round_.pk, now=round_.closes_at)
+    order = CSASelection.objects.get().order
+    assert MembershipCycleQuota.objects.get().remaining_units == 0
+    confirm(order, user)
+    farm_id = product.farm_offers.get().farm_id
+    lines = {line.product_id: line for line in order.lines.all()}
+    services.prepare_store_order(
+        order_id=order.pk,
+        actor=user,
+        idempotency_key=uuid.uuid4(),
+        lines=[
+            {"line_id": lines[product.pk].pk, "quantity": 1, "farm_id": farm_id},
+            {"line_id": lines[other.pk].pk, "quantity": 3, "farm_id": farm_id},
+        ],
+    )
+    first, second = (order.lines.get(product=item) for item in (product, other))
+    assert (first.quota_quantity, first.cash_quantity) == (1, 0)
+    assert (second.quantity, second.quota_quantity, second.cash_quantity) == (3, 3, 0)
+    assert MembershipCycleQuota.objects.get().remaining_units == 0
+    order.refresh_from_db()
+    assert (order.total_vnd, order.payment_status) == (0, "not_required")
+
+
+def test_cancel_after_a_raised_csa_prepare_returns_every_point(context):
+    from memberships.models import MembershipCycleQuota
+
+    user, order = _csa_order_for_three(context)
+    prepare(order, user, quantity=5)
+    cancel(order, user)
+    assert MembershipCycleQuota.objects.get().remaining_units == 4
+    assert StoreStockMovement.objects.get(kind="restock").quantity == 5
+
+
+def _prepared_csa_order(context):
+    user, order = _csa_order_for_three(context)
     prepare(order, user, quantity=1)
     return user, order
 

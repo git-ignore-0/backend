@@ -28,12 +28,14 @@ from commerce.store_orders import StoreOrderError, create_store_checkout
 from content.models import AdminCreationReceipt
 from tests.test_admin_store_order_creation import buyer as buyer
 from tests.test_admin_store_order_creation import order_body
+from tests.test_admin_store_order_quota import member as member
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
 from tests.test_product_lifecycle_locking import run_in_lock_order
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
+from tests.test_store_workflow_api import admin as admin
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -200,3 +202,45 @@ def test_close_creation_and_create_arbitrate_the_same_receipt(
             assert second.result(timeout=20).resource_id == result[0].resource_id
             assert StoreOrder.objects.count() == 1
     assert AdminCreationReceipt.objects.count() == 1
+
+
+def test_concurrent_raised_prepares_never_overspend_points(
+    admin, member, store_product, payment_settings
+):
+    """Two orders of one member raise a line at once; the one free unit of points goes once."""
+    from threading import Barrier
+
+    from django.db import close_old_connections
+
+    from commerce import store_orders as services
+    from memberships.models import MembershipCycleQuota
+    from tests.test_admin_store_order_quota import body_for, create_recorded, grant
+
+    # Three units of points (two each): each order holds one, one unit stays free.
+    grant(6)
+    orders = [
+        StoreOrder.objects.get(
+            pk=create_recorded(admin, body_for(store_product, member, quantity=1))["id"]
+        )
+        for _ in range(2)
+    ]
+    farm_id = store_product.farm_offers.get().farm_id
+    barrier = Barrier(2)
+
+    def invoke(order):
+        close_old_connections()
+        try:
+            barrier.wait(timeout=10)
+            return services.prepare_store_order(
+                order_id=order.pk,
+                actor=member,
+                idempotency_key=uuid4(),
+                lines=[{"line_id": order.lines.get().pk, "quantity": 2, "farm_id": farm_id}],
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(invoke, orders))
+    assert sorted(order.lines.get().quota_quantity for order in orders) == [1, 2]
+    assert MembershipCycleQuota.objects.get().remaining_units == 0

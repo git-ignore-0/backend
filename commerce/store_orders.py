@@ -4,6 +4,7 @@ import secrets
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -48,6 +49,7 @@ from commerce.models import (
 from commerce.sale_quantity import (
     SaleMode,
     line_subtotal_vnd,
+    maximum_line_quantity,
     price_basis_quantity,
     purchase_quantity_bounds,
 )
@@ -674,21 +676,69 @@ def allocate_quota(membership, requested, products, *, lock, as_of):
                 raise StoreOrderError(
                     "store_quota_unavailable", context={"product_id": str(product.pk)}
                 )
-            needed_per_item = product.csa_quota_cost
-            available_units = sum(row[1] for row in quota_by_group[product.csa_quota_group_id])
-            quota_quantity = min(item["quantity"], int(available_units // needed_per_item))
-            units_needed = quota_quantity * needed_per_item
-            for quota_row in quota_by_group[product.csa_quota_group_id]:
-                quota, available = quota_row
-                take = min(available, units_needed)
-                if take:
-                    reservations.append((quota, take))
-                    quota_row[1] -= take
-                    units_needed -= take
-                if not units_needed:
-                    break
+            quota_quantity, reservations = _take_whole_units(
+                quota_by_group[product.csa_quota_group_id],
+                item["quantity"],
+                product.csa_quota_cost,
+            )
         allocations.append((quota_quantity, reservations))
     return allocations
+
+
+# Points are spent from a line's holds or usage oldest cycle first; every spend and every
+# estimate of what is left over walks them in this order.
+QUOTA_SPEND_ORDER = ("cycle_quota__cycle__sequence", "cycle_quota_id")
+
+
+def split_kept(entries, kept, key):
+    """Split holds or usage allocations into what their owners keep and what is spare.
+
+    ``entries`` come in ``QUOTA_SPEND_ORDER``; ``key(entry)`` names the owner (a line,
+    or a quota group) whose ``kept`` points it serves. ``kept`` is drawn down in place.
+    Returns [(entry, points kept, points spare)].
+    """
+    result = []
+    for entry in entries:
+        owner = key(entry)
+        take = min(entry.units, kept[owner])
+        kept[owner] -= take
+        result.append((entry, take, entry.units - take))
+    return result
+
+
+def quota_kept_by_group(lines):
+    kept = defaultdict(Decimal)
+    for line in lines:
+        kept[line.quota_group_id] += line.quota_units
+    return kept
+
+
+def _open_quota_holds(order):
+    return StoreQuotaReservation.objects.filter(
+        line__order=order, released_at__isnull=True, consumed_at__isnull=True
+    ).order_by(*QUOTA_SPEND_ORDER)
+
+
+def _take_whole_units(rows, quantity, cost):
+    """Spend points for up to ``quantity`` whole units, oldest rows first.
+
+    ``rows`` are [quota, available] pairs and are drawn down in place, so lines of one
+    group share the balance in the order they ask. Returns (units paid, [(quota, points)]).
+    """
+    available_units = sum(row[1] for row in rows)
+    paid = min(quantity, int(available_units // cost)) if cost > 0 else 0
+    units_needed = paid * cost
+    taken = []
+    for quota_row in rows:
+        if not units_needed:
+            break
+        quota, available = quota_row
+        take = min(available, units_needed)
+        if take:
+            taken.append((quota, take))
+            quota_row[1] -= take
+            units_needed -= take
+    return paid, taken
 
 
 def calculate_store_quote(*, user, payload, lock=False, check_expected=False):
@@ -1179,15 +1229,133 @@ def _lock_order_memberships(order):
     )
 
 
-def _lock_order_quotas(order):
-    quota_ids = list(
+def _lock_order_quotas(order, also=()):
+    quota_ids = {
         # Committed quota also needs its lock before cancellation's final clock
         # check, because reversing a consumed usage writes these same rows.
-        StoreQuotaReservation.objects.filter(line__order=order)
-        .order_by("cycle_quota_id")
-        .values_list("cycle_quota_id", flat=True)
-    )
+        *StoreQuotaReservation.objects.filter(line__order=order).values_list(
+            "cycle_quota_id", flat=True
+        ),
+        *also,
+    }
     list(MembershipCycleQuota.objects.select_for_update().filter(pk__in=quota_ids).order_by("pk"))
+
+
+def _raised_quota_lines(lines):
+    """Lines that paid in points and are now prepared above what was ordered."""
+    return sorted(
+        (
+            line
+            for line in lines
+            # Points were paid, so the line has a quota group and a positive cost.
+            if line.ordered_quota_quantity and line.quantity > line.ordered_quantity
+        ),
+        key=lambda line: line.position,
+    )
+
+
+def _order_quota_membership(order):
+    """The membership whose points the order spent: its CSA selection's, or its holds'."""
+    selection = getattr(order, "csa_selection", None)
+    if selection:
+        return selection.membership
+    reservation = (
+        StoreQuotaReservation.objects.filter(line__order=order)
+        .select_related("cycle_quota__cycle__membership")
+        .first()
+    )
+    return reservation.cycle_quota.cycle.membership if reservation else None
+
+
+def _raised_quota_ids(membership, lines, *, as_of):
+    """Quota rows a raise may draw on, so prepare locks them with the order's own, in pk order."""
+    if membership is None or not lines:
+        return []
+    return [
+        row.pk
+        for row, *_ in quota_availability_rows(
+            membership, product_ids={line.quota_group_id for line in lines}, as_of=as_of
+        )
+    ]
+
+
+def _spare_order_quota(order, lines):
+    """Points the order holds, or spent for a CSA round, beyond what its lines keep now.
+
+    Returns {cycle quota id: points}, read before raises move units to points and split
+    exactly as the spend will split them. A raise may reuse these points, since what is
+    not kept goes back once the order is prepared.
+    """
+    selection = getattr(order, "csa_selection", None)
+    if selection:
+        from memberships.csa_rounds import split_usage
+
+        split = split_usage(selection.current_usage_id, quota_kept_by_group(lines))
+    else:
+        kept = {line.pk: line.quota_units for line in lines}
+        split = split_kept(_open_quota_holds(order), kept, key=lambda hold: hold.line_id)
+    spare = defaultdict(Decimal)
+    for entry, _kept, left in split:
+        spare[entry.cycle_quota_id] += left
+    return spare
+
+
+def _hold_raised_quota(lines, extra):
+    """Hold raised units' points like the ordered ones, so one spend covers both.
+
+    A line holds one row per cycle quota, so points from a row it already holds are
+    added to that hold.
+    """
+    for line_id, parts in extra.items():
+        for quota, units in parts:
+            hold = StoreQuotaReservation.objects.filter(line_id=line_id, cycle_quota=quota).first()
+            if hold is None:
+                StoreQuotaReservation.objects.create(
+                    line=lines[line_id], cycle_quota=quota, units=units
+                )
+            else:
+                hold.units += units
+                hold.save(update_fields=["units"])
+
+
+def raise_prepared_quota(membership, lines, *, as_of, spare):
+    """Pay raised units in points while the membership has them; the rest stays cash.
+
+    Only units above the ordered quantity move: what was ordered in cash stays cash.
+    ``lines`` come from ``_raised_quota_lines``; ``spare`` from ``_spare_order_quota``
+    adds back what the order's other lines gave up. Points cost what each line ordered
+    at, and lines of one group share the balance from the top. Returns
+    {line id: [(cycle quota, points)]} for the points taken.
+    """
+    if membership is None or not lines:
+        return {}
+    rows = defaultdict(list)
+    for quota, _reserved, available, *_ in quota_availability_rows(
+        membership,
+        product_ids={line.quota_group_id for line in lines},
+        lock=True,
+        as_of=as_of,
+    ):
+        usable = available + spare.get(quota.pk, 0)
+        if usable > 0:
+            rows[quota.product_snapshot.product_id].append([quota, usable])
+    taken = {}
+    for line in lines:
+        paid, parts = _take_whole_units(
+            rows[line.quota_group_id],
+            line.quantity - line.ordered_quantity,
+            line.quota_cost_snapshot,
+        )
+        if not paid:
+            continue
+        line.quota_quantity += paid
+        line.cash_quantity -= paid
+        line.quota_units = line.quota_quantity * line.quota_cost_snapshot
+        line.cash_subtotal_vnd = line_subtotal_vnd(
+            line.sale_mode_snapshot, line.cash_quantity, line.unit_price_vnd_snapshot
+        )
+        taken[line.pk] = parts
+    return taken
 
 
 def require_order_contract(order, contract_version, *, lines=None):
@@ -1476,17 +1644,14 @@ def _action_replay(order, action, key, fingerprint):
 def _consume_reserved_quota(order, actor, lines):
     """Spend the quota the prepared lines keep; reservations not spent are released after."""
     reservations = list(
-        StoreQuotaReservation.objects.select_for_update()
-        .filter(line__order=order, released_at__isnull=True, consumed_at__isnull=True)
+        _open_quota_holds(order)
+        .select_for_update()
         .select_related("cycle_quota__cycle__membership", "cycle_quota__product_snapshot")
-        .order_by("cycle_quota__cycle__sequence", "cycle_quota_id")
     )
     needed = {line.pk: line.quota_units for line in lines}
     spent = []
-    for reservation in reservations:
-        take = min(reservation.units, needed[reservation.line_id])
+    for reservation, take, _spare in split_kept(reservations, needed, lambda hold: hold.line_id):
         if take:
-            needed[reservation.line_id] -= take
             reservation.units = take
             spent.append(reservation)
     if any(needed.values()):
@@ -1601,10 +1766,12 @@ def _plan_prepare(lines, farms_by_line, batches, available_by_batch, capacity):
 
 
 def _prepared_lines(lines, requested):
-    """Apply the prepared quantities: never more than ordered, never zero.
+    """Apply the prepared quantities: at least one, more than ordered while stock lasts.
 
-    A line using quota and cash gives up its cash part first. Weighed lines may end
-    below the Product's minimum, since that is what was weighed.
+    A line keeps at most the points it ordered: it gives up its cash part first, and
+    extra units start as cash at the ordered price (``raise_prepared_quota`` then moves
+    them to points while they last). Weighed lines may end below the Product's minimum,
+    since that is what was weighed. Stock is checked afterwards.
     """
     if {item["line_id"] for item in requested} != lines.keys() or len(requested) != len(lines):
         raise StoreOrderError("store_allocation_incomplete")
@@ -1612,10 +1779,11 @@ def _prepared_lines(lines, requested):
     for item in requested:
         line = lines[item["line_id"]]
         quantity = item["quantity"]
-        if type(quantity) is not int or not 1 <= quantity <= line.ordered_quantity:
+        maximum = maximum_line_quantity(line.sale_mode_snapshot)
+        if type(quantity) is not int or not 1 <= quantity <= maximum:
             raise StoreOrderError(
                 "store_prepare_quantity_invalid",
-                context={"line_id": str(line.pk), "ordered_quantity": line.ordered_quantity},
+                context={"line_id": str(line.pk), "maximum_quantity": maximum},
             )
         line.quantity = quantity
         line.quota_quantity = min(line.ordered_quota_quantity, quantity)
@@ -1644,15 +1812,21 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
     _require_action(order, "prepare")
     order_lines = {line.pk: line for line in order.lines.select_for_update().all()}
     farms_by_line = _prepared_lines(order_lines, requested)
+    raised = _raised_quota_lines(order_lines.values())
+    membership = _order_quota_membership(order) if raised else None
+    spare = _spare_order_quota(order, order_lines.values()) if membership else {}
     # Lock Product -> Membership -> FarmProduct -> Farm -> stock batch -> quota rows.
     batch_sources = _prepare_sources(order_lines, farms_by_line)
     batches = _lock_stock_sources(batch_sources)
-    _lock_order_quotas(order)
+    _lock_order_quotas(
+        order, also=_raised_quota_ids(membership, raised, as_of=timezone.localdate())
+    )
     if len(batches) != len(batch_sources):
         raise StoreOrderError("store_allocation_stale")
     # Waiting for a source or quota lock may have crossed midnight; decide stock now.
     decision_at = timezone.now()
     today = timezone.localdate(decision_at)
+    extra_quota = raise_prepared_quota(membership, raised, as_of=today, spare=spare)
     consumed = consumed_by_batch(batches)
     available_by_batch = {
         batch.pk: _batch_available(batch, consumed)
@@ -1690,8 +1864,9 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
         from memberships.csa_rounds import keep_prepared_usage
 
         csa.stock_holds.all().delete()
-        keep_prepared_usage(csa, order_lines.values(), actor)
+        keep_prepared_usage(csa, order_lines.values(), actor, extra=extra_quota)
     else:
+        _hold_raised_quota(order_lines, extra_quota)
         _consume_reserved_quota(order, actor, order_lines.values())
     _release_reservations(order, "prepared")
     order.subtotal_vnd = sum(line.cash_subtotal_vnd for line in order_lines.values())
@@ -1702,6 +1877,9 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
     order.total_vnd = order.subtotal_vnd - order.discount_amount_vnd + order.shipping_fee_vnd
     if not order.total_vnd:
         order.payment_status = StorePaymentStatus.NOT_REQUIRED
+    elif order.payment_status == StorePaymentStatus.NOT_REQUIRED:
+        # Extra units made a free order (points only, or a CSA round) owe money.
+        order.payment_status = StorePaymentStatus.UNCONFIRMED
     order.status = StoreOrderStatus.PENDING_DELIVERY
     order.prepared_at = decision_at
     order.prepared_by = actor
@@ -1723,7 +1901,14 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
         idempotency_key,
         fingerprint,
         actor,
-        context={"lines": _jsonable(requested), "allocations": _jsonable(allocations)},
+        context={
+            "lines": _jsonable(requested),
+            "allocations": _jsonable(allocations),
+            "extra_quota": {
+                str(line_id): [[str(quota.pk), str(units)] for quota, units in parts]
+                for line_id, parts in extra_quota.items()
+            },
+        },
     )
     return order
 

@@ -24,10 +24,14 @@ def line_subtotal_vnd(sale_mode, quantity, price_vnd):
     return _half_up_numerator(quantity, price_vnd, basis) // basis
 
 
+def maximum_line_quantity(sale_mode):
+    """The most one line may hold: a sanity cap, since stock usually binds first."""
+    return MAX_BASE_QUANTITY if sale_mode == SaleMode.WEIGHT else STORE_CHECKOUT_MAX_QUANTITY
+
+
 def purchase_quantity_bounds(product):
-    if product.sale_mode == SaleMode.WEIGHT:
-        return product.min_order_quantity, MAX_BASE_QUANTITY
-    return 1, STORE_CHECKOUT_MAX_QUANTITY
+    minimum = product.min_order_quantity if product.sale_mode == SaleMode.WEIGHT else 1
+    return minimum, maximum_line_quantity(product.sale_mode)
 
 
 class _IntegerDivision(models.Func):
