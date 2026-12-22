@@ -692,7 +692,9 @@ class StoreOrderLine(models.Model):
                 fields=["order", "product"], name="commerce_order_product_unique"
             ),
             models.CheckConstraint(
-                condition=Q(quantity__gt=0), name="commerce_order_line_qty_positive"
+                # A line removed while preparing keeps its ordered numbers at zero quantity.
+                condition=Q(quantity__gte=0),
+                name="commerce_order_line_qty_positive",
             ),
             models.CheckConstraint(
                 condition=(

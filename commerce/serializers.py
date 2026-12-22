@@ -630,6 +630,52 @@ class StorePrepareSerializer(StrictSerializer):
         return value
 
 
+class StoreEditKeptLineSerializer(StrictSerializer):
+    line_id = serializers.UUIDField()
+    quantity = StoreOrderQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
+
+
+class StoreEditAddedLineSerializer(StoreSaleLineSerializer):
+    use_quota = serializers.BooleanField()
+    expected_unit_price_vnd = serializers.IntegerField(
+        min_value=1, max_value=MAX_POSITIVE_BIG_INTEGER
+    )
+
+
+class StoreEditLineField(serializers.Field):
+    """A kept line (``line_id``) or a Product added while preparing (``product_id``)."""
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict) or ("line_id" in data) == ("product_id" in data):
+            raise serializers.ValidationError("Send either line_id or product_id.")
+        serializer = (
+            StoreEditKeptLineSerializer if "line_id" in data else StoreEditAddedLineSerializer
+        )(data=data, context=self.context)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    def to_representation(self, value):
+        return value
+
+
+class StoreEditLinesBodySerializer(StrictSerializer):
+    expected_updated_at = serializers.DateTimeField()
+    lines = serializers.ListField(
+        child=StoreEditLineField(), allow_empty=False, max_length=STORE_CHECKOUT_MAX_LINES
+    )
+
+    def validate_lines(self, value):
+        line_ids = [item["line_id"] for item in value if "line_id" in item]
+        product_ids = [item["product_id"] for item in value if "product_id" in item]
+        if len(line_ids) != len(set(line_ids)) or len(product_ids) != len(set(product_ids)):
+            raise serializers.ValidationError("Each line and Product may appear only once.")
+        return value
+
+
+class StoreEditLinesSerializer(StoreEditLinesBodySerializer):
+    idempotency_key = serializers.UUIDField()
+
+
 class StoreOrderQuerySerializer(StrictSerializer):
     page = serializers.IntegerField(min_value=1, max_value=10000, default=1)
     page_size = serializers.IntegerField(min_value=1, max_value=50, default=20)

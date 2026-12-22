@@ -646,6 +646,7 @@ def test_recorded_creation_by_status(
             "change_delivery_date",
             "delete",
             "edit_note",
+            "edit_lines",
         ]
 
 

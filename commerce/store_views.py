@@ -53,6 +53,8 @@ from commerce.serializers import (
     StoreCancelSerializer,
     StoreCheckoutSerializer,
     StoreDeliveryDateSerializer,
+    StoreEditLinesBodySerializer,
+    StoreEditLinesSerializer,
     StoreEditNoteSerializer,
     StoreGuestAddressSerializer,
     StoreGuestLookupSerializer,
@@ -68,6 +70,7 @@ from commerce.serializers import (
     StoreReturnRequestSerializer,
     StrictSerializer,
 )
+from commerce.store_lines_edit import edit_store_order_lines, preview_store_order_line_edit
 from commerce.store_orders import (
     VIETNAM,
     StoreOrderError,
@@ -615,6 +618,8 @@ class SelfStoreBuyAgainView(StoreAPIView):
         lines = list(order.lines.order_by("position", "id"))
         version = commerce_contract(request)
         require_order_contract(order, version, lines=lines)
+        # A line removed while preparing was not delivered, so it is not bought again.
+        lines = [line for line in lines if line.quantity]
         products = {
             product.pk: product
             for product in with_public_product_capacity(
@@ -946,12 +951,15 @@ class AdminStoreOrderActionView(StoreAPIView):
         raise NotImplementedError
 
     def post(self, request, order_id):
-        serializer = self.serializer_class(data=request.data)
+        version = commerce_contract(request)
+        serializer = self.serializer_class(
+            data=request.data, context={"commerce_contract": version}
+        )
         serializer.is_valid(raise_exception=True)
         try:
             order = self.run(
                 order_id=order_id,
-                contract_version=commerce_contract(request),
+                contract_version=version,
                 actor=request.user,
                 **serializer.validated_data,
             )
@@ -982,6 +990,49 @@ class AdminStoreOrderPrepareView(AdminStoreOrderActionView):
 
     def run(self, **kwargs):
         return prepare_store_order(**kwargs)
+
+
+class AdminStoreOrderEditLinesView(AdminStoreOrderActionView):
+    serializer_class = StoreEditLinesSerializer
+    action = "edit_lines"
+
+    def run(self, **kwargs):
+        return edit_store_order_lines(**kwargs)
+
+
+class AdminStoreOrderEditLinesPreviewView(StoreAPIView):
+    """The order as saving these lines would leave it, with Products that may use points."""
+
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request, order_id):
+        version = commerce_contract(request)
+        serializer = StoreEditLinesBodySerializer(
+            data=request.data, context={"commerce_contract": version}
+        )
+        serializer.is_valid(raise_exception=True)
+
+        def render(order, eligible):
+            return {
+                "data": order_payload(order, request=request, admin=True),
+                "meta": {"quota_eligible_product_ids": eligible},
+            }
+
+        try:
+            body = preview_store_order_line_edit(
+                order_id=order_id,
+                actor=request.user,
+                contract_version=version,
+                render=render,
+                **serializer.validated_data,
+            )
+        except (StoreOrder.DoesNotExist, StoreOrderError) as error:
+            return store_error(
+                error
+                if isinstance(error, StoreOrderError)
+                else StoreOrderError("store_order_not_found")
+            )
+        return no_store(Response(body))
 
 
 class AdminStoreOrderStartDeliveryView(AdminStoreOrderActionView):
