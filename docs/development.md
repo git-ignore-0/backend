@@ -34,6 +34,21 @@ After editing translations, run the command below and commit both the `.po` and 
 .venv/bin/python scripts/compile_translations.py
 ```
 
+## Test deployment checks on dev
+
+The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. After the latter checks pass, three pytest jobs run on separate runners with independent SQLite databases. Deployment requires all checks, the audit and every pytest group to pass. MySQL-only tests still require a separate MySQL environment.
+
+The [group definitions](../scripts/ci_pytest.py) keep slow migration-heavy files together with their module fixtures. The business job uses normal discovery and excludes exactly the files assigned to the other two jobs. New files run there automatically. When moving a file, update its path in the group definitions. Use JUnit timings to rebalance the groups if one consistently finishes later.
+
+Each job prints the 30 slowest pytest phases taking at least one second and uploads its JUnit XML for seven days when available, including on test failures. A timeout can interrupt XML generation. In that case, inspect the last progress lines in the job log.
+
+With `jq` installed, use the following commands to check collection without executing tests. Replace `migrations-a` with `business` or `migrations-b` to inspect another group.
+
+```bash
+args=$(.venv/bin/python scripts/ci_pytest.py | jq -er '.[] | select(.name == "migrations-a") | .args')
+PYTEST_ADDOPTS="$args" .venv/bin/pytest -W error --collect-only -q
+```
+
 ## Scheduled workers
 
 Store orders never expire, so no worker processes them.
