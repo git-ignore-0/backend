@@ -1,5 +1,8 @@
 import base64
 import hashlib
+import re
+import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import pytest
@@ -859,8 +862,6 @@ def test_forum_requires_email_and_resumes_bound_authorization(
     script_mount,
     mailoutbox,
 ):
-    from allauth.account.models import EmailConfirmationHMAC
-
     settings.FLARUM_LIFECYCLE_URL = "https://forum.example.com/api/nfv/core-lifecycle"
     client.defaults["SCRIPT_NAME"] = script_mount
     if email_state == "missing":
@@ -899,12 +900,19 @@ def test_forum_requires_email_and_resumes_bound_authorization(
     address = active_user.emailaddress_set.get()
     assert address.primary and not address.verified
     assert len(mailoutbox) == 1 and mailoutbox[0].to == [active_user.email]
-    confirmation = script_mount + f"/accounts/confirm-email/{EmailConfirmationHMAC(address).key}/"
-    assert confirmation in mailoutbox[0].body
-    assert client.get(confirmation.removeprefix(script_mount)).status_code == 200
-    address.refresh_from_db()
-    assert not address.verified
-    response = client.post(confirmation.removeprefix(script_mount))
+    # Simulate opening the link two seconds after delivery without sleeping.
+    with patch("django.core.signing.time") as clock:
+        clock.time.return_value = time.time() + 2
+        link = re.search(
+            rf"https?://[^/\s]+{re.escape(script_mount)}(/accounts/confirm-email/[^/\s]+/)(?=\s|$)",
+            mailoutbox[0].body,
+        )
+        assert link is not None
+        confirmation = link.group(1)
+        assert client.get(confirmation).status_code == 200
+        address.refresh_from_db()
+        assert not address.verified
+        response = client.post(confirmation)
     assert response.status_code == 302
     parsed = urlsplit(response.url)
     assert parsed.path == script_mount + "/oauth/authorize"
