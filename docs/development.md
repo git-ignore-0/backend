@@ -100,13 +100,13 @@ After editing translations, run the command below and commit both the `.po` and 
 
 ## Test deployment checks on dev
 
-The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. Django checks and each of the six pytest jobs use separate MySQL 8.0.46 services on dynamically assigned ports. Only pytest jobs grant the CI user access to create and drop `test_nfv_ci`. These credentials belong only to disposable CI services. Deployment requires all checks, the audit and every pytest shard to pass, followed by verification of the combined test results.
+The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. Django checks and each of the eight pytest jobs use separate MySQL 8.0.46 services on dynamically assigned ports. Only pytest jobs grant the CI user access to create and drop `test_nfv_ci`. These credentials belong only to disposable CI services. Deployment requires all checks, the audit and every pytest shard to pass, followed by verification of the combined test results.
 
 Local development defaults to SQLite. The workflow requires an authenticated `SELECT 1` on the CI database before running jobs that use MySQL. Both MySQL collection and execution load the [MySQL pytest plugin](../scripts/ci_mysql.py). It checks the engine, host, port, user and resolved test database name before database setup and checks the migrated test schema before test bodies run. It requires Connector/Python 9.7.0, InnoDB, utf8mb4 with utf8mb4_0900_ai_ci, READ COMMITTED, STRICT_TRANS_TABLES, autocommit and row locking with NOWAIT. Review the image digest and plugin expectations together when upgrading.
 
 CI accepts only the three SQLite-specific skips for the schema race, shipping write contention and collation simulation. These skips happen before fixture setup. The plugin checks the phase, node ID and reason. Any other skip during collection or execution fails the job. Inspect the skip summary and JUnit report before changing the exceptions.
 
-The [planner](../scripts/ci_pytest.py) discovers the full suite and assigns whole files to the lightest shard, longest estimated runtime first. Change `--shards 6` in the planning step to adjust the matrix size. Each runner starts pytest once. The CI commands discard inherited `PYTEST_ADDOPTS` so local filters cannot hide tests. The planner reserves enough files using the default database for every shard and fails if there are too few. When upgrading pytest-django, verify that its internal `_get_databases_for_test` helper still matches database setup. Before the matrix starts, CI collects each shard separately and checks that every discovered node ID occurs exactly once.
+The [planner](../scripts/ci_pytest.py) discovers the full suite and assigns whole files to the lightest shard, longest estimated runtime first. Change `--shards 8` in the planning step to adjust the matrix size. Each runner starts pytest once. The CI commands discard inherited `PYTEST_ADDOPTS` so local filters cannot hide tests. The planner reserves enough files using the default database for every shard and fails if there are too few. When upgrading pytest-django, verify that its internal `_get_databases_for_test` helper still matches database setup. Before the matrix starts, CI collects each shard separately and checks that every discovered node ID occurs exactly once.
 
 The planner reads `pytest-timings/timings.json` from the latest successful dev workflow. Missing or invalid weights fall back to the [seed](../.github/pytest-times-69.json) from [CI #69](https://github.com/git-ignore-0/backend/actions/runs/51228180343). The seed sums JUnit seconds per file across three jobs, subtracting initial setup of 69.56, 64.93 and 52.02 seconds respectively for migrations-a, migrations-b and business. New files use their test count times the median seconds per test across known files, or just the count when no timings exist.
 
@@ -118,7 +118,7 @@ To preview the matrix locally on SQLite without executing tests, run the followi
 
 ```bash
 plan=$(mktemp)
-DB_ENGINE=sqlite .venv/bin/python -m scripts.ci_pytest plan --shards 6 --output "$plan"
+DB_ENGINE=sqlite .venv/bin/python -m scripts.ci_pytest plan --shards 8 --output "$plan"
 jq -r '.[0][] | split("::")[0]' "$plan" | sort -u
 ```
 

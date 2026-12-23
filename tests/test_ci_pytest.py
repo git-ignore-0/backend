@@ -130,17 +130,18 @@ def test_verify_rejects_splitting_a_file_across_shards(tmp_path):
         verify([[A], [C]], tmp_path)
 
 
-def test_reserve_database_files_even_when_non_database_file_dominates():
-    database = {f"tests/db{i}.py" for i in range(7)}
+@pytest.mark.parametrize("shards", [6, 8])
+def test_reserve_database_files_even_when_non_database_file_dominates(shards):
+    database = {f"tests/db{i}.py" for i in range(shards + 1)}
     nodes = [A, C, *(f"{path}::test_db" for path in sorted(database))]
     weights = dict.fromkeys(database, 1)
     weights["tests/a.py"] = 900
-    plan = build_plan(nodes, weights, 6, database)
-    assert len(plan) == 6
+    plan = build_plan(nodes, weights, shards, database)
+    assert len(plan) == shards
     assert all(database.intersection(paths(shard)) for shard in plan)
     check_nodes(nodes, [node for shard in plan for node in shard])
     with pytest.raises(ValueError, match="database"):
-        build_plan(nodes, weights, 6, set(sorted(database)[:5]))
+        build_plan(nodes, weights, shards, set(sorted(database)[: shards - 1]))
 
 
 @pytest.mark.parametrize("bad", [None, {}, [A], [[A], []], [[1]], [[A], [A]], [[A], [C]]])

@@ -166,7 +166,7 @@ def main():
     discover.add_argument("output", type=Path)
     discover.add_argument("files", nargs="*")
     planner = commands.add_parser("plan")
-    planner.add_argument("--shards", type=int, default=6)
+    planner.add_argument("--shards", type=int, default=8)
     planner.add_argument("--history", type=Path)
     planner.add_argument("--output", type=Path)
     runner = commands.add_parser("run")
