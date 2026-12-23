@@ -438,15 +438,34 @@ def test_query_growth_is_bounded_and_records_sql(
     )
     assert len(larger) <= len(small) + 2
     assert len(larger) < 25
+    assert_summary_sql(kind, larger, connection.ops.quote_name)
+
+
+def assert_summary_sql(kind, queries, quote):
     if kind == "ordinary":
-        assert not any('"package_name_snapshot"' in sql for sql in larger)
+        assert not any(quote("package_name_snapshot") in sql for sql in queries)
     if kind == "detail":
+        referral = quote(Referral._meta.db_table)
         assert not any(
-            'JOIN "identity_user"' in sql
-            and '"referrals_referral"' in sql
-            and 'WHERE "referrals_referral"."referrer_id"' in sql
-            for sql in larger
+            f"JOIN {quote(User._meta.db_table)}" in sql
+            and f"WHERE {referral}.{quote('referrer_id')}" in sql
+            for sql in queries
         )
+
+
+@pytest.mark.parametrize("delimiter", ['"', "`"])
+def test_summary_query_checks_reject_unwanted_sql(delimiter):
+    def quote(name):
+        return f"{delimiter}{name}{delimiter}"
+
+    with pytest.raises(AssertionError):
+        assert_summary_sql("ordinary", [f"SELECT {quote('package_name_snapshot')}"], quote)
+    sql = (
+        f"SELECT * FROM {quote('referrals_referral')} JOIN {quote('identity_user')} "
+        f"ON ... WHERE {quote('referrals_referral')}.{quote('referrer_id')} = 1"
+    )
+    with pytest.raises(AssertionError):
+        assert_summary_sql("detail", [sql], quote)
 
 
 @pytest.mark.parametrize("extension", [0, 5])

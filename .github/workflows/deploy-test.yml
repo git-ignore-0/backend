@@ -17,6 +17,20 @@ jobs:
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    services: &mysql
+      mysql:
+        image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ROOT_HOST: localhost
+          MYSQL_ROOT_PASSWORD: nfv_ci_admin
+          MYSQL_DATABASE: nfv_ci
+          MYSQL_USER: nfv_ci
+          MYSQL_PASSWORD: nfv_ci_test
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="MYSQL_PWD=$MYSQL_PASSWORD mysql -h 127.0.0.1 -u $MYSQL_USER -D $MYSQL_DATABASE -e 'SELECT 1'"
+          --health-interval=5s --health-timeout=5s --health-retries=24
     outputs:
       groups: ${{ steps.plan.outputs.groups }}
     steps:
@@ -44,6 +58,17 @@ jobs:
         run: .venv/bin/ruff format --check .
       - name: Lint
         run: .venv/bin/ruff check .
+      - &database
+        name: Configure isolated Django database
+        run: |
+          {
+            echo "DB_ENGINE=mysql"
+            echo "DB_HOST=127.0.0.1"
+            echo "DB_PORT=${{ job.services.mysql.ports['3306'] }}"
+            echo "DB_NAME=nfv_ci"
+            echo "DB_USER=nfv_ci"
+            echo "DB_PASSWORD=nfv_ci_test"
+          } >> "$GITHUB_ENV"
       - name: Check for missing migrations
         run: .venv/bin/python manage.py makemigrations --check
       - name: Run Django system checks
@@ -58,6 +83,7 @@ jobs:
       - name: Plan pytest groups
         id: plan
         run: |
+          .venv/bin/python scripts/ci_pytest.py --verify-collection
           groups=$(.venv/bin/python scripts/ci_pytest.py)
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
@@ -94,6 +120,7 @@ jobs:
     needs: checks
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    services: *mysql
     strategy:
       fail-fast: false
       matrix:
@@ -102,13 +129,20 @@ jobs:
       - *checkout
       - *python
       - *install
+      - *database
+      - name: Allow Django to create and drop its test schema
+        run: |
+          docker exec -i "${{ job.services.mysql.id }}" sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot' <<'SQL'
+          GRANT ALL ON `test\_nfv\_ci`.* TO 'nfv_ci'@'%';
+          SQL
       - name: Run pytest (${{ matrix.name }})
         id: pytest
         timeout-minutes: 40
         env:
           PYTEST_ADDOPTS: ${{ matrix.args }}
         run: >-
-          .venv/bin/pytest -W error --durations=30 --durations-min=1
+          .venv/bin/python -m pytest -p scripts.ci_mysql -W error -v -rs
+          -o faulthandler_timeout=120 --durations=30 --durations-min=1
           --junitxml="$RUNNER_TEMP/pytest.xml"
       - name: Save JUnit report
         if: always() && steps.pytest.outcome != 'skipped'

@@ -100,13 +100,17 @@ After editing translations, run the command below and commit both the `.po` and 
 
 ## Test deployment checks on dev
 
-The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. After the latter checks pass, three pytest jobs run on separate runners with independent SQLite databases. Deployment requires all checks, the audit and every pytest group to pass. MySQL-only tests still require a separate MySQL environment.
+The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. Django checks and each of the three pytest jobs use separate MySQL 8.0.46 services on dynamically assigned ports. Only pytest jobs grant the CI user access to create and drop `test_nfv_ci`. These credentials belong only to disposable CI services. Deployment requires all checks, the audit and every pytest group to pass.
+
+Local development defaults to SQLite. The workflow requires an authenticated `SELECT 1` on the CI database before running jobs that use MySQL. Only the pytest matrix loads the [MySQL pytest plugin](../scripts/ci_mysql.py). It checks the engine, host, port, user and resolved test database name before database setup and checks the migrated test schema before test bodies run. It requires Connector/Python 9.7.0, InnoDB, utf8mb4 with utf8mb4_0900_ai_ci, READ COMMITTED, STRICT_TRANS_TABLES, autocommit and row locking with NOWAIT. Review the image digest and plugin expectations together when upgrading.
+
+CI accepts only the three SQLite-specific skips for the schema race, shipping write contention and collation simulation. These skips happen before fixture setup. The plugin checks the phase, node ID and reason. Any other skip during collection or execution fails the job. Inspect the skip summary and JUnit report before changing the exceptions.
 
 The [group definitions](../scripts/ci_pytest.py) keep slow migration-heavy files together with their module fixtures. The business job uses normal discovery and excludes exactly the files assigned to the other two jobs. New files run there automatically. When moving a file, update its path in the group definitions. Use JUnit timings to rebalance the groups if one consistently finishes later.
 
-Each job prints the 30 slowest pytest phases taking at least one second and uploads its JUnit XML for seven days when available, including on test failures. A timeout can interrupt XML generation. In that case, inspect the last progress lines in the job log.
+Each pytest job logs test IDs and reports setup, call and teardown phases taking at least five seconds as they finish. If a test takes over 120 seconds including fixtures, pytest dumps thread stacks without stopping the run. Look for migration executor calls in the stack and check the last test ID if the 40-minute step timeout interrupts JUnit generation. Each job also summarizes the 30 slowest phases taking at least one second and uploads its JUnit XML for seven days when available, including on test failures.
 
-After changing discovery or the group definitions, compare the full collection to all three jobs in the same environment. This checks for missing, extra and duplicate node IDs without executing tests.
+Before starting the matrix, CI compares the full MySQL collection with the three groups. To check the same grouping locally on SQLite, run the following command. This checks for missing, extra and duplicate node IDs without executing tests.
 
 ```bash
 DB_ENGINE=sqlite .venv/bin/python scripts/ci_pytest.py --verify-collection

@@ -507,6 +507,8 @@ def test_bulk_blocks_store_and_csa_supply_shortfalls(
 
 
 def test_removal_loads_sources_in_bulk_and_batches_writes(farm_admin_api):
+    source_update = f"UPDATE {connection.ops.quote_name(FarmProduct._meta.db_table)} "
+    audit_insert = f"INSERT INTO {connection.ops.quote_name(ContentAuditLog._meta.db_table)} "
     counts = []
     for count in (1, FARM_BULK_MAX_ITEMS):
         farm = make_farm(f"Farm {count}")
@@ -520,11 +522,8 @@ def test_removal_loads_sources_in_bulk_and_batches_writes(farm_admin_api):
         counts.append(
             (
                 len(queries),
-                sum(query["sql"].startswith('UPDATE "farms_farmproduct"') for query in queries),
-                sum(
-                    query["sql"].startswith('INSERT INTO "content_contentauditlog"')
-                    for query in queries
-                ),
+                sum(query["sql"].startswith(source_update) for query in queries),
+                sum(query["sql"].startswith(audit_insert) for query in queries),
             )
         )
     print(f"Bulk remove 1 and 50 items, total queries / source writes / audit writes: {counts}")
