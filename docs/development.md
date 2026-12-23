@@ -100,30 +100,29 @@ After editing translations, run the command below and commit both the `.po` and 
 
 ## Test deployment checks on dev
 
-The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. Django checks and each of the three pytest jobs use separate MySQL 8.0.46 services on dynamically assigned ports. Only pytest jobs grant the CI user access to create and drop `test_nfv_ci`. These credentials belong only to disposable CI services. Deployment requires all checks, the audit and every pytest group to pass.
+The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. Django checks and each of the six pytest jobs use separate MySQL 8.0.46 services on dynamically assigned ports. Only pytest jobs grant the CI user access to create and drop `test_nfv_ci`. These credentials belong only to disposable CI services. Deployment requires all checks, the audit and every pytest shard to pass, followed by verification of the combined test results.
 
-Local development defaults to SQLite. The workflow requires an authenticated `SELECT 1` on the CI database before running jobs that use MySQL. Only the pytest matrix loads the [MySQL pytest plugin](../scripts/ci_mysql.py). It checks the engine, host, port, user and resolved test database name before database setup and checks the migrated test schema before test bodies run. It requires Connector/Python 9.7.0, InnoDB, utf8mb4 with utf8mb4_0900_ai_ci, READ COMMITTED, STRICT_TRANS_TABLES, autocommit and row locking with NOWAIT. Review the image digest and plugin expectations together when upgrading.
+Local development defaults to SQLite. The workflow requires an authenticated `SELECT 1` on the CI database before running jobs that use MySQL. Both MySQL collection and execution load the [MySQL pytest plugin](../scripts/ci_mysql.py). It checks the engine, host, port, user and resolved test database name before database setup and checks the migrated test schema before test bodies run. It requires Connector/Python 9.7.0, InnoDB, utf8mb4 with utf8mb4_0900_ai_ci, READ COMMITTED, STRICT_TRANS_TABLES, autocommit and row locking with NOWAIT. Review the image digest and plugin expectations together when upgrading.
 
 CI accepts only the three SQLite-specific skips for the schema race, shipping write contention and collation simulation. These skips happen before fixture setup. The plugin checks the phase, node ID and reason. Any other skip during collection or execution fails the job. Inspect the skip summary and JUnit report before changing the exceptions.
 
-The [group definitions](../scripts/ci_pytest.py) keep slow migration-heavy files together with their module fixtures. The business job uses normal discovery and excludes exactly the files assigned to the other two jobs. New files run there automatically. When moving a file, update its path in the group definitions. Use JUnit timings to rebalance the groups if one consistently finishes later.
+The [planner](../scripts/ci_pytest.py) discovers the full suite and assigns whole files to the lightest shard, longest estimated runtime first. Change `--shards 6` in the planning step to adjust the matrix size. Each runner starts pytest once. The CI commands discard inherited `PYTEST_ADDOPTS` so local filters cannot hide tests. The planner reserves enough files using the default database for every shard and fails if there are too few. When upgrading pytest-django, verify that its internal `_get_databases_for_test` helper still matches database setup. Before the matrix starts, CI collects each shard separately and checks that every discovered node ID occurs exactly once.
+
+The planner reads `pytest-timings/timings.json` from the latest successful dev workflow. Missing or invalid weights fall back to the [seed](../.github/pytest-times-69.json) from [CI #69](https://github.com/git-ignore-0/backend/actions/runs/51228180343). The seed sums JUnit seconds per file across three jobs, subtracting initial setup of 69.56, 64.93 and 52.02 seconds respectively for migrations-a, migrations-b and business. New files use their test count times the median seconds per test across known files, or just the count when no timings exist.
+
+The [report plugin](../scripts/ci_reports.py) checks collection again and records executed node IDs, including allowed setup skips. It sums setup, call and teardown time per file, excluding creation of the Django test database. The verify job compares each shard's `results.json` with `pytest-plan/plan.json` and rejects malformed data, missing, extra or duplicate results before deployment. Each report must list node IDs and one positive duration in seconds per assigned file, capped at 86,400 seconds. Plans and shard reports expire after seven days. Merged timings expire after 30 days.
 
 Each pytest job logs test IDs and reports setup, call and teardown phases taking at least five seconds as they finish. If a test takes over 120 seconds including fixtures, pytest dumps thread stacks without stopping the run. Look for migration executor calls in the stack and check the last test ID if the 40-minute step timeout interrupts JUnit generation. Each job also summarizes the 30 slowest phases taking at least one second and uploads its JUnit XML for seven days when available, including on test failures.
 
-Before starting the matrix, CI compares the full MySQL collection with the three groups. To check the same grouping locally on SQLite, run the following command. This checks for missing, extra and duplicate node IDs without executing tests.
+To preview the matrix locally on SQLite without executing tests, run the following commands. The second command lists the files for shard zero. To replay recent weights, add `--history /path/to/timings.json` to the plan command.
 
 ```bash
-DB_ENGINE=sqlite .venv/bin/python scripts/ci_pytest.py --verify-collection
+plan=$(mktemp)
+DB_ENGINE=sqlite .venv/bin/python -m scripts.ci_pytest plan --shards 6 --output "$plan"
+jq -r '.[0][] | split("::")[0]' "$plan" | sort -u
 ```
 
 Collection includes skipped tests. Only an isolated MySQL run can verify row locks and races. Never supply hosting credentials or a shared database for tests. Preserve real migrations, transaction boundaries and the configured password hasher. The `active_user` fixture reuses only the encoded test password per session and creates a new account, activation event, audit record and verified email per test.
-
-With `jq` installed, use the following commands to check collection without executing tests. Replace `migrations-a` with `business` or `migrations-b` to inspect another group.
-
-```bash
-args=$(.venv/bin/python scripts/ci_pytest.py | jq -er '.[] | select(.name == "migrations-a") | .args')
-PYTEST_ADDOPTS="$args" .venv/bin/pytest -W error --collect-only -q
-```
 
 ## Scheduled workers
 
