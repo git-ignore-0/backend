@@ -65,6 +65,12 @@ def link_operation(farm, actor, product_ids, *, key=None, removed=None):
     )
 
 
+def link_receipts():
+    return AdminCreationReceipt.objects.filter(
+        action=AdminCreationReceipt.Action.FARM_PRODUCT_LINKS
+    )
+
+
 def assert_links(farm, product_ids, *, restored=None):
     sources = FarmProduct.objects.filter(farm=farm)
     restored_id = restored.product_id if restored is not None else None
@@ -128,7 +134,7 @@ def test_concurrent_link_intents_commit_only_one_complete_set(
             losing.result()
         assert error.value.context["product_id"] == str(shared)
     assert_links(farm, winner_ids, restored=removed)
-    assert AdminCreationReceipt.objects.get().pk == receipt.pk
+    assert link_receipts().get().pk == receipt.pk
 
 
 def test_same_key_disjoint_links_compete_at_receipt_insert(active_user):
@@ -148,7 +154,7 @@ def test_same_key_disjoint_links_compete_at_receipt_insert(active_user):
         committed.append(product.pk)
     assert len(committed) == 1
     assert_links(farm, committed)
-    receipt = AdminCreationReceipt.objects.get()
+    receipt = link_receipts().get()
     assert (receipt.resource_id, receipt.created_count) == (farm.pk, 1)
 
 
@@ -189,7 +195,7 @@ def test_bulk_linking_serializes_with_farm_writers(
             linking.result()
         assert not Farm.objects.filter(pk=farm.pk).exists()
         assert_links(farm, [])
-        assert not AdminCreationReceipt.objects.exists()
+        assert not link_receipts().exists()
         return
     else:
         assert writing.result().is_active is False
@@ -198,7 +204,7 @@ def test_bulk_linking_serializes_with_farm_writers(
     assert farm.is_active is link_first
     assert farm.version == (1 if link_first else 2)
     assert_links(farm, product_ids, restored=removed)
-    assert AdminCreationReceipt.objects.get().created_count == 2
+    assert link_receipts().get().created_count == 2
 
 
 @pytest.mark.parametrize("link_first", [True, False], ids=["link-first", "status-first"])
@@ -225,7 +231,7 @@ def test_bulk_linking_rechecks_product_status_and_rolls_back(
     if link_first:
         assert linking.result()[1] is True
         assert_links(farm, product_ids, restored=removed)
-        assert AdminCreationReceipt.objects.get().created_count == 2
+        assert link_receipts().get().created_count == 2
     else:
         with pytest.raises(services.FarmConflict, match="^product_inactive$") as error:
             linking.result()
@@ -236,7 +242,7 @@ def test_bulk_linking_rechecks_product_status_and_rolls_back(
             context.update(source_id=str(removed.pk), version=2)
         assert error.value.context == context
         assert not FarmProduct.objects.filter(farm=farm, product=eligible).exists()
-        assert not AdminCreationReceipt.objects.exists()
+        assert not link_receipts().exists()
 
 
 @pytest.mark.parametrize("link_first", [True, False], ids=["link-first", "supply-first"])
@@ -301,8 +307,8 @@ def test_concurrent_readd_with_the_same_key_replays_once(active_user):
     receipt, created = restoring.result()
     replay, duplicate_created = replaying.result()
     assert (created, duplicate_created) == (True, False)
-    assert receipt.pk == replay.pk == AdminCreationReceipt.objects.get().pk
-    assert receipt.resource_id == source.pk
+    assert receipt.pk == replay.pk == link_receipts().get().pk
+    assert (receipt.resource_id, receipt.created_count) == (source.farm_id, 1)
     assert_source_state(source, removed=False, version=3, generation=2)
     assert source_events(source, "readd") == 1
     assert not source.stock_batches.exists()
@@ -350,7 +356,7 @@ def test_readd_serializes_with_stale_source_operations(
         assert (receipt.resource_id, receipt.created_count) == (source.farm_id, 2)
         assert_links(source.farm, [new.pk, source.product_id], restored=source)
     else:
-        assert receipt.resource_id == source.pk
+        assert (receipt.resource_id, receipt.created_count) == (source.farm_id, 1)
     if readd_first:
         code = (
             "farm_product_generation_changed"
@@ -364,7 +370,7 @@ def test_readd_serializes_with_stale_source_operations(
     assert_source_state(source, removed=False, version=3, generation=2)
     assert source_events(source, "readd") == 1
     assert source_events(source, "remove") == 1
-    assert AdminCreationReceipt.objects.get().pk == receipt.pk
+    assert link_receipts().get().pk == receipt.pk
     assert not source.stock_batches.exists()
     if operation == "farmer-approval":
         entry.refresh_from_db()
@@ -388,7 +394,7 @@ def test_mixed_and_single_readd_do_not_both_change_the_same_generation(active_us
     with pytest.raises(services.FarmConflict, match="^farm_product_version_conflict$"):
         losing.result()
     assert_links(farm, [new.pk, product.pk] if mixed_first else [product.pk], restored=source)
-    assert AdminCreationReceipt.objects.get().pk == receipt.pk
+    assert link_receipts().get().pk == receipt.pk
 
 
 @pytest.mark.parametrize("link_first", [True, False], ids=["link-first", "checkout-first"])

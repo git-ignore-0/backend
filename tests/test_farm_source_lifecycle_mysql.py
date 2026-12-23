@@ -22,7 +22,7 @@ from farms import services as lifecycle
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships import csa_rounds
 from memberships.models import CSAQuotaHold, CSASelection, CSASelectionLine, CSAStockHold
-from tests.farm_source_helpers import readd_source, remove_source
+from tests.farm_source_helpers import grant_store_approval, readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_product_lifecycle_locking import (
@@ -113,6 +113,7 @@ def test_remove_and_store_checkout_share_product_lock(
 def test_remove_and_approval_protect_assigned_then_allocated_source(
     store_product, active_user, checkout_operation, remove_first
 ):
+    grant_store_approval(active_user)
     order, _, created = checkout_operation()
     assert created
     line = order.lines.get()
@@ -228,13 +229,17 @@ def test_remove_serializes_with_an_ordinary_batch_write(
         assert (created.quantity_units, created.supply_generation) == (6, 1)
         assert source.stock_batches.count() == 2
     else:
-        assert removing.result().pk == source.pk
+        if operation == "edit":
+            with pytest.raises(lifecycle.FarmConflict, match="^farm_product_version_conflict$"):
+                removing.result()
+        else:
+            assert removing.result().pk == source.pk
         assert writing.result().pk == original.pk
         assert original.version == 2
         assert original.quantity_units == (9 if operation == "edit" else 10)
         assert (original.cancelled_at is not None) is (operation == "cancel")
         assert source.stock_batches.count() == 1
-    removed = remove_first or operation != "create"
+    removed = remove_first or operation == "cancel"
     assert_source_state(source, removed=removed, version=2)
     assert source_events(source, "remove") == int(removed)
 
@@ -266,7 +271,7 @@ def test_concurrent_source_intents_apply_once(store_product, active_user, operat
     else:
         receipt, created = result
         assert created is True
-        assert receipt.resource_id == source.pk
+        assert (receipt.resource_id, receipt.created_count) == (source.farm_id, 1)
         assert_source_state(source, removed=False, version=3, generation=2)
         assert source.stock_batches.get().pk == original.pk
         assert active_product_stock_totals([store_product.pk]).get(store_product.pk, 0) == 0
@@ -298,10 +303,10 @@ def test_readd_rechecks_product_status_after_waiting_for_lock(
     if readd_first:
         receipt, created = readding.result()
         assert created is True
-        assert receipt.resource_id == source.pk
+        assert (receipt.resource_id, receipt.created_count) == (source.farm_id, 1)
         assert source.stock_batches.get().supply_generation == 1
     else:
-        with pytest.raises(lifecycle.FarmConflict, match="^product_not_selling$"):
+        with pytest.raises(lifecycle.FarmConflict, match="^product_inactive$"):
             readding.result()
         assert source.stock_batches.count() == 1
     assert_source_state(

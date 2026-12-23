@@ -1,7 +1,7 @@
 from contextlib import contextmanager
 
 import pytest
-from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db import DatabaseError, DataError, IntegrityError, connection, transaction
 
 
 @contextmanager
@@ -16,4 +16,23 @@ def rejected_by_check(rows, constraint):
         assert type(caught.value) is DatabaseError
         assert caught.value.args[0] == 3819
         assert caught.value.args[2] == "HY000"
+    assert list(rows.values()) == before
+
+
+@contextmanager
+def rejected_negative_value(rows, column):
+    before = list(rows.values())
+    # MySQL rejects negative values in unsigned columns before evaluating CHECKs.
+    mysql = connection.vendor == "mysql"
+    expected = DataError if mysql else IntegrityError
+    message = (
+        f"Out of range value for column '{column}'"
+        if mysql
+        else f"CHECK constraint failed: {column}"
+    )
+    with pytest.raises(expected, match=message) as caught, transaction.atomic():
+        yield
+    if mysql:
+        assert caught.value.args[0] == 1264
+        assert caught.value.args[2] == "22003"
     assert list(rows.values()) == before

@@ -13,6 +13,7 @@ from commerce.store_orders import (
     active_product_stock_totals,
     cancel_store_order,
     deliver_store_order,
+    start_store_delivery,
 )
 from farms import services as lifecycle
 from farms.models import Farm, FarmProduct
@@ -35,6 +36,7 @@ from tests.test_store_orders import approve_review_order
 from tests.test_store_orders import payment_settings as payment_settings
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
+from tests.test_store_workflow import record_payment
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -163,6 +165,11 @@ def test_remove_and_delivery_use_only_committed_terminal_state(
 ):
     allocation = approved_order.lines.get().stock_allocations.get()
     source = allocation.batch.farm_product
+    # Prepayment makes delivery the terminal transition that releases the source.
+    record_payment(approved_order, active_user)
+    start_store_delivery(
+        order_id=approved_order.pk, actor=active_user, idempotency_key=uuid.uuid4()
+    )
     paused, completed = Event(), Event()
 
     def remove():
@@ -206,7 +213,7 @@ def test_remove_and_delivery_use_only_committed_terminal_state(
     with ThreadPoolExecutor(max_workers=2) as pool:
         removing = pool.submit(run, remove, first=remove_first)
         delivering = pool.submit(run, deliver, first=not remove_first)
-        assert delivering.result(timeout=25).status == StoreOrderStatus.DELIVERED
+        assert delivering.result(timeout=25).status == StoreOrderStatus.COMPLETED
         if remove_first:
             assert removing.result(timeout=25).pk == source.pk
         else:

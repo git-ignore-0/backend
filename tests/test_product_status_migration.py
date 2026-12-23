@@ -1,11 +1,12 @@
 from datetime import date
 
 import pytest
-from django.db import IntegrityError, connection, transaction
+from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 from commerce.models import Category, Product
 from farms.models import LegacyFarmWeeklySupply
+from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 
@@ -123,8 +124,14 @@ def test_product_rejects_invalid_status_or_drift_between_status_and_legacy_flags
         is_active=flags[0],
         is_published=flags[1],
     )
-    with pytest.raises(IntegrityError), transaction.atomic():
-        Product.objects.filter(pk=product.pk).update(**drift)
+    constraint = (
+        "commerce_product_status_(valid|legacy_flags_match)"
+        if "status" in drift
+        else "commerce_product_status_legacy_flags_match"
+    )
+    rows = Product.objects.filter(pk=product.pk)
+    with rejected_by_check(rows, constraint):
+        rows.update(**drift)
     product.refresh_from_db()
     assert (product.status, product.is_active, product.is_published) == (status, *flags)
 

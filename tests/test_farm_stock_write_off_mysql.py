@@ -10,6 +10,7 @@ from farms import write_offs
 from farms.models import FarmProductStockBatch
 from farms.services import FarmConflict
 from farms.stock import batch_net_sold, batch_remaining_units
+from tests.farm_source_helpers import grant_store_approval
 from tests.test_product_lifecycle_locking import isolate_side_effects as isolate_side_effects
 from tests.test_product_lifecycle_locking import run_in_lock_order
 from tests.test_single_farm_mysql import approve, checkout
@@ -37,6 +38,7 @@ def test_write_off_cannot_take_stock_of_an_order_being_approved(
 ):
     source = store_product.farm_offers.get()
     batch = source.stock_batches.get()
+    grant_store_approval(active_user)
     order = checkout(store_product, quantity=4, expected=10)
     # 10 units, 4 held for the order: writing off 7 would leave the order short.
     write_off = partial(
@@ -77,6 +79,7 @@ def test_write_off_and_approval_of_what_is_left_both_succeed(
 ):
     source = store_product.farm_offers.get()
     batch = source.stock_batches.get()
+    grant_store_approval(active_user)
     order = checkout(store_product, quantity=4, expected=10)
     write_off = partial(
         write_offs.create_stock_write_off,

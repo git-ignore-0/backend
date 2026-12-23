@@ -23,6 +23,7 @@ from content.models import (
 )
 from content.serializers import TrackerFarmUpdateSerializer, TrackerFarmWriteSerializer
 from referrals.models import Reward
+from tests.db_assertions import rejected_negative_value
 
 
 def farm_payload(**overrides):
@@ -108,12 +109,10 @@ def test_tracker_farm_model_defaults_and_database_constraints():
     assert farm.created_at is not None
     assert farm.updated_at is not None
 
-    with pytest.raises(IntegrityError), transaction.atomic():
-        TrackerFarm.objects.filter(pk=farm.pk).update(signup_count=-1)
-    with pytest.raises(IntegrityError), transaction.atomic():
-        TrackerFarm.objects.filter(pk=farm.pk).update(one_month_signup_count=-1)
-    with pytest.raises(IntegrityError), transaction.atomic():
-        TrackerFarm.objects.filter(pk=farm.pk).update(sort_order=-1)
+    farms = TrackerFarm.objects.filter(pk=farm.pk)
+    for column in ("signup_count", "one_month_signup_count", "sort_order"):
+        with rejected_negative_value(farms, column):
+            farms.update(**{column: -1})
 
 
 @pytest.mark.django_db
@@ -127,7 +126,7 @@ def test_tracker_farm_photo_database_constraints():
         TrackerFarmPhoto.objects.create(farm=farm, image=second, sort_order=0)
     with pytest.raises(IntegrityError), transaction.atomic():
         TrackerFarmPhoto.objects.create(farm=farm, image=first, sort_order=1)
-    with pytest.raises(IntegrityError), transaction.atomic():
+    with rejected_negative_value(TrackerFarmPhoto.objects.filter(farm=farm), "sort_order"):
         TrackerFarmPhoto.objects.create(farm=farm, image=second, sort_order=-1)
 
 

@@ -77,10 +77,10 @@ def assert_native_cancellation(selection, usage):
     assert usage.reversal.reason == "No harvest"
     assert selection.order.actions.filter(action="cancel").count() == 1
     assert list(
-        StoreStockMovement.objects.filter(line__order=selection.order).values_list(
-            "kind", "quantity"
-        )
-    ) == [("sale", 2), ("restock", 2)]
+        StoreStockMovement.objects.filter(line__order=selection.order)
+        .order_by("kind")
+        .values_list("kind", "quantity")
+    ) == [("restock", 2), ("sale", 2)]
     quota = MembershipCycleQuota.objects.get(cycle__membership=selection.membership)
     assert quota.remaining_units == 4
 

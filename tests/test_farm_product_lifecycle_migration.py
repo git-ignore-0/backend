@@ -2,13 +2,14 @@ from datetime import UTC, date, timedelta
 from uuid import uuid4
 
 import pytest
-from django.db import IntegrityError, connection, transaction
+from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 
 from commerce.models import StoreStockAllocation, StoreStockMovement
 from content.models import ContentAuditLog
 from farms.models import FarmProduct, FarmProductStockBatch
+from tests.db_assertions import rejected_by_check
 from tests.farm_source_helpers import readd_source, remove_source
 from tests.historical_csa_helpers import (
     legacy_cancel_order,
@@ -230,19 +231,26 @@ def test_lifecycle_cutover_and_reapply_preserve_archive_ledger_and_classificatio
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("values", [{"supply_generation": 0}, {"version": 0}, {"is_active": False}])
-def test_farm_product_rejects_invalid_lifecycle_state(store_product, values):
+@pytest.mark.parametrize(
+    ("values", "constraint"),
+    [
+        ({"supply_generation": 0}, "farms_product_generation_positive"),
+        ({"version": 0}, "farms_product_version_positive"),
+        ({"is_active": False}, "farms_product_lifecycle_state"),
+    ],
+)
+def test_farm_product_rejects_invalid_lifecycle_state(store_product, values, constraint):
     source = store_product.farm_offers.get()
-    with pytest.raises(IntegrityError), transaction.atomic():
-        FarmProduct.objects.filter(pk=source.pk).update(**values)
+    rows = FarmProduct.objects.filter(pk=source.pk)
+    with rejected_by_check(rows, constraint):
+        rows.update(**values)
 
 
 @pytest.mark.django_db
 def test_stock_batch_rejects_zero_supply_generation(store_product):
-    with pytest.raises(IntegrityError), transaction.atomic():
-        FarmProductStockBatch.objects.filter(farm_product__product=store_product).update(
-            supply_generation=0
-        )
+    batches = FarmProductStockBatch.objects.filter(farm_product__product=store_product)
+    with rejected_by_check(batches, "farms_batch_generation_positive"):
+        batches.update(supply_generation=0)
 
 
 @pytest.mark.django_db(transaction=True)

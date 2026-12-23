@@ -37,7 +37,7 @@ py-serializable==2.1.0
 pycparser==3.12
 pygments==2.21.0
 pyparsing==3.3.3
-pypdf==6.21.4
+pypdf==7.4.2
 pytest==9.1.1
 pytest-cov==6.3.0
 pytest-django==4.14.0
