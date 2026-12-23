@@ -82,8 +82,6 @@ def run_tests(expected, directory):
             "error",
             "-v",
             "-rs",
-            "-o",
-            "faulthandler_timeout=120",
             "--durations=30",
             "--durations-min=1",
             f"--junitxml={directory / 'pytest.xml'}",
