@@ -8,6 +8,7 @@ the saved lines from stock. CSA round orders are not edited here.
 from django.db import transaction
 from django.utils import timezone
 
+from commerce.admin_store_orders import _check_recorded_farm
 from commerce.catalog_filters import public_product_filter
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
@@ -141,6 +142,9 @@ def _plan(order, existing, requested):
             added.append(item)
         elif line.quantity or line.pk in resized:
             raise StoreOrderError("store_duplicate_product")
+        elif "farm_id" in item:
+            # A line brought back keeps its Farm until prepared, as every kept line does.
+            raise StoreOrderError("store_order_invalid")
         else:
             # A removed ordered line comes back at its ordered price and points.
             resized[line.pk] = item["quantity"]
@@ -204,8 +208,11 @@ def _new_lines(order, added, products, *, membership, as_of):
     return StoreOrderLine.objects.bulk_create(created)
 
 
-def _hold_stock(order, lines, grown, *, now):
-    """Hold today's stock for every kept line; a grown line may move to a Farm that fits."""
+def _hold_stock(order, lines, grown, chosen, *, now):
+    """Hold today's stock for every kept line; a grown line may move to a Farm that fits.
+
+    A Product added at a Farm the Admin chose is held there, as when recording an order.
+    """
     capacity = inventory_capacity({line.product_id for line in lines}, now=now, exclude_order=order)
     holds = {
         hold.line_id: hold
@@ -221,7 +228,12 @@ def _hold_stock(order, lines, grown, *, now):
                 hold.save(update_fields=["released_at", "release_reason"])
             continue
         farm_id = hold.farm_id if hold else None
-        if line.pk in grown or hold is None or hold.released_at is not None:
+        if line.pk in chosen:
+            farm_id = chosen[line.pk]
+            _check_recorded_farm(
+                capacity, line.product, {"farm_id": farm_id, "quantity": line.quantity}
+            )
+        elif line.pk in grown or hold is None or hold.released_at is not None:
             farm_id = capacity.choose_farm(line.product_id, line.quantity, farm_id)
             if farm_id is None:
                 raise StoreOrderError(
@@ -339,6 +351,11 @@ def _apply(order, actor, lines, now):
         _set_line(line, quantity)
     created = _new_lines(order, added, products, membership=membership, as_of=today)
     grown.update(line.pk for line in created)
+    chosen = {
+        line.pk: item["farm_id"]
+        for line, item in zip(created, added, strict=True)
+        if "farm_id" in item
+    }
     base.update({line.pk: 0 for line in created})
     lines = [*existing.values(), *created]
     raised = _raised_quota_lines(lines, base) if membership else []
@@ -348,7 +365,7 @@ def _apply(order, actor, lines, now):
     StoreOrderLine.objects.bulk_update(
         lines, ["quantity", "quota_quantity", "cash_quantity", "quota_units", "cash_subtotal_vnd"]
     )
-    _hold_stock(order, lines, grown, now=now)
+    _hold_stock(order, lines, grown, chosen, now=now)
     _hold_raised_quota({line.pk: line for line in lines}, extra)
     _trim_quota_holds(order, lines, now=now)
     lines = _drop_added_lines(lines)

@@ -8,8 +8,9 @@ from django.utils import timezone
 
 from commerce import store_orders as services
 from commerce.models import StoreOrder, StoreStockAllocation, StoreStockReservation
+from farms.models import Farm
 from memberships.models import Membership
-from tests.test_admin_store_order_creation import create_recorded, recorded_body
+from tests.test_admin_store_order_creation import add_farm, create_recorded, recorded_body
 from tests.test_admin_store_order_quota import body_for, clone_product, grant
 from tests.test_store_orders import attach_active_membership, make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
@@ -146,13 +147,16 @@ def kept(line, quantity):
     return {"line_id": str(line.pk), "quantity": quantity}
 
 
-def added(product, quantity, *, use_quota=False, price=None):
-    return {
+def added(product, quantity, *, use_quota=False, price=None, farm=None):
+    item = {
         "product_id": str(product.pk),
         "quantity": quantity,
         "use_quota": use_quota,
         "expected_unit_price_vnd": price or product.retail_price_vnd,
     }
+    if farm is not None:
+        item["farm_id"] = str(farm.pk)
+    return item
 
 
 def open_stock(line):
@@ -224,6 +228,71 @@ def test_add_product_beyond_free_stock_changes_nothing(two_lines, admin):
     assert order.updated_at == before
     assert not order.lines.filter(product=carrot).exists()
     assert open_stock(second).quantity == 2
+
+
+def test_an_added_product_is_held_at_the_farm_the_admin_chose(two_lines, admin):
+    order, _ = two_lines
+    first, second = order.lines.order_by("position")
+    carrot = make_store_product(slug="carrot")
+    farm_b = add_farm(carrot, quantity=4)
+
+    edit(admin, order, [kept(first, 2), kept(second, 2), added(carrot, 3, farm=farm_b)])
+
+    assert open_stock(order.lines.get(product=carrot)).farm_id == farm_b.pk
+
+
+def test_a_chosen_farm_short_of_stock_changes_nothing(two_lines, admin):
+    order, _ = two_lines
+    first, _second = order.lines.order_by("position")
+    carrot = make_store_product(slug="carrot")
+    farm_b = add_farm(carrot, quantity=2)
+    before = order.updated_at
+
+    response = edit(admin, order, [kept(first, 2), added(carrot, 3, farm=farm_b)], code=409)
+
+    assert error_code(response) == "store_stock_changed"
+    assert response.data["errors"][0]["context"] == {
+        "product_id": str(carrot.pk),
+        "available_quantity": 2,
+    }
+    order.refresh_from_db()
+    assert order.updated_at == before
+    assert not order.lines.filter(product=carrot).exists()
+
+
+def test_a_farm_that_does_not_offer_the_product_is_refused(two_lines, admin):
+    order, _ = two_lines
+    first, _second = order.lines.order_by("position")
+    carrot = make_store_product(slug="carrot")
+    elsewhere = Farm.objects.create(
+        name_vi="Nông trại C", name_en="Farm C", location_vi="Huế", location_en="Hue"
+    )
+
+    response = edit(admin, order, [kept(first, 2), added(carrot, 1, farm=elsewhere)], code=400)
+
+    assert error_code(response) == "store_farm_invalid"
+    assert response.data["errors"][0]["context"]["product_id"] == str(carrot.pk)
+    assert not order.lines.filter(product=carrot).exists()
+
+
+def test_a_removed_line_brought_back_does_not_take_a_farm(two_lines, admin):
+    order, second_product = two_lines
+    first, second = order.lines.order_by("position")
+    edit(admin, order, [kept(first, 2)])
+    farm = second_product.farm_offers.get().farm
+
+    response = edit(admin, order, [kept(first, 2), added(second_product, 1, farm=farm)], code=400)
+
+    assert error_code(response) == "store_order_invalid"
+    second.refresh_from_db()
+    assert second.quantity == 0
+
+
+def test_a_kept_line_does_not_take_a_farm(two_lines, admin):
+    order, _ = two_lines
+    first, _second = order.lines.order_by("position")
+    item = {**kept(first, 2), "farm_id": str(first.product.farm_offers.get().farm_id)}
+    edit(admin, order, [item], code=400)
 
 
 def test_raise_beyond_free_stock_is_refused(two_lines, admin):
@@ -482,6 +551,15 @@ def test_preview_reports_errors_like_a_save(two_lines, admin):
     order, _ = two_lines
     first, _second = order.lines.order_by("position")
     response = preview(admin, order, [kept(first, 11)], code=409)
+    assert error_code(response) == "store_stock_changed"
+
+
+def test_preview_checks_the_chosen_farm(two_lines, admin):
+    order, _ = two_lines
+    first, _second = order.lines.order_by("position")
+    carrot = make_store_product(slug="carrot")
+    farm_b = add_farm(carrot, quantity=2)
+    response = preview(admin, order, [kept(first, 2), added(carrot, 3, farm=farm_b)], code=409)
     assert error_code(response) == "store_stock_changed"
 
 

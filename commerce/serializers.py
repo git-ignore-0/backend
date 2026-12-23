@@ -640,6 +640,8 @@ class StoreEditAddedLineSerializer(StoreSaleLineSerializer):
     expected_unit_price_vnd = serializers.IntegerField(
         min_value=1, max_value=MAX_POSITIVE_BIG_INTEGER
     )
+    # The Farm the Admin chose, as when recording an order; else the Backend picks one.
+    farm_id = serializers.UUIDField(required=False)
 
 
 class StoreEditLineField(serializers.Field):
