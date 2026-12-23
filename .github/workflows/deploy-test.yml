@@ -29,13 +29,17 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            scripts/constraints.txt
       - &install
         name: Install dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install --upgrade 'pip>=26.2' 'setuptools>=84.1.0'
-          .venv/bin/python -m pip install -e '.[dev,mysql]'
+          .venv/bin/python -m pip install --upgrade -c scripts/constraints.txt pip setuptools
+          .venv/bin/python -m pip install --build-constraint scripts/constraints.txt -c scripts/constraints.txt -e '.[dev,mysql]'
+          .venv/bin/python -m pip check
+          .venv/bin/python scripts/check_constraints.py
       - name: Check formatting
         run: .venv/bin/ruff format --check .
       - name: Lint

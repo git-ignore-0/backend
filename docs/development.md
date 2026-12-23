@@ -1,12 +1,19 @@
 # Run and verify Django Core
 
-Run commands from the Backend repository root. Python 3.11 or later is required.
+Run commands from the Backend repository root. Use Python 3.11 to match the interpreter series used by CI and Passenger. The project metadata allows newer Python versions.
 
 ## Run locally
 
+The Git hook and snapshot script use `.venv`. Before running setup, check any existing environment with `.venv/bin/python -V`. Never create a new environment over an old one. For a Python 3.12 migration, deactivate it, stop processes using it and preserve the original directory with `mv -T .venv .venv-py312-backup` only if the backup path is unused. To restore it, move the replacement aside and return the backup to its original path before activating it. Scripts in a virtualenv may contain absolute paths.
+
+For a new install with no existing `.venv`, run the following commands. If you already have a clean Python 3.11 environment at `.venv`, skip the creation command.
+
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev,mysql]'
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade -c scripts/constraints.txt pip setuptools
+.venv/bin/python -m pip install --build-constraint scripts/constraints.txt -c scripts/constraints.txt -e '.[dev,mysql]'
+.venv/bin/python -m pip check
+.venv/bin/python scripts/check_constraints.py
 test -f .env || cp .env.example .env
 .venv/bin/python manage.py migrate
 .venv/bin/python manage.py createsuperuser
@@ -14,6 +21,29 @@ test -f .env || cp .env.example .env
 ```
 
 Open `http://127.0.0.1:8000` or its `/admin/` page. The [example environment file](../.env.example) uses SQLite and sends email to the console. If your existing `.env` came from Laravel, recreate it from the example. See `docs/development-deployment.md` in the workspace repository for application OAuth setup.
+
+## Dependency updates
+
+[pyproject.toml](../pyproject.toml) declares the packages and compatible ranges. [scripts/constraints.txt](../scripts/constraints.txt) pins the versions selected for Python 3.11 on Linux, including transitive dependencies. The extras requested at install time determine which packages are installed. The current hosting deployment commands still resolve the MySQL extra independently.
+
+The bootstrap step installs the pinned pip and setuptools. Use both `-c` for application dependencies and `--build-constraint` for the isolated editable build. The latter requires a recent pip, so run the bootstrap step first.
+
+After changing dependencies, regenerate the pins from the repository root in a separate tools environment. Keep pip-tools out of the application environment.
+
+```bash
+tools=$(mktemp -d)
+.venv/bin/python -m venv "$tools"
+"$tools/bin/python" -m pip install -c scripts/constraints.txt --upgrade pip setuptools 'pip-tools==7.7.0'
+"$tools/bin/pip-compile" --extra dev --extra mysql --strip-extras \
+    --build-deps-for editable --allow-unsafe --no-build-isolation \
+    --no-header --no-annotate --no-emit-index-url --no-emit-trusted-host \
+    --output-file scripts/constraints.txt pyproject.toml
+git diff -- scripts/constraints.txt
+```
+
+The compiler reuses compatible pins. Add `--upgrade-package Django` to the compile command for a targeted Django update. Review all changed pins and repeat the clean install and checks above. Run affected tests and the dependency audit. The compiler uses the tools environment to discover editable build requirements. Keep `--allow-unsafe` so pip-tools includes pip and setuptools. When upgrading either tool, recreate the tools environment with the new pins and verify that compiling again produces the same file.
+
+CI installs the project with both extras in a fresh environment. Pip rejects conflicting constraints, `pip check` verifies installed requirements, and `scripts/check_constraints.py` rejects missing, unused or mismatched pins. A compatible range change can leave the pins unchanged.
 
 ## Git checks
 
