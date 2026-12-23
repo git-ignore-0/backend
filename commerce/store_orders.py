@@ -1692,7 +1692,12 @@ def _consume_reserved_quota(order, actor, lines):
         raise StoreOrderError("store_quota_changed")
     if not spent:
         return
-    membership_id = _store_order_membership_id(order) or spent[0].cycle_quota.cycle.membership_id
+    # Usage is filed under the membership the order was placed under while it pays some of
+    # the points (a renewal may add the next one's); else under the one that pays, as when
+    # an Admin added a points line while preparing after that membership ended.
+    paying = [hold.cycle_quota.cycle.membership_id for hold in spent]
+    placed_under = _store_order_membership_id(order)
+    membership_id = placed_under if placed_under in paying else paying[0]
     usage = MembershipUsageOrder.objects.create(
         store_order=order,
         membership_id=membership_id,

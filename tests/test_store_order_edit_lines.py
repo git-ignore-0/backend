@@ -616,3 +616,32 @@ def test_an_order_without_points_starts_the_due_cycle_for_an_added_line(
 
     line = order.lines.get(product=cherry)
     assert (line.quota_quantity, line.cash_quantity, open_points(line)) == (2, 1, 4)
+
+
+def test_points_added_while_preparing_are_used_from_the_membership_that_paid(
+    admin, member, store_product
+):
+    from memberships.models import MembershipUsageOrder
+
+    order = member_order(admin, store_product, member, use_quota=False)
+    paying = Membership.objects.get()
+    # The order was placed under an earlier membership that has since ended.
+    today = timezone.localdate()
+    earlier = Membership.objects.get(pk=paying.pk)
+    earlier.pk = None
+    earlier.start_date, earlier.end_date = today - timedelta(days=60), today - timedelta(days=30)
+    earlier.farmbrite_order_reference = f"TEST-{uuid4()}"
+    earlier.farmbrite_order_reference_key = str(uuid4())
+    earlier.save()
+    placed = timezone.now() - timedelta(days=40)
+    StoreOrder.objects.filter(pk=order.pk).update(created_at=placed)
+    Membership.objects.filter(pk=earlier.pk).update(activated_at=placed - timedelta(days=1))
+    order.refresh_from_db()
+    assert services._store_order_membership_id(order) == earlier.pk
+    cherry = clone_product(store_product)
+    edit(admin, order, [kept(order.lines.get(), 2), added(cherry, 1, use_quota=True)])
+
+    prepare_saved(admin, order)
+
+    usage = MembershipUsageOrder.objects.get(store_order=order)
+    assert usage.membership_id == paying.pk
