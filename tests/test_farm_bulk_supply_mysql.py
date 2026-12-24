@@ -15,7 +15,7 @@ from content.models import AdminCreationReceipt, ContentAuditLog
 from farms import services
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from farms.serializers import BulkStockBatchWriteSerializer
-from tests.farm_source_helpers import readd_source, remove_source
+from tests.farm_source_helpers import grant_store_approval, readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_bulk_supply import bulk_payload
@@ -96,6 +96,7 @@ def test_bulk_against_supply_and_farm_writers(store_product, active_user, bulk_f
         actor=active_user,
     )
     values = {"start_date": bulk["start_date"], "end_date": bulk["end_date"], "quantity_units": 2}
+    revision_at_confirmation = services.farm_supply_revision(source.farm_id)
     writers = {
         "single": lambda: services.create_stock_batch(**revision, data=values),
         "remove": lambda: remove_source(**revision),
@@ -112,7 +113,9 @@ def test_bulk_against_supply_and_farm_writers(store_product, active_user, bulk_f
             expected_version=source.farm.version,
             data={"is_active": False},
         ),
-        "delete": lambda: services.delete_farm(farm_id=source.farm_id, actor=active_user),
+        "delete": lambda: services.delete_farm(
+            farm_id=source.farm_id, actor=active_user, expected_revision=revision_at_confirmation
+        ),
     }
     bulk_result, other = run_in_lock_order(
         lambda: services.create_stock_batches_bulk(**bulk),
@@ -120,9 +123,18 @@ def test_bulk_against_supply_and_farm_writers(store_product, active_user, bulk_f
         left_first=bulk_first,
     )
     if operation == "delete":
-        with pytest.raises(services.FarmConflict, match="farm_in_use"):
+        if bulk_first:
+            assert bulk_result.result()[1] is True
+            with pytest.raises(services.FarmConflict, match="^farm_product_changed$"):
+                other.result()
+        else:
             other.result()
-        assert bulk_result.result()[1] is True
+            with pytest.raises(Farm.DoesNotExist):
+                bulk_result.result()
+            assert not Farm.objects.filter(pk=source.farm_id).exists()
+            assert not FarmProduct.objects.filter(pk=source.pk).exists()
+            assert not AdminCreationReceipt.objects.exists()
+            return
     elif operation == "farm":
         other.result()
         assert bulk_result.result()[1] is True
@@ -163,6 +175,7 @@ def test_bulk_with_store(store_product, active_user, checkout_operation, bulk_fi
     source = store_product.farm_offers.get()
     bulk = command([source], active_user)
     if operation == "approval":
+        grant_store_approval(active_user)
         order, _, _ = checkout_operation()
 
         def other():

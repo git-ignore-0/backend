@@ -14,11 +14,28 @@ concurrency:
 
 jobs:
   checks:
+    permissions:
+      contents: read
+      actions: read
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    services: &mysql
+      mysql:
+        image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ROOT_HOST: localhost
+          MYSQL_ROOT_PASSWORD: nfv_ci_admin
+          MYSQL_DATABASE: nfv_ci
+          MYSQL_USER: nfv_ci
+          MYSQL_PASSWORD: nfv_ci_test
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="MYSQL_PWD=$MYSQL_PASSWORD mysql -h 127.0.0.1 -u $MYSQL_USER -D $MYSQL_DATABASE -e 'SELECT 1'"
+          --health-interval=5s --health-timeout=5s --health-retries=24
     outputs:
-      groups: ${{ steps.plan.outputs.groups }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - &checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -29,17 +46,32 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            scripts/constraints.txt
       - &install
         name: Install dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install --upgrade 'pip>=26.2' 'setuptools>=84.1.0'
-          .venv/bin/python -m pip install -e '.[dev,mysql]'
+          .venv/bin/python -m pip install --upgrade -c scripts/constraints.txt pip setuptools
+          .venv/bin/python -m pip install --build-constraint scripts/constraints.txt -c scripts/constraints.txt -e '.[dev,mysql]'
+          .venv/bin/python -m pip check
+          .venv/bin/python scripts/check_constraints.py
       - name: Check formatting
         run: .venv/bin/ruff format --check .
       - name: Lint
         run: .venv/bin/ruff check .
+      - &database
+        name: Configure isolated Django database
+        run: |
+          {
+            echo "DB_ENGINE=mysql"
+            echo "DB_HOST=127.0.0.1"
+            echo "DB_PORT=${{ job.services.mysql.ports['3306'] }}"
+            echo "DB_NAME=nfv_ci"
+            echo "DB_USER=nfv_ci"
+            echo "DB_PASSWORD=nfv_ci_test"
+          } >> "$GITHUB_ENV"
       - name: Check for missing migrations
         run: .venv/bin/python manage.py makemigrations --check
       - name: Run Django system checks
@@ -51,11 +83,32 @@ jobs:
           bash -n scripts/deploy-test-ftps.sh
           bash -n tests/deploy-test-ftps.test.sh
           bash tests/deploy-test-ftps.test.sh
-      - name: Plan pytest groups
-        id: plan
+      - name: Load timings from the last successful dev run
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          groups=$(.venv/bin/python scripts/ci_pytest.py)
-          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          if run_id=$(timeout 20s gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-test.yml/runs?branch=dev&status=success&per_page=1" --jq '.workflow_runs[0].id // empty') &&
+              [[ "$run_id" =~ ^[0-9]+$ ]] &&
+              timeout 30s gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name pytest-timings --dir "$RUNNER_TEMP/history" &&
+              test -f "$RUNNER_TEMP/history/timings.json"; then
+            cp "$RUNNER_TEMP/history/timings.json" "$RUNNER_TEMP/recent.json"
+            echo "Loaded timings from run $run_id"
+          else
+            echo "::notice::No recent timings available. Using CI #69."
+          fi
+      - name: Plan pytest shards
+        id: plan
+        run: >-
+          .venv/bin/python -m scripts.ci_pytest plan --shards 8
+          --history "$RUNNER_TEMP/recent.json" --output "$RUNNER_TEMP/plan.json"
+      - name: Save pytest plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-plan
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   audit:
     if: github.ref == 'refs/heads/dev'
@@ -86,37 +139,75 @@ jobs:
           .venv/bin/pip-audit "${args[@]}"
 
   tests:
-    name: pytest (${{ matrix.name }})
+    name: pytest (shard ${{ matrix.shard }})
     needs: checks
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    services: *mysql
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.checks.outputs.groups) }}
+        shard: ${{ fromJSON(needs.checks.outputs.shards) }}
     steps:
       - *checkout
       - *python
       - *install
-      - name: Run pytest (${{ matrix.name }})
+      - *database
+      - name: Allow Django to create and drop its test schema
+        run: |
+          docker exec -i "${{ job.services.mysql.id }}" sh -c 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot' <<'SQL'
+          GRANT ALL ON `test\_nfv\_ci`.* TO 'nfv_ci'@'%';
+          SQL
+      - &download-plan
+        name: Download pytest plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pytest-plan
+          path: ${{ runner.temp }}/plan
+      - name: Run pytest
         id: pytest
         timeout-minutes: 40
-        env:
-          PYTEST_ADDOPTS: ${{ matrix.args }}
         run: >-
-          .venv/bin/pytest -W error --durations=30 --durations-min=1
-          --junitxml="$RUNNER_TEMP/pytest.xml"
-      - name: Save JUnit report
+          .venv/bin/python -m scripts.ci_pytest run
+          "$RUNNER_TEMP/plan/plan.json" "${{ matrix.shard }}" "$RUNNER_TEMP/report"
+      - name: Save pytest results and JUnit report
         if: always() && steps.pytest.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pytest-${{ matrix.name }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pytest.xml
+          name: pytest-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/report/
           if-no-files-found: warn
           retention-days: 7
+          overwrite: true
+
+  verify:
+    needs: [checks, tests]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *python
+      - *download-plan
+      - name: Download pytest results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pytest-shard-*
+          path: ${{ runner.temp }}/reports
+      - name: Verify test coverage and merge timings
+        run: >-
+          python -m scripts.ci_pytest verify "$RUNNER_TEMP/plan/plan.json"
+          "$RUNNER_TEMP/reports" "$RUNNER_TEMP/timings.json"
+      - name: Save pytest timings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-timings
+          path: ${{ runner.temp }}/timings.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
 
   deploy:
-    needs: [checks, audit, tests]
+    needs: [checks, audit, tests, verify]
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-22.04
     timeout-minutes: 60

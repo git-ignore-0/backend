@@ -5,6 +5,9 @@
 *.key
 *.pem
 .venv/
+/.venv
+/.venv311/
+/.venv-py312-backup/
 /.venv-broken/
 
 # Python caches and build artifacts

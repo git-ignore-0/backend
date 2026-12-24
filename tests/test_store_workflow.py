@@ -143,6 +143,7 @@ def test_each_step_moves_forward_once_and_records_who_did_it(store_product, acti
         "cancel",
         "change_delivery_date",
         "edit_note",
+        "edit_lines",
     ]
     prepared = prepare(order, active_user)
     assert (prepared.status, prepared.prepared_by) == ("pending_delivery", active_user)

@@ -5,6 +5,7 @@ from django.db import IntegrityError, transaction
 
 from commerce.models import Category, Product
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
+from tests.db_assertions import rejected_negative_value
 
 
 @pytest.mark.django_db
@@ -38,5 +39,6 @@ def test_farm_product_is_unique_and_stock_batch_quantity_uses_sale_units():
     assert farm_product.product_id == product.pk
     with pytest.raises(IntegrityError), transaction.atomic():
         FarmProduct.objects.create(farm=farm, product=product)
-    with pytest.raises(IntegrityError), transaction.atomic():
-        FarmProductStockBatch.objects.filter(pk=batch.pk).update(quantity_units=-1)
+    batches = FarmProductStockBatch.objects.filter(pk=batch.pk)
+    with rejected_negative_value(batches, "quantity_units"):
+        batches.update(quantity_units=-1)

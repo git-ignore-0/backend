@@ -2,8 +2,14 @@
 
 from uuid import uuid4
 
+from django.contrib.auth.models import Group
+
 from farms.models import FarmProduct
 from farms.services import FarmConflict, link_farm_products, remove_farm_products_bulk
+
+
+def grant_store_approval(user):
+    user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
 
 
 def remove_source(

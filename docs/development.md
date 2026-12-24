@@ -1,12 +1,19 @@
 # Run and verify Django Core
 
-Run commands from the Backend repository root. Python 3.11 or later is required.
+Run commands from the Backend repository root. Use Python 3.11 to match the interpreter series used by CI and Passenger. The project metadata allows newer Python versions.
 
 ## Run locally
 
+The Git hook and snapshot script use `.venv`. Before running setup, check any existing environment with `.venv/bin/python -V`. Never create a new environment over an old one. For a Python 3.12 migration, deactivate it, stop processes using it and preserve the original directory with `mv -T .venv .venv-py312-backup` only if the backup path is unused. To restore it, move the replacement aside and return the backup to its original path before activating it. Scripts in a virtualenv may contain absolute paths.
+
+For a new install with no existing `.venv`, run the following commands. If you already have a clean Python 3.11 environment at `.venv`, skip the creation command.
+
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev,mysql]'
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade -c scripts/constraints.txt pip setuptools
+.venv/bin/python -m pip install --build-constraint scripts/constraints.txt -c scripts/constraints.txt -e '.[dev,mysql]'
+.venv/bin/python -m pip check
+.venv/bin/python scripts/check_constraints.py
 test -f .env || cp .env.example .env
 .venv/bin/python manage.py migrate
 .venv/bin/python manage.py createsuperuser
@@ -14,6 +21,29 @@ test -f .env || cp .env.example .env
 ```
 
 Open `http://127.0.0.1:8000` or its `/admin/` page. The [example environment file](../.env.example) uses SQLite and sends email to the console. If your existing `.env` came from Laravel, recreate it from the example. See `docs/development-deployment.md` in the workspace repository for application OAuth setup.
+
+## Dependency updates
+
+[pyproject.toml](../pyproject.toml) declares the packages and compatible ranges. [scripts/constraints.txt](../scripts/constraints.txt) pins the versions selected for Python 3.11 on Linux, including transitive dependencies. The extras requested at install time determine which packages are installed. The current hosting deployment commands still resolve the MySQL extra independently.
+
+The bootstrap step installs the pinned pip and setuptools. Use both `-c` for application dependencies and `--build-constraint` for the isolated editable build. The latter requires a recent pip, so run the bootstrap step first.
+
+After changing dependencies, regenerate the pins from the repository root in a separate tools environment. Keep pip-tools out of the application environment.
+
+```bash
+tools=$(mktemp -d)
+.venv/bin/python -m venv "$tools"
+"$tools/bin/python" -m pip install -c scripts/constraints.txt --upgrade pip setuptools 'pip-tools==7.7.0'
+"$tools/bin/pip-compile" --extra dev --extra mysql --strip-extras \
+    --build-deps-for editable --allow-unsafe --no-build-isolation \
+    --no-header --no-annotate --no-emit-index-url --no-emit-trusted-host \
+    --output-file scripts/constraints.txt pyproject.toml
+git diff -- scripts/constraints.txt
+```
+
+The compiler reuses compatible pins. Add `--upgrade-package Django` to the compile command for a targeted Django update. Review all changed pins and repeat the clean install and checks above. Run affected tests and the dependency audit. The compiler uses the tools environment to discover editable build requirements. Keep `--allow-unsafe` so pip-tools includes pip and setuptools. When upgrading either tool, recreate the tools environment with the new pins and verify that compiling again produces the same file.
+
+CI installs the project with both extras in a fresh environment. Pip rejects conflicting constraints, `pip check` verifies installed requirements, and `scripts/check_constraints.py` rejects missing, unused or mismatched pins. A compatible range change can leave the pins unchanged.
 
 ## Git checks
 
@@ -70,26 +100,29 @@ After editing translations, run the command below and commit both the `.po` and 
 
 ## Test deployment checks on dev
 
-The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. After the latter checks pass, three pytest jobs run on separate runners with independent SQLite databases. Deployment requires all checks, the audit and every pytest group to pass. MySQL-only tests still require a separate MySQL environment.
+The [workflow](../.github/workflows/deploy-test.yml) starts the dependency audit alongside Ruff, Django and FTPS script checks. Django checks and each of the eight pytest jobs use separate MySQL 8.0.46 services on dynamically assigned ports. Only pytest jobs grant the CI user access to create and drop `test_nfv_ci`. These credentials belong only to disposable CI services. Deployment requires all checks, the audit and every pytest shard to pass, followed by verification of the combined test results.
 
-The [group definitions](../scripts/ci_pytest.py) keep slow migration-heavy files together with their module fixtures. The business job uses normal discovery and excludes exactly the files assigned to the other two jobs. New files run there automatically. When moving a file, update its path in the group definitions. Use JUnit timings to rebalance the groups if one consistently finishes later.
+Local development defaults to SQLite. The workflow requires an authenticated `SELECT 1` on the CI database before running jobs that use MySQL. Both MySQL collection and execution load the [MySQL pytest plugin](../scripts/ci_mysql.py). It checks the engine, host, port, user and resolved test database name before database setup and checks the migrated test schema before test bodies run. It requires Connector/Python 9.7.0, InnoDB, utf8mb4 with utf8mb4_0900_ai_ci, READ COMMITTED, STRICT_TRANS_TABLES, autocommit and row locking with NOWAIT. Review the image digest and plugin expectations together when upgrading.
 
-Each job prints the 30 slowest pytest phases taking at least one second and uploads its JUnit XML for seven days when available, including on test failures. A timeout can interrupt XML generation. In that case, inspect the last progress lines in the job log.
+CI accepts only the three SQLite-specific skips for the schema race, shipping write contention and collation simulation. These skips happen before fixture setup. The plugin checks the phase, node ID and reason. Any other skip during collection or execution fails the job. Inspect the skip summary and JUnit report before changing the exceptions.
 
-After changing discovery or the group definitions, compare the full collection to all three jobs in the same environment. This checks for missing, extra and duplicate node IDs without executing tests.
+The [planner](../scripts/ci_pytest.py) discovers the full suite and assigns whole files to the lightest shard, longest estimated runtime first. Change `--shards 8` in the planning step to adjust the matrix size. Each runner starts pytest once. The CI commands discard inherited `PYTEST_ADDOPTS` so local filters cannot hide tests. The planner reserves enough files using the default database for every shard and fails if there are too few. When upgrading pytest-django, verify that its internal `_get_databases_for_test` helper still matches database setup. Before the matrix starts, CI collects each shard separately and checks that every discovered node ID occurs exactly once.
+
+The planner reads `pytest-timings/timings.json` from the latest successful dev workflow. Missing or invalid weights fall back to the [seed](../.github/pytest-times-69.json) from [CI #69](https://github.com/git-ignore-0/backend/actions/runs/51228180343). The seed sums JUnit seconds per file across three jobs, subtracting initial setup of 69.56, 64.93 and 52.02 seconds respectively for migrations-a, migrations-b and business. New files use their test count times the median seconds per test across known files, or just the count when no timings exist.
+
+The [report plugin](../scripts/ci_reports.py) checks collection again and records executed node IDs, including allowed setup skips. It sums setup, call and teardown time per file, excluding creation of the Django test database. The verify job compares each shard's `results.json` with `pytest-plan/plan.json` and rejects malformed data, missing, extra or duplicate results before deployment. Each report must list node IDs and one positive duration in seconds per assigned file, capped at 86,400 seconds. Plans and shard reports expire after seven days. Merged timings expire after 30 days.
+
+Each pytest job logs test IDs and reports setup, call and teardown phases taking at least five seconds as they finish. If the 40-minute step timeout interrupts JUnit generation, check the last test ID and phase timings in the job log. Each job also summarizes the 30 slowest phases taking at least one second and uploads its JUnit XML for seven days when available, including on test failures.
+
+To preview the matrix locally on SQLite without executing tests, run the following commands. The second command lists the files for shard zero. To replay recent weights, add `--history /path/to/timings.json` to the plan command.
 
 ```bash
-DB_ENGINE=sqlite .venv/bin/python scripts/ci_pytest.py --verify-collection
+plan=$(mktemp)
+DB_ENGINE=sqlite .venv/bin/python -m scripts.ci_pytest plan --shards 8 --output "$plan"
+jq -r '.[0][] | split("::")[0]' "$plan" | sort -u
 ```
 
 Collection includes skipped tests. Only an isolated MySQL run can verify row locks and races. Never supply hosting credentials or a shared database for tests. Preserve real migrations, transaction boundaries and the configured password hasher. The `active_user` fixture reuses only the encoded test password per session and creates a new account, activation event, audit record and verified email per test.
-
-With `jq` installed, use the following commands to check collection without executing tests. Replace `migrations-a` with `business` or `migrations-b` to inspect another group.
-
-```bash
-args=$(.venv/bin/python scripts/ci_pytest.py | jq -er '.[] | select(.name == "migrations-a") | .args')
-PYTEST_ADDOPTS="$args" .venv/bin/pytest -W error --collect-only -q
-```
 
 ## Scheduled workers
 

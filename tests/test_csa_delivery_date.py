@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 from django.contrib.auth.models import Group
-from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from memberships import csa_rounds
 from memberships.models import CSARound
+from tests.db_assertions import rejected_by_check
 
 pytestmark = pytest.mark.django_db
 
@@ -72,8 +72,9 @@ def test_close_must_precede_vietnam_delivery_day(active_user, close):
 
 def test_database_rejects_same_vietnam_day_close(active_user):
     row = make_round(active_user)
-    with pytest.raises(IntegrityError), transaction.atomic():
-        CSARound.objects.filter(pk=row.pk).update(closes_at=datetime(2026, 12, 31, 17, tzinfo=UTC))
+    rows = CSARound.objects.filter(pk=row.pk)
+    with rejected_by_check(rows, "csa_round_close_before_delivery"):
+        rows.update(closes_at=datetime(2026, 12, 31, 17, tzinfo=UTC))
 
 
 def test_delivery_status_changes_at_vietnam_midnight_without_delivery(active_user):

@@ -12,7 +12,7 @@ from tests.test_store_orders import store_product as store_product
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("missing", [True, False])
 def test_legacy_archive_repair_preserves_current_stock_and_existing_history(
-    store_product, missing, empty_user_csa_schema_reverse
+    store_product, missing, empty_user_csa_schema_reverse, monkeypatch
 ):
     executor = MigrationExecutor(connection)
     latest = executor.loader.graph.leaf_nodes()
@@ -40,6 +40,23 @@ def test_legacy_archive_repair_preserves_current_stock_and_existing_history(
         if missing:
             with connection.schema_editor() as editor:
                 editor.delete_model(LegacyFarmWeeklySupply)
+            # Simulate a committed CREATE TABLE without its deferred foreign key.
+            with monkeypatch.context() as patch:
+                field = LegacyFarmWeeklySupply._meta.get_field("farm_product")
+                patch.setattr(field, "db_constraint", False)
+                with connection.schema_editor() as editor:
+                    editor.create_model(LegacyFarmWeeklySupply)
+            try:
+                row = LegacyFarmWeeklySupply.objects.create(
+                    farm_product=offer, week_start=date(2026, 10, 26), quantity_units=7
+                )
+                with pytest.raises(RuntimeError, match="farm_product_id.*foreign key"):
+                    MigrationExecutor(connection).migrate([repair])
+                assert repair not in MigrationExecutor(connection).loader.applied_migrations
+                assert LegacyFarmWeeklySupply.objects.get(pk=row.pk).quantity_units == 7
+            finally:
+                with connection.schema_editor() as editor:
+                    editor.delete_model(LegacyFarmWeeklySupply)
         executor = MigrationExecutor(connection)
         executor.migrate([repair])
         assert LegacyFarmWeeklySupply._meta.db_table in connection.introspection.table_names()

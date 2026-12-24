@@ -146,20 +146,41 @@ def test_repair_migration_adds_missing_tracker_revision_without_losing_farm_data
             tracker_profile_revision=9,
         )
 
+        # An existing column and its nonzero revision must survive the repair.
+        original = Farm.objects.values().get(pk=farm_id)
+        MigrationExecutor(connection).migrate([repair])
+        assert Farm.objects.values().get(pk=farm_id) == original
+        MigrationExecutor(connection).migrate(before_targets)
+
         revision_field = Farm._meta.get_field("tracker_profile_revision")
         with connection.schema_editor() as schema_editor:
             schema_editor.remove_field(Farm, revision_field)
         assert "tracker_profile_revision" not in table_columns(Farm._meta.db_table)
 
+        # Simulate interruption between ADD COLUMN and DROP DEFAULT.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "ALTER TABLE farms_farm ADD COLUMN tracker_profile_revision "
+                "integer unsigned NOT NULL DEFAULT 0"
+            )
+        try:
+            Farm.objects.filter(pk=farm_id).update(tracker_profile_revision=9)
+            with pytest.raises(RuntimeError, match="tracker_profile_revision.*default"):
+                MigrationExecutor(connection).migrate([repair])
+            assert repair not in MigrationExecutor(connection).loader.applied_migrations
+            assert Farm.objects.values().get(pk=farm_id) == original
+        finally:
+            with connection.schema_editor() as schema_editor:
+                schema_editor.remove_field(Farm, revision_field)
+
         executor = MigrationExecutor(connection)
         executor.migrate([repair])
         repaired_apps = executor.loader.project_state([repair]).apps
         RepairedFarm = repaired_apps.get_model("farms", "Farm")
-        repaired = RepairedFarm.objects.get(pk=farm_id)
+        repaired = RepairedFarm.objects.values().get(pk=farm_id)
 
         assert "tracker_profile_revision" in table_columns(RepairedFarm._meta.db_table)
-        assert repaired.name_en == "Repair me"
-        assert repaired.tracker_profile_revision == 0
+        assert repaired == {**original, "tracker_profile_revision": 0}
     finally:
         MigrationExecutor(connection).migrate(latest_nodes)
 

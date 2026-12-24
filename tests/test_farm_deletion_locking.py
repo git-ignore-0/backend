@@ -30,6 +30,7 @@ from farms.services import (
     create_stock_batch,
     delete_farm,
     delete_growth_tracker_profile,
+    farm_supply_revision,
     link_farm_products,
     update_farm,
     update_growth_tracker_profile,
@@ -189,8 +190,11 @@ def test_growth_tracker_enable_locks_gallery_and_cover_in_deletion_order(active_
 def test_mysql_farm_deletion_and_attachment_serialize(
     store_product, active_user, deletion_first, operation
 ):
-    removed = remove_supply(store_product.farm_offers.get(), active_user)
+    # A removed source with a historical batch would already block deletion.
+    empty = FarmProduct.objects.create(farm=another_farm(), product=store_product)
+    removed = remove_supply(empty, active_user)
     farm_id = removed.farm_id
+    revision = farm_supply_revision(farm_id)
     if operation == "add":
         # A different Product is absent from the deletion's initial source set.
         new_product = Product.objects.get(pk=store_product.pk)
@@ -222,7 +226,7 @@ def test_mysql_farm_deletion_and_attachment_serialize(
             )
 
     deleting, attaching = run_in_lock_order(
-        lambda: delete_farm(farm_id=farm_id, actor=active_user),
+        lambda: delete_farm(farm_id=farm_id, actor=active_user, expected_revision=revision),
         attach,
         left_first=deletion_first,
         lock_model=lock_model,
@@ -231,12 +235,8 @@ def test_mysql_farm_deletion_and_attachment_serialize(
     assert Product.objects.count() == (2 if operation == "add" else 1)
     if deletion_first:
         deleting.result()
-        if operation == "add":
-            with pytest.raises(Farm.DoesNotExist):
-                attaching.result()
-        else:
-            with pytest.raises(FarmProduct.DoesNotExist):
-                attaching.result()
+        with pytest.raises(Farm.DoesNotExist):
+            attaching.result()
         assert not Farm.objects.filter(pk=farm_id).exists()
         assert not FarmProduct.objects.filter(farm_id=farm_id).exists()
         assert not FarmProductStockBatch.objects.filter(farm_product__farm_id=farm_id).exists()
@@ -244,7 +244,7 @@ def test_mysql_farm_deletion_and_attachment_serialize(
 
     receipt, created = attaching.result()
     assert created is True
-    with pytest.raises(FarmConflict, match="^farm_(in_use|product_changed)$"):
+    with pytest.raises(FarmConflict, match="^farm_product_changed$"):
         deleting.result()
     assert Farm.objects.filter(pk=farm_id).exists()
     source = FarmProduct.objects.get(
@@ -257,9 +257,10 @@ def test_mysql_farm_deletion_and_attachment_serialize(
         assert (source.version, source.supply_generation) == (1, 1)
         assert not source.stock_batches.exists()
     else:
-        assert receipt.resource_id == removed.pk == source.pk
+        assert (receipt.resource_id, receipt.created_count) == (farm_id, 1)
+        assert removed.pk == source.pk
         assert (source.version, source.supply_generation) == (3, 2)
-        assert source.stock_batches.get().supply_generation == 1
+        assert not source.stock_batches.exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -272,7 +273,7 @@ def test_mysql_farm_deletion_and_store_approval_serialize(
     farm_id = source.farm_id
     batch_id = source.stock_batches.get().pk
     # The backup lot expires first so the hold is assigned there. The original
-    # Farm can then retire its source without touching the pending reservation.
+    # Farm can then delete its untouched batch without touching the pending reservation.
     backup, _ = alternate_supply(
         store_product, active_user, {**stock_data, "end_date": stock_data["start_date"]}
     )
@@ -302,10 +303,7 @@ def test_mysql_farm_deletion_and_store_approval_serialize(
             remove_supply(source, active_user)
 
     def delete():
-        with transaction.atomic():
-            if deletion_first:
-                remove_supply(source, active_user)
-            delete_farm(farm_id=farm_id, actor=active_user)
+        delete_farm(farm_id=farm_id, actor=active_user)
 
     deleting, approving = run_in_lock_order(delete, approve, left_first=deletion_first)
     order.refresh_from_db()
@@ -343,7 +341,7 @@ def test_mysql_farm_deletion_and_store_approval_serialize(
 @pytest.mark.parametrize("delete_first", [True, False], ids=["delete-first", "patch-first"])
 @pytest.mark.parametrize("data", [{"name_en": "Edited Farm"}, {"is_active": False}])
 def test_mysql_farm_deletion_and_patch_serialize(store_product, active_user, delete_first, data):
-    source = remove_supply(store_product.farm_offers.get(), active_user)
+    source = store_product.farm_offers.get()
     farm = source.farm
     # Status PATCH and DELETE meet at Product; information PATCH meets DELETE at Farm.
     lock_model = Product if "is_active" in data else Farm
@@ -425,7 +423,7 @@ def test_mysql_farm_deletion_and_tracker_writes_serialize(
 @pytest.mark.django_db(transaction=True)
 @requires_mysql
 def test_mysql_concurrent_deletions_of_same_farm_only_commit_once(store_product, active_user):
-    source = remove_supply(store_product.farm_offers.get(), active_user)
+    source = store_product.farm_offers.get()
     farm_id = source.farm_id
     profile = create_growth_tracker_profile(farm_id=farm_id, actor=active_user, data={})
     delete = partial(delete_farm, farm_id=farm_id, actor=active_user)

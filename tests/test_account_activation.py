@@ -6,6 +6,7 @@ from django.db import DEFAULT_DB_ALIAS, IntegrityError, connections, transaction
 
 from identity.models import AccountStatus, AuditLog, IdentityEvent, User
 from identity.services import InvalidAccountTransition, transition_account
+from tests.db_assertions import rejected_by_check
 
 
 @pytest.mark.parametrize("mutation", ["disable_password", "remove_email"])
@@ -94,8 +95,9 @@ def test_confirmation_only_verifies_email_without_lifecycle_side_effects(status)
 @pytest.mark.parametrize("status", ["pending_activation", "pending_verification"])
 def test_database_rejects_retired_statuses(status):
     user = User.objects.create_user(email="member@example.com", name="Member")
-    with pytest.raises(IntegrityError), transaction.atomic():
-        User.objects.filter(pk=user.pk).update(status=status)
+    rows = User.objects.filter(pk=user.pk)
+    with rejected_by_check(rows, "identity_user_status_matches_is_active"):
+        rows.update(status=status)
     assert status not in AccountStatus.values
 
 
@@ -121,8 +123,9 @@ def test_suspend_reactivate_invalidates_old_session_hash_without_changing_passwo
 )
 def test_database_checks_remaining_status_matrix(invalid, is_active):
     user = User.objects.create_user(email="member@example.com", name="Member")
-    with pytest.raises(IntegrityError), transaction.atomic():
-        User.objects.filter(pk=user.pk).update(status=invalid, is_active=is_active)
+    rows = User.objects.filter(pk=user.pk)
+    with rejected_by_check(rows, "identity_user_status_matches_is_active"):
+        rows.update(status=invalid, is_active=is_active)
 
 
 @pytest.mark.django_db(transaction=True)

@@ -12,7 +12,7 @@ import pytest
 from django.contrib.auth.models import Group
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, connection, transaction
+from django.db import connection
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient, APIRequestFactory
@@ -39,6 +39,7 @@ from memberships.models import Membership, MembershipCycleQuota
 from referrals.services import assign_referrer, ensure_referral_account, point_balance
 from tests.admin_user_helpers import user_row
 from tests.csa_helpers import prepare_csa_user
+from tests.db_assertions import rejected_by_check
 from tests.test_admin_store_order_creation import create_recorded
 from tests.test_admin_store_order_quota import attach_active_membership, body_for
 from tests.test_csa_rounds import context as context
@@ -70,8 +71,9 @@ def completed(product, actor):
 def test_refunded_is_allowed_on_returned_orders(store_product, actor):
     order = completed(store_product, actor)
     StoreOrder.objects.filter(pk=order.pk).update(status="returned", payment_status="refunded")
-    with pytest.raises(IntegrityError), transaction.atomic():
-        StoreOrder.objects.filter(pk=order.pk).update(status="completed")
+    rows = StoreOrder.objects.filter(pk=order.pk)
+    with rejected_by_check(rows, "store_order_(refunded_cancelled|completed_settled)"):
+        rows.update(status="completed")
 
 
 def test_returned_order_cannot_be_deleted(store_product, actor):
@@ -537,6 +539,7 @@ def test_two_admins_approving_at_once_return_the_order_once(store_product, actor
                 idempotency_key=uuid.uuid4(),
                 allocations=choices,
                 reason="Dập",
+                refund_confirmed=True,
             )
             return "approved"
         except StoreOrderError as error:

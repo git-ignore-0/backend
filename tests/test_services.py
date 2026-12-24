@@ -1,8 +1,8 @@
 import pytest
-from django.db import IntegrityError, transaction
 
 from identity.models import AccountStatus, IdentityEvent, User
 from identity.services import InvalidAccountTransition, transition_account
+from tests.db_assertions import rejected_by_check
 
 
 @pytest.mark.django_db
@@ -53,8 +53,9 @@ def test_anonymized_identity_is_terminal(active_user):
 
 @pytest.mark.django_db
 def test_database_rejects_status_and_is_active_mismatch(active_user):
-    with pytest.raises(IntegrityError), transaction.atomic():
-        User.objects.filter(pk=active_user.pk).update(
+    rows = User.objects.filter(pk=active_user.pk)
+    with rejected_by_check(rows, "identity_user_status_matches_is_active"):
+        rows.update(
             status=AccountStatus.SUSPENDED,
             is_active=True,
         )

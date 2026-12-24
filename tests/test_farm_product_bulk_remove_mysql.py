@@ -15,7 +15,7 @@ from farms import services
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships import csa_rounds
 from memberships.models import CSAQuotaHold, CSASelection, CSAStockHold
-from tests.farm_source_helpers import readd_source, remove_source
+from tests.farm_source_helpers import grant_store_approval, readd_source, remove_source
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save as save_selection
 from tests.test_farm_bulk_supply_mysql import run_at_receipt_insert
@@ -164,7 +164,8 @@ def test_bulk_and_single_remove_serialize_on_shared_source(active_user, bulk_fir
     else:
         assert single.result().pk == source.pk
         assert_item_conflict(bulk, "farm_product_version_conflict", source, index=1)
-        assert not removal_receipts().exists()
+        receipt = removal_receipts().get()
+        assert (receipt.resource_id, receipt.created_count) == (farm.pk, 1)
     assert_removal(source, removed=True, version=2)
     assert_removal(other, removed=bulk_first, version=2 if bulk_first else 1)
 
@@ -174,6 +175,7 @@ def test_bulk_remove_rechecks_source_state_during_readd(store_product, active_us
     source = store_product.farm_offers.get()
     batch_id = source.stock_batches.get().pk
     source = remove_source(**source_command(source, active_user))
+    previous_receipt = removal_receipts().get()
     other = make_source(source.farm)
 
     bulk, readd = run_in_lock_order(
@@ -190,13 +192,13 @@ def test_bulk_remove_rechecks_source_state_during_readd(store_product, active_us
     assert_item_conflict(bulk, code, source, index=1)
     receipt, created = readd.result()
     assert created is True
-    assert receipt.resource_id == source.pk
+    assert (receipt.resource_id, receipt.created_count) == (source.farm_id, 1)
     assert_source_state(source, removed=False, version=3, generation=2)
     assert source.stock_batches.get().pk == batch_id
     assert active_product_stock_totals([source.product_id]).get(source.product_id, 0) == 0
     assert source_events(source, "readd") == source_events(source, "remove") == 1
     assert_removal(other, removed=False, version=1)
-    assert not removal_receipts().exists()
+    assert removal_receipts().get() == previous_receipt
 
 
 @pytest.mark.parametrize("bulk_first", [True, False], ids=["bulk-first", "batch-first"])
@@ -239,7 +241,8 @@ def test_bulk_remove_serializes_with_stock_batch_writers(
         else:
             assert written.pk == batch.pk
     created_before_remove = not bulk_first and operation == "create"
-    if created_before_remove:
+    revision_changed = not bulk_first and operation in {"create", "update"}
+    if revision_changed:
         assert_item_conflict(bulk, "farm_product_version_conflict", source, index=1)
         assert not removal_receipts().exists()
     else:
@@ -251,10 +254,8 @@ def test_bulk_remove_serializes_with_stock_batch_writers(
         not bulk_first and operation == "cancel",
     )
     assert source.stock_batches.count() == (2 if created_before_remove else 1)
-    assert_removal(source, removed=not created_before_remove, version=2)
-    assert_removal(
-        other, removed=not created_before_remove, version=1 if created_before_remove else 2
-    )
+    assert_removal(source, removed=not revision_changed, version=2)
+    assert_removal(other, removed=not revision_changed, version=1 if revision_changed else 2)
 
 
 @pytest.mark.parametrize("bulk_first", [True, False], ids=["bulk-first", "checkout-first"])
@@ -294,6 +295,7 @@ def test_bulk_remove_preserves_concurrent_checkout_reservations(
 def test_bulk_remove_preserves_assigned_then_allocated_stock(
     store_product, active_user, checkout_operation, bulk_first
 ):
+    grant_store_approval(active_user)
     order, _, created = checkout_operation()
     assert created is True
     line = order.lines.get()
@@ -400,16 +402,14 @@ def test_farm_delete_rechecks_sources_after_bulk_remove(active_user, bulk_first)
         left_first=bulk_first,
     )
 
-    assert_committed(bulk, farm.pk, 2)
+    deletion.result()
     if bulk_first:
-        deletion.result()
-        assert not Farm.objects.filter(pk=farm.pk).exists()
-        assert not FarmProduct.objects.filter(farm_id=farm.pk).exists()
-        for source in sources:
-            assert source_events(source, "remove") == 1
+        assert_committed(bulk, farm.pk, 2)
     else:
-        with pytest.raises(services.FarmConflict, match="^farm_in_use$"):
-            deletion.result()
-        assert Farm.objects.filter(pk=farm.pk).exists()
-        for source in sources:
-            assert_removal(source, removed=True, version=2)
+        with pytest.raises(Farm.DoesNotExist):
+            bulk.result()
+        assert not removal_receipts().exists()
+    assert not Farm.objects.filter(pk=farm.pk).exists()
+    assert not FarmProduct.objects.filter(farm_id=farm.pk).exists()
+    for source in sources:
+        assert source_events(source, "remove") == int(bulk_first)

@@ -314,11 +314,10 @@ def test_admin_shipping_address_requires_version_and_preserves_identical_retries
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(connection.vendor != "sqlite", reason="SQLite read-to-write upgrade contention")
 def test_concurrent_sqlite_admin_shipping_writes_retry_transaction(
     admin_api, access_token, customer, default_supported_shipping_area, monkeypatch
 ):
-    if connection.vendor != "sqlite":
-        pytest.skip("SQLite read-to-write upgrade contention")
     barrier = Barrier(2, timeout=10)
     attempt = local()
     save_address = ShippingAddress.save
@@ -356,7 +355,10 @@ def test_mysql_shipping_write_locks_actor_shared_before_later_target(
     if connection.vendor != "mysql":
         pytest.skip("MySQL shared lock syntax")
     customer = User.objects.create_user(
-        id=UUID(int=active_user.pk.int + 1), email="lock-review@example.com", status="active"
+        id=UUID(int=active_user.pk.int + 1),
+        email="lock-review@example.com",
+        name="Customer",
+        status="active",
     )
     MemberProfile.objects.create(user=customer, phone_number="0901234567")
     with CaptureQueriesContext(connection) as queries:

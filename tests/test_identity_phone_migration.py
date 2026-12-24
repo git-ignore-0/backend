@@ -334,12 +334,14 @@ def test_blank_legacy_email_addresses_do_not_collide_or_gain_verification(legacy
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.skipif(
+    connection.vendor != "sqlite",
+    reason="Portable collation simulation uses SQLite; actual MySQL metadata needs MySQL",
+)
 def test_email_preflight_respects_database_collation_before_ddl(legacy_schema, monkeypatch):
     import unicodedata
     from importlib import import_module
 
-    if connection.vendor != "sqlite":
-        pytest.skip("Portable collation simulation uses SQLite; actual MySQL metadata needs MySQL")
     migration = import_module("identity.migrations.0004_phone_identity_activation")
 
     def key(text):
