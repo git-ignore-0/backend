@@ -453,6 +453,32 @@ def test_historical_admin_weight_uses_historical_rate_and_no_stock(admin, weight
     assert not StoreStockMovement.objects.exists()
 
 
+def weight_quote(admin, product, quantity, *, kind="new"):
+    body = order_body(product, kind=kind, quantity=quantity)
+    body["lines"][0]["sale_mode"] = "weight"
+    return admin.post("/api/v1/admin/store-orders/quote", body, format="json", **WEIGHT_CONTRACT)
+
+
+def test_admin_waiting_weight_order_keeps_the_minimum_quantity(admin, weight_product):
+    below = weight_quote(admin, weight_product, 499)
+    assert below.status_code == 400, below.data
+    error = below.json()["errors"][0]
+    assert (error["code"], error["context"]["min_order_quantity"]) == (
+        "store_quantity_invalid",
+        500,
+    )
+    assert weight_quote(admin, weight_product, 500).status_code == 200
+
+
+def test_admin_weight_sale_switch_off_blocks_waiting_orders_only(admin, weight_product, settings):
+    settings.COMMERCE_WEIGHT_ENABLED = False
+    waiting = weight_quote(admin, weight_product, 500)
+    assert waiting.status_code == 409, waiting.data
+    assert waiting.json()["errors"][0]["code"] == "commerce_weight_disabled"
+    # A delivered order records a sale that already happened.
+    assert weight_quote(admin, weight_product, 500, kind="historical").status_code == 200
+
+
 def test_admin_weight_checkout_rechecks_delivery_date_after_receipt_claim(
     admin, weight_product, payment_settings, monkeypatch
 ):
