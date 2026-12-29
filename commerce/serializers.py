@@ -23,6 +23,7 @@ from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.stock_status import StockStatus
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone
 from config.sorting import sort_choices
+from identity.models import User
 from members.administrative_units import province_exists, ward_choices
 from memberships.quota_points import POINT_INPUT_ERROR, is_allowed_point_input
 
@@ -418,6 +419,15 @@ class StoreCheckoutLineSerializer(StoreSaleLineSerializer):
 
 class StoreGuestAddressSerializer(ShippingAddressSerializer):
     pass
+
+
+class GuestAccountSerializer(StoreGuestAddressSerializer):
+    # An account name is shorter than a guest's.
+    recipient_name = serializers.CharField(
+        max_length=User._meta.get_field("name").max_length, trim_whitespace=True
+    )
+    idempotency_key = serializers.UUIDField()
+    password1 = serializers.CharField(write_only=True, trim_whitespace=False)
 
 
 class GuestContactQuerySerializer(StrictSerializer):

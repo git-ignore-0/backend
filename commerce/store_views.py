@@ -24,7 +24,12 @@ from commerce.admin_store_orders import (
     quote_admin_store_order,
 )
 from commerce.contract import commerce_contract, store_purchase_serializer_context
-from commerce.guest_contacts import create_contact, delete_contact, update_contact
+from commerce.guest_contacts import (
+    create_account_from_contact,
+    create_contact,
+    delete_contact,
+    update_contact,
+)
 from commerce.models import (
     GuestContact,
     StoreGuestLookupSession,
@@ -47,6 +52,7 @@ from commerce.serializers import (
     AdminStoreOrderFarmOptionsSerializer,
     AdminStoreOrderQuerySerializer,
     AdminStoreOrderQuoteSerializer,
+    GuestAccountSerializer,
     GuestContactQuerySerializer,
     PublicStoreLocaleSerializer,
     StoreActionSerializer,
@@ -114,6 +120,8 @@ from config.phones import InvalidPhoneNumber, normalize_vietnam_phone, phone_sea
 from config.sorting import sort_ordering
 from content.creation_receipts import creation_receipt_meta, find_creation_receipt
 from content.permissions import IsWebsiteAdmin
+from identity.admin_api import AdminAccountPasswordAPIView
+from identity.serializers import AccountSummarySerializer
 from memberships.csa_payloads import round_payload, selection_payload
 from memberships.permissions import HasMembershipSelfScopes
 from memberships.throttles import StoreVoucherThrottle
@@ -162,6 +170,8 @@ def store_error(error):
         "store_membership_frozen",
         "commerce_weight_disabled",
         "store_guest_contact_exists",
+        "store_guest_contact_changed",
+        "store_guest_account_exists",
     }:
         http_status = status.HTTP_409_CONFLICT
     else:
@@ -873,6 +883,30 @@ class AdminGuestContactDetailView(AdminGuestContactView):
         except StoreOrderError as error:
             return store_error(error)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminGuestContactAccountView(AdminAccountPasswordAPIView):
+    """Create an account from a saved guest; the guest then leaves the list."""
+
+    def post(self, request, contact_id):
+        serializer = GuestAccountSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        values = dict(serializer.validated_data)
+        key, password = values.pop("idempotency_key"), values.pop("password1")
+        try:
+            user, created = create_account_from_contact(
+                actor=request.user,
+                contact_id=contact_id,
+                key=key,
+                values=values,
+                password=password,
+            )
+        except StoreOrderError as error:
+            return store_error(error)
+        return Response(
+            {"data": AccountSummarySerializer(user).data},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
 
 
 class AdminStoreOrderDetailView(StoreAPIView):

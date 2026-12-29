@@ -46,6 +46,10 @@ urlpatterns = [
         "admin/store-guest-contacts/<uuid:contact_id>",
         store_views.AdminGuestContactDetailView.as_view(),
     ),
+    path(
+        "admin/store-guest-contacts/<uuid:contact_id>/account",
+        store_views.AdminGuestContactAccountView.as_view(),
+    ),
     path("admin/store-orders", store_views.AdminStoreOrderListView.as_view()),
     path("admin/store-orders/quote", store_views.AdminStoreOrderQuoteView.as_view()),
     path("admin/store-orders/farm-options", store_views.AdminStoreOrderFarmOptionsView.as_view()),

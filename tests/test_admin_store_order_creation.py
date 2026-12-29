@@ -13,6 +13,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from commerce.models import (
+    STORE_CHECKOUT_MAX_LINES,
     ShippingAddress,
     StoreOrder,
     StoreOrderAction,
@@ -674,6 +675,16 @@ def test_recorded_field_matrix_by_status(admin, store_product, status, change, f
         else:
             body[key] = value
     assert field in quote_body(admin, body, code=400)
+
+
+def test_quote_rejects_more_lines_than_checkout_allows(admin, store_product):
+    body = recorded_body(store_product)
+    line = body["lines"][0]
+    # Distinct Products, so only the number of lines can be wrong.
+    body["lines"] += [{**line, "product_id": str(uuid4())} for _ in range(STORE_CHECKOUT_MAX_LINES)]
+    error = quote_body(admin, body, code=400)
+    assert set(error) == {"lines"}
+    assert set(error["lines"]) == {"non_field_errors"}
 
 
 def test_delivered_line_rejects_farm_and_waiting_quote_does_not_require_one(admin, store_product):
