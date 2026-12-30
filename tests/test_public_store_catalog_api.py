@@ -6,11 +6,12 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
-from rest_framework.test import APIClient
+from rest_framework.test import APIClient, APIRequestFactory
 
 from commerce.models import Category, CategoryTranslation, Product, ProductTranslation
+from commerce.public_catalog import public_product_payload, public_product_queryset
 from commerce.services import update_product
-from content.models import MediaAsset
+from content.models import MediaAsset, TrackerFarm
 from farms.models import Farm, FarmProduct, FarmProductStockBatch
 from memberships.models import Product as MembershipProduct
 from memberships.models import ProductTranslation as MembershipProductTranslation
@@ -328,7 +329,14 @@ def test_public_store_detail_returns_description_and_active_supplier_summaries()
     assert response.status_code == 200
     row = response.json()["data"]
     assert row["description"] == "Full description"
-    assert row["suppliers"] == [{"id": str(visible.pk), "name": "Farm A", "location": "Da Lat"}]
+    assert row["suppliers"] == [
+        {
+            "id": str(visible.pk),
+            "name": "Farm A",
+            "location": "Da Lat",
+            "tracker_farm_id": None,
+        }
+    ]
     assert row["csa_quota_group"] == {
         "id": str(quota_group.pk),
         "name": "Vegetables",
@@ -338,6 +346,46 @@ def test_public_store_detail_returns_description_and_active_supplier_summaries()
     assert "csa_quota_cost" not in row
     assert "is_published" not in row
     assert "weekly_supplies" not in row
+
+
+@pytest.mark.django_db
+def test_public_store_detail_links_suppliers_to_visible_tracker_profiles(
+    django_assert_num_queries,
+):
+    root = make_category("vegetables")
+    middle = make_category("greens", parent=root)
+    product = make_product("spinach", make_category("leafy", parent=middle))
+    profiles = {}
+    for name, visible in (("A shown", True), ("B hidden", False), ("C none", None)):
+        values = {
+            "name_vi": name,
+            "name_en": name,
+            "location_vi": "Đà Lạt",
+            "location_en": "Da Lat",
+        }
+        farm = Farm.objects.create(**values)
+        FarmProduct.objects.create(farm=farm, product=product, is_active=True)
+        if visible is not None:
+            profiles[name] = TrackerFarm.objects.create(farm=farm, is_visible=visible, **values)
+
+    client = APIClient()
+    detail = client.get("/api/v1/public/store-products/spinach?locale=en").json()["data"]
+    listed = client.get("/api/v1/public/store-products?locale=en").json()["data"][0]
+
+    assert [(item["name"], item["tracker_farm_id"]) for item in detail["suppliers"]] == [
+        ("A shown", str(profiles["A shown"].pk)),
+        ("B hidden", None),
+        ("C none", None),
+    ]
+    assert detail["category"]["root_slug"] == "vegetables"
+    # The list card shows no Farm Tracker link, so its contract stays as it was.
+    assert "root_slug" not in listed["category"]
+    assert all("tracker_farm_id" not in item for item in listed["suppliers"])
+
+    (item,) = public_product_queryset(detail=True).filter(pk=product.pk)
+    item.available_quantity = 0
+    with django_assert_num_queries(0):
+        public_product_payload(item, APIRequestFactory().get("/"), "en", detail=True)
 
 
 @pytest.mark.django_db

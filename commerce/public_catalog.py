@@ -92,7 +92,7 @@ def _read_products_with_capacity(products, *, window=None):
 def with_public_product_details(products, *, detail=False):
     active_suppliers = FarmProduct.objects.filter(
         removed_at__isnull=True, farm__is_active=True
-    ).select_related("farm")
+    ).select_related("farm", *(["farm__tracker_profile"] if detail else []))
     return products.select_related(
         "category",
         "category__parent",
@@ -185,6 +185,18 @@ def _farm_location(farm, locale):
     return farm.location_vi if locale == "vi" else farm.location_en
 
 
+def _public_tracker_farm_id(farm):
+    """The Farm's public Farm Tracker profile, or None when the Tracker does not list it."""
+    profile = getattr(farm, "tracker_profile", None)
+    return str(profile.pk) if profile and profile.is_visible else None
+
+
+def _root_category(category):
+    while category.parent:
+        category = category.parent
+    return category
+
+
 def _public_media_payload(asset, request):
     payload = media_payload(asset, request)
     return {
@@ -252,7 +264,14 @@ def public_product_payload(product, request, locale, *, detail=False, contract_v
         {
             "id": str(offer.farm_id),
             "name": _farm_name(offer.farm, locale),
-            **({"location": _farm_location(offer.farm, locale)} if detail else {}),
+            **(
+                {
+                    "location": _farm_location(offer.farm, locale),
+                    "tracker_farm_id": _public_tracker_farm_id(offer.farm),
+                }
+                if detail
+                else {}
+            ),
         }
         for offer in offers
     ]
@@ -279,6 +298,7 @@ def public_product_payload(product, request, locale, *, detail=False, contract_v
             "id": str(product.category_id),
             "slug": product.category.slug,
             "name": category_translation.name,
+            **({"root_slug": _root_category(product.category).slug} if detail else {}),
         },
         "primary_image": (
             _public_media_payload(product.primary_image, request) if product.primary_image else None
