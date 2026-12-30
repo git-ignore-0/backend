@@ -415,8 +415,8 @@ def test_mysql_checkout_and_quota_cancel_by_same_user_do_not_deadlock(
             member_locked.set()
             assert identity_locked.wait(timeout=10)
 
-    def observe_checkout_identity(user):
-        lock_identity(user)
+    def observe_checkout_identity(user, *, actor=None):
+        lock_identity(user, actor=actor)
         if getattr(state, "checkout", False):
             identity_locked.set()
 

@@ -14,6 +14,7 @@ from commerce.models import CoinTransaction, StoreOrder, StoreOrderAction
 from commerce.serializers import StoreRecordPaymentSerializer
 from commerce.store_lines_edit import edit_store_order_lines, preview_store_order_line_edit
 from commerce.store_returns import approve_store_return
+from identity.models import User
 from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import guest_payload, make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
@@ -343,13 +344,17 @@ def test_editing_locks_the_order_without_its_buyer(pay_with, admin):
     with CaptureQueriesContext(connection) as queries:
         edit(order, admin, 1)
 
+    # Quoted by the database's own rule: MySQL and SQLite use different marks.
+    orders, users = (
+        connection.ops.quote_name(model._meta.db_table) for model in (StoreOrder, User)
+    )
     reads = [
         query["sql"]
         for query in queries
-        if query["sql"].startswith("SELECT") and 'FROM "commerce_storeorder" ' in query["sql"]
+        if query["sql"].startswith("SELECT") and f"FROM {orders} " in query["sql"]
     ]
     assert reads
-    assert not [sql for sql in reads if '"identity_user"' in sql]
+    assert not [sql for sql in reads if users in sql]
 
 
 def test_coins_go_round_from_a_return_to_the_next_order(
