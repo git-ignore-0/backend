@@ -380,13 +380,15 @@ def attach_active_membership(user, product):
         granted_units=4,
         remaining_units=4,
     )
-    ShippingAddress.objects.create(
+    ShippingAddress.objects.get_or_create(
         user=user,
-        recipient_name=user.name,
-        phone_number=user.login_phone_number,
-        province_code=PROVINCE,
-        ward_code=WARD,
-        address="Số 12 Nguyễn Huệ",
+        defaults={
+            "recipient_name": user.name,
+            "phone_number": user.login_phone_number,
+            "province_code": PROVINCE,
+            "ward_code": WARD,
+            "address": "Số 12 Nguyễn Huệ",
+        },
     )
     return membership
 
