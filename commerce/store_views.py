@@ -72,6 +72,7 @@ from commerce.serializers import (
     StoreQuoteSerializer,
     StoreRecordPaymentSerializer,
     StoreReturnApproveSerializer,
+    StoreReturnPreviewSerializer,
     StoreReturnRejectSerializer,
     StoreReturnRequestSerializer,
     StrictSerializer,
@@ -97,6 +98,7 @@ from commerce.store_orders import (
     order_overdue,
     overdue_csa_order_filter,
     overdue_order_q,
+    partially_returned,
     prefetch_invoice_names,
     prepare_store_order,
     preview_store_quote,
@@ -111,9 +113,9 @@ from commerce.store_orders import (
 from commerce.store_proxy import trusted_store_client_ip
 from commerce.store_returns import (
     approve_store_return,
+    preview_store_return,
     reject_store_return,
     request_store_return,
-    return_preview,
     return_request_payload,
 )
 from config.phones import InvalidPhoneNumber, normalize_vietnam_phone, phone_search
@@ -160,7 +162,7 @@ def store_error(error):
         "store_order_delete_paid",
         "store_order_delete_returned",
         "store_return_exists",
-        "store_return_allocation_incomplete",
+        "store_return_refund_changed",
         "store_return_restock_closed_batch",
         "store_return_window_closed",
         "store_allocation_stale",
@@ -311,6 +313,8 @@ def order_payload(
         "shipping_discount_reason": order.shipping_discount_reason or None,
         "total_vnd": str(order.total_vnd),
         "ordered_total_vnd": str(order.ordered_total_vnd),
+        "coins_used": str(order.coins_used),
+        "amount_due_vnd": str(order.amount_due_vnd),
         "server_time": now.isoformat(),
         # Steps an order skipped have no timestamp, so clients leave them out.
         "confirmed_at": _timestamp(order.confirmed_at),
@@ -325,6 +329,7 @@ def order_payload(
         "payment_received_by": _actor(order.payment_received_by_id),
         "cancelled_at": _timestamp(order.cancelled_at),
         "returned_at": _timestamp(order.returned_at),
+        "partially_returned": partially_returned(order),
         "cancelled_by": _actor(order.cancelled_by_id),
         "cancellation_reason": order.cancellation_reason or None,
         "reconciliation_note": order.reconciliation_note,
@@ -338,7 +343,7 @@ def order_payload(
         viewer, "pk", None
     )
     if admin or admin_list or is_buyer:
-        result["return_request"] = return_request_payload(order, request)
+        result["return_request"] = return_request_payload(order, request, lines)
     csa = getattr(order, "csa_selection", None)
     if csa:
         result["csa"] = {"round": round_payload(csa.round), "selection": selection_payload(csa)}
@@ -358,7 +363,6 @@ def order_payload(
             modes = {str(line.pk): line.sale_mode_snapshot for line in lines}
             for row in inventory["lines"]:
                 row["sale_mode"] = modes[row["line_id"]]
-        result["return_preview"] = return_preview(order)
         result["allocation_suggestion"] = inventory.pop("suggestion")
         result["source_inventory"] = inventory
         result["allocations"] = []
@@ -411,6 +415,7 @@ def order_list_queryset(rows, *, admin=False):
     return rows.prefetch_related(
         "csa_selection__lines",
         "return_request__images__asset",
+        "return_request__lines",
         Prefetch(
             "lines",
             queryset=StoreOrderLine.objects.select_related("product__primary_image").order_by(
@@ -1097,6 +1102,25 @@ class AdminStoreOrderCancelView(AdminStoreOrderActionView):
 
     def run(self, **kwargs):
         return cancel_store_order(**kwargs)
+
+
+class AdminStoreOrderReturnPreviewView(StoreAPIView):
+    """What taking these products back would refund, and which goods may return to stock."""
+
+    permission_classes = [IsWebsiteAdmin]
+
+    def post(self, request, order_id):
+        serializer = StoreReturnPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            data = preview_store_return(
+                order_id=order_id,
+                contract_version=commerce_contract(request),
+                **serializer.validated_data,
+            )
+        except StoreOrderError as error:
+            return store_error(error)
+        return no_store(Response({"data": data}))
 
 
 class AdminStoreOrderReturnApproveView(AdminStoreOrderActionView):

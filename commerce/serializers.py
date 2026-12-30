@@ -18,6 +18,7 @@ from commerce.models import (
     StoreOrderStatus,
     StorePaymentMethod,
     StorePaymentStatus,
+    StoreReturnDisposition,
 )
 from commerce.sale_quantity import MAX_BASE_QUANTITY, SaleMode
 from commerce.stock_status import StockStatus
@@ -470,10 +471,21 @@ class StoreCheckoutSerializer(CustomerNoteSerializer):
         min_value=0, max_value=MAX_POSITIVE_BIG_INTEGER
     )
     expected_total_vnd = serializers.IntegerField(min_value=0, max_value=MAX_POSITIVE_BIG_INTEGER)
+    # The coins the buyer agreed to spend; left out when they spend none.
+    expected_coins_used = serializers.IntegerField(
+        min_value=1, max_value=MAX_POSITIVE_BIG_INTEGER, required=False
+    )
     shipping_address_updated_at = serializers.DateTimeField(required=False)
     shipping_address_version = serializers.RegexField(
         r"\A[a-f0-9]{64}\Z", max_length=64, required=False, trim_whitespace=False
     )
+
+    def validate(self, attrs):
+        if "guest" in attrs and "expected_coins_used" in attrs:
+            raise serializers.ValidationError(
+                {"expected_coins_used": "Only allowed for orders of an account."}
+            )
+        return super().validate(attrs)
 
 
 class StoreOrderMoneyField(serializers.IntegerField):
@@ -531,6 +543,8 @@ class AdminStoreOrderQuoteSerializer(CustomerNoteSerializer):
         min_value=0, max_value=MAX_STORE_ORDER_AMOUNT_VND, required=False
     )
     coupon_code = StoreCouponCodeField(required=False, max_length=64)
+    # Sent only by clients that show coins; the quote then reports how many it would spend.
+    use_coins = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
         if ("buyer_user_id" in attrs) == ("guest" in attrs):
@@ -540,6 +554,10 @@ class AdminStoreOrderQuoteSerializer(CustomerNoteSerializer):
         if "coupon_code" in attrs and (delivered or "guest" in attrs):
             raise serializers.ValidationError(
                 {"coupon_code": "Only allowed for preparing orders of an account."}
+            )
+        if "use_coins" in attrs and "guest" in attrs:
+            raise serializers.ValidationError(
+                {"use_coins": "Only allowed for orders of an account."}
             )
         if delivered:
             if "delivered_at" not in attrs:
@@ -736,31 +754,50 @@ class StoreActionSerializer(StrictSerializer):
     idempotency_key = serializers.UUIDField()
 
 
+class StoreReturnLineSerializer(StrictSerializer):
+    line_id = serializers.UUIDField()
+    quantity = StoreOrderQuantityField(min_value=1, max_value=MAX_BASE_QUANTITY)
+
+
+class StoreReturnLinesField(serializers.JSONField):
+    """The returned products as JSON text, since the pictures make the request multipart."""
+
+    def to_internal_value(self, data):
+        rows = StoreReturnLineSerializer(
+            data=super().to_internal_value(data), many=True, allow_empty=False, max_length=500
+        )
+        rows.is_valid(raise_exception=True)
+        return rows.validated_data
+
+
 class StoreReturnRequestSerializer(StoreActionSerializer):
     reason = LineFeedCharField(max_length=1000, trim_whitespace=True)
+    # Without them the whole order is meant, as websites sent before products could be chosen.
+    lines = StoreReturnLinesField(required=False)
     images = serializers.ListField(
         child=serializers.FileField(), min_length=1, max_length=3, allow_empty=False
     )
 
 
-class StoreReturnAllocationSerializer(StrictSerializer):
-    allocation_id = serializers.UUIDField()
-    disposition = serializers.ChoiceField(choices=["restock", "discard"])
+class StoreReturnPreviewSerializer(StrictSerializer):
+    lines = StoreReturnLineSerializer(many=True, max_length=500)
+
+
+class StoreReturnApprovedLineSerializer(StoreReturnLineSerializer):
+    # Left out for orders that never took Farm stock.
+    disposition = serializers.ChoiceField(choices=StoreReturnDisposition.choices, required=False)
 
 
 class StoreReturnApproveSerializer(StoreActionSerializer):
-    allocations = StoreReturnAllocationSerializer(many=True, max_length=500)
-    # Only for a buyer without an account, who cannot send the request themselves.
+    lines = StoreReturnApprovedLineSerializer(many=True, max_length=500)
+    # The total the Admin saw in the preview.
+    expected_refund_vnd = serializers.IntegerField(min_value=0, max_value=MAX_POSITIVE_BIG_INTEGER)
+    # Only when the buyer sent no request: why the Admin records the return.
     reason = serializers.CharField(
         max_length=1000, allow_blank=True, default="", trim_whitespace=True
     )
-    # Required when money is refunded: the Admin has paid it back.
+    # Required when a buyer without an account gets money: the Admin has paid it back.
     refund_confirmed = serializers.BooleanField(default=False)
-
-    def validate_allocations(self, value):
-        if len(value) != len({item["allocation_id"] for item in value}):
-            raise serializers.ValidationError("Each allocation may appear only once.")
-        return value
 
 
 class StoreReturnRejectSerializer(StoreActionSerializer):
@@ -774,7 +811,10 @@ class StoreCancelSerializer(StoreActionSerializer):
 
 
 class StoreRecordPaymentSerializer(StoreActionSerializer):
-    payment_method = serializers.ChoiceField(choices=StorePaymentMethod.choices)
+    # Money only: the system records coins itself.
+    payment_method = serializers.ChoiceField(
+        choices=[StorePaymentMethod.BANK_TRANSFER, StorePaymentMethod.CASH]
+    )
     note = serializers.CharField(
         max_length=2000, allow_blank=True, default="", trim_whitespace=True
     )

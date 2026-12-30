@@ -36,6 +36,7 @@ from commerce.models import (
     StoreOrderLine,
     StoreOrderSource,
     StoreOrderStatus,
+    StorePaymentMethod,
     StorePaymentStatus,
     StoreQuotaReservation,
     StoreReturnRequest,
@@ -46,6 +47,7 @@ from commerce.models import (
     StoreStockMovementKind,
     StoreStockReservation,
 )
+from commerce.order_coins import release_order_coins, spend_order_coins
 from commerce.sale_quantity import (
     SaleMode,
     line_subtotal_vnd,
@@ -104,7 +106,7 @@ from referrals.store_rewards import (
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 
-# How long after delivery the buyer may ask to return an order.
+# How long after an order is completed the buyer may ask to return it.
 RETURN_WINDOW = timedelta(hours=48)
 
 # The lifecycle in one place: the statuses each action starts from, then what each
@@ -219,6 +221,14 @@ ADMIN_ORDER_ACTIONS = (
 )
 
 
+def _took_money(order):
+    """Whether money, not only coins, has reached the shop: it is paid back by hand."""
+    return (
+        order.payment_status in PAID_PAYMENT_STATUSES
+        and order.payment_method != StorePaymentMethod.COINS
+    )
+
+
 def order_action_allowed(order, action):
     if order.deleted_at is not None or action in SOURCE_EXCLUDED_ACTIONS[order.source]:
         return False
@@ -227,18 +237,15 @@ def order_action_allowed(order, action):
     if action == "record_payment":
         return order.payment_status == StorePaymentStatus.UNCONFIRMED
     if action == "delete":
-        return (
-            order.payment_status not in PAID_PAYMENT_STATUSES
-            and getattr(order, "return_request", None) is None
-        )
+        return not _took_money(order) and getattr(order, "return_request", None) is None
     if action == "request_return":
         return getattr(order, "return_request", None) is None and return_window_open(order)
     if action in ("approve_return", "reject_return"):
         record = getattr(order, "return_request", None)
         if record is not None:
             return record.status == StoreReturnStatus.PENDING
-        # A buyer without an account cannot ask, so the Admin records their return.
-        return action == "approve_return" and order.buyer_user_id is None
+        # Many buyers call or bring the goods, so the Admin may record a return for anyone.
+        return action == "approve_return"
     if action == "confirm":
         # A member reselecting has not settled what the order holds yet.
         csa = getattr(order, "csa_selection", None)
@@ -247,7 +254,21 @@ def order_action_allowed(order, action):
 
 
 def return_window_open(order):
-    return order.delivered_at is not None and timezone.now() < order.delivered_at + RETURN_WINDOW
+    """An order completes once it is delivered and paid, whichever comes last."""
+    if order.delivered_at is None:
+        return False
+    completed_at = max(order.delivered_at, order.payment_received_at or order.delivered_at)
+    return timezone.now() < completed_at + RETURN_WINDOW
+
+
+def partially_returned(order):
+    """Some products came back and the rest of the order stands."""
+    record = getattr(order, "return_request", None)
+    return (
+        order.status == StoreOrderStatus.COMPLETED
+        and record is not None
+        and record.status == StoreReturnStatus.APPROVED
+    )
 
 
 def allowed_order_actions(order, *, admin, viewer=None):
@@ -274,7 +295,7 @@ def store_order_payment_qr(order):
     """
     if (
         order.payment_status != StorePaymentStatus.UNCONFIRMED
-        or not order.total_vnd
+        or not order.amount_due_vnd
         or order.status not in ORDER_ACTION_STATUSES["record_payment"]
     ):
         return None
@@ -289,13 +310,13 @@ def store_order_payment_qr(order):
         "bank_name": account.bank_name,
         "account_number": account.account_number,
         "account_name": account.account_name,
-        "amount_vnd": order.total_vnd,
+        "amount_vnd": order.amount_due_vnd,
         "transfer_content": order.reference_code,
         "qr_payload": transfer_qr_payload(
             bank_bin=account.bank_bin,
             account_number=account.account_number,
             account_name=account.account_name,
-            amount=order.total_vnd,
+            amount=order.amount_due_vnd,
             content=order.reference_code,
         ),
     }
@@ -1079,6 +1100,9 @@ def _create_store_checkout(*, user, payload, key, fingerprint):
         )
     if benefit:
         benefit["decided_at"] = now.isoformat()
+    coins_used = payload.get("expected_coins_used", 0)
+    if coins_used > total:
+        raise StoreOrderError("store_requote_required", context={"reason": "coins_changed"})
     order = StoreOrder.objects.create(
         id=order_id,
         source=StoreOrderSource.CUSTOMER,
@@ -1100,6 +1124,7 @@ def _create_store_checkout(*, user, payload, key, fingerprint):
         ordered_subtotal_vnd=subtotal,
         ordered_discount_amount_vnd=quote["discount"],
         ordered_total_vnd=total,
+        coins_used=coins_used,
         delivery_date=quote["delivery_date"],
         customer_note=payload.get("customer_note", ""),
         shipping_benefit_snapshot=benefit,
@@ -1147,6 +1172,8 @@ def _create_store_checkout(*, user, payload, key, fingerprint):
             consume_coupon(coupon=quote["coupon"], user=user, store_order=order)
         except CouponError as error:
             raise StoreOrderError(error.code) from error
+    if not spend_order_coins(order, actor=user):
+        raise StoreOrderError("store_requote_required", context={"reason": "coins_changed"})
     return order, guest_token, True
 
 
@@ -1839,6 +1866,45 @@ def _prepared_lines(lines, requested):
     return farms_by_line
 
 
+def settle_order(order, lines, *, actor, prepared_at=None):
+    """Total the lines, give back coins the order no longer needs, and say what is owed.
+
+    Coins are never taken again when the total grows: the buyer pays the rest. The total is
+    final once prepared, so only then do coins covering it count as payment received. The coin
+    account is locked last. Returns the fields to save.
+    """
+    order.subtotal_vnd = sum(line.cash_subtotal_vnd for line in lines)
+    if order.coupon_snapshot:
+        order.discount_amount_vnd = store_discount_vnd(
+            order.coupon_snapshot, subtotal_vnd=order.subtotal_vnd
+        )
+    order.total_vnd = order.subtotal_vnd - order.discount_amount_vnd + order.shipping_fee_vnd
+    order.coins_used -= release_order_coins(order, actor=actor, keep=order.total_vnd)
+    if not order.total_vnd:
+        order.payment_status = StorePaymentStatus.NOT_REQUIRED
+    elif prepared_at and not order.amount_due_vnd:
+        mark_paid_with_coins(order, prepared_at)
+    else:
+        # Extra units can make a free order (points only, or a CSA round) owe money.
+        order.payment_status = StorePaymentStatus.UNCONFIRMED
+    return [
+        "subtotal_vnd",
+        "discount_amount_vnd",
+        "total_vnd",
+        "coins_used",
+        "payment_status",
+        "payment_method",
+        "payment_received_at",
+    ]
+
+
+def mark_paid_with_coins(order, now):
+    """Nothing is left to collect. Nobody received money, so no Admin is named."""
+    order.payment_status = StorePaymentStatus.RECEIVED
+    order.payment_method = StorePaymentMethod.COINS
+    order.payment_received_at = now
+
+
 @transaction.atomic
 def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_version=None):
     """Fix the quantities actually prepared, take them from stock and settle the total."""
@@ -1849,7 +1915,7 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
     if _action_replay(order, "prepare", idempotency_key, fingerprint):
         return order
     _lock_order_products(order)
-    _lock_checkout_identity(actor)
+    _lock_checkout_identity(order.buyer_user, actor=actor)
     _lock_order_memberships(order)
     _require_current_admin(actor)
     _require_action(order, "prepare")
@@ -1914,32 +1980,11 @@ def prepare_store_order(*, order_id, actor, idempotency_key, lines, contract_ver
         _hold_raised_quota(order_lines, extra_quota)
         _consume_reserved_quota(order, actor, order_lines.values())
     _release_reservations(order, "prepared")
-    order.subtotal_vnd = sum(line.cash_subtotal_vnd for line in order_lines.values())
-    if order.coupon_snapshot:
-        order.discount_amount_vnd = store_discount_vnd(
-            order.coupon_snapshot, subtotal_vnd=order.subtotal_vnd
-        )
-    order.total_vnd = order.subtotal_vnd - order.discount_amount_vnd + order.shipping_fee_vnd
-    if not order.total_vnd:
-        order.payment_status = StorePaymentStatus.NOT_REQUIRED
-    elif order.payment_status == StorePaymentStatus.NOT_REQUIRED:
-        # Extra units made a free order (points only, or a CSA round) owe money.
-        order.payment_status = StorePaymentStatus.UNCONFIRMED
+    settled = settle_order(order, order_lines.values(), actor=actor, prepared_at=decision_at)
     order.status = StoreOrderStatus.PENDING_DELIVERY
     order.prepared_at = decision_at
     order.prepared_by = actor
-    order.save(
-        update_fields=[
-            "subtotal_vnd",
-            "discount_amount_vnd",
-            "total_vnd",
-            "payment_status",
-            "status",
-            "prepared_at",
-            "prepared_by",
-            "updated_at",
-        ]
-    )
+    order.save(update_fields=[*settled, "status", "prepared_at", "prepared_by", "updated_at"])
     _record_action(
         order,
         "prepare",
@@ -2051,10 +2096,10 @@ def _lock_order_stock_sources(allocations):
 
 def _lock_cancellation_resources(order, *, actor=None):
     _lock_order_products(order)
-    # Match checkout's Product -> shared User -> Membership order, so actor FK
+    # Match checkout's Product -> shared User -> Membership order, so actor and coin FK
     # writes never wait behind a CSA purchase's exclusive identity lock.
-    if actor is not None and actor.is_authenticated:
-        _lock_checkout_identity(actor)
+    signed_in = actor if actor is not None and actor.is_authenticated else None
+    _lock_checkout_identity(order.buyer_user, actor=signed_in)
     _lock_order_memberships(order)
     _lock_order_stock_sources(list(_order_stock_allocations(order)))
     _lock_order_quotas(order)
@@ -2105,9 +2150,10 @@ def _cancel_resources(
         _reverse_store_quota(order, actor, reason)
     # Keep the full Admin note on the order and quota reversal. Stock holds a short code.
     _release_reservations(order, reservation_reason or reason)
-    # Lock the coupon last, after stock and quota.
+    # Lock the coupon after stock and quota, and the coins last.
     if order.coupon_id is not None:
         release_coupon(store_order=order, reason="order_cancelled")
+    release_order_coins(order, actor=actor)
 
 
 @transaction.atomic
@@ -2128,7 +2174,7 @@ def cancel_store_order(
     _require_action(order, "cancel")
     # The system moves no money: the Admin pays a received payment back and says so.
     refunded = order.payment_status == StorePaymentStatus.RECEIVED
-    if refunded and not refund_confirmed:
+    if _took_money(order) and not refund_confirmed:
         raise StoreOrderError("store_refund_confirmation_required")
     from memberships.csa_rounds import _cancel_locked
     from memberships.models import CSASelection
@@ -2186,7 +2232,7 @@ def delete_store_order(*, order_id, actor, idempotency_key, contract_version=Non
     # Points already credited stay in the referrer's ledger; deleting would hide their source.
     if StoreReferralReward.objects.filter(order=order, point_transaction__isnull=False).exists():
         raise StoreOrderError("store_order_delete_rewarded")
-    if order.payment_status in PAID_PAYMENT_STATUSES:
+    if _took_money(order):
         raise StoreOrderError("store_order_delete_paid")
     if StoreReturnRequest.objects.filter(order=order).exists():
         raise StoreOrderError("store_order_delete_returned")
@@ -2199,6 +2245,9 @@ def delete_store_order(*, order_id, actor, idempotency_key, contract_version=Non
         order.cancelled_at = now
         order.cancelled_by = actor
         fields += ["status", "cancelled_at", "cancelled_by"]
+        if order.payment_status == StorePaymentStatus.RECEIVED:
+            order.payment_status = StorePaymentStatus.REFUNDED
+            fields.append("payment_status")
     order.deleted_at = now
     order.deleted_by = actor
     order.save(update_fields=fields)
@@ -2256,7 +2305,7 @@ def record_store_payment(
         context={
             "payment_method": payment_method,
             "note": note.strip(),
-            "amount_vnd": order.total_vnd,
+            "amount_vnd": order.amount_due_vnd,
         },
     )
     if completes:

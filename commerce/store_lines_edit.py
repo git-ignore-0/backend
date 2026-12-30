@@ -16,7 +16,6 @@ from commerce.models import (
     Product,
     StoreOrder,
     StoreOrderLine,
-    StorePaymentStatus,
     StoreQuotaReservation,
     StoreStockReservation,
 )
@@ -44,11 +43,11 @@ from commerce.store_orders import (
     raise_prepared_quota,
     request_fingerprint,
     require_order_contract,
+    settle_order,
     split_kept,
     validate_store_sale_line,
 )
 from farms.models import Farm, FarmProduct
-from memberships.coupons import store_discount_vnd
 from memberships.services import ensure_due_cycles
 
 EDITED = "edited"
@@ -287,28 +286,11 @@ def _drop_added_lines(lines):
     return [line for line in lines if line.pk not in gone]
 
 
-def _settle(order, lines):
-    order.subtotal_vnd = sum(line.cash_subtotal_vnd for line in lines)
-    if order.coupon_snapshot:
-        order.discount_amount_vnd = store_discount_vnd(
-            order.coupon_snapshot, subtotal_vnd=order.subtotal_vnd
-        )
-    order.total_vnd = order.subtotal_vnd - order.discount_amount_vnd + order.shipping_fee_vnd
+def _settle(order, lines, actor):
+    settled = settle_order(order, lines, actor=actor)
     if max(order.subtotal_vnd, order.total_vnd) > MAX_STORE_ORDER_AMOUNT_VND:
         raise StoreOrderError("store_order_amount_out_of_range")
-    if not order.total_vnd:
-        order.payment_status = StorePaymentStatus.NOT_REQUIRED
-    elif order.payment_status == StorePaymentStatus.NOT_REQUIRED:
-        order.payment_status = StorePaymentStatus.UNCONFIRMED
-    order.save(
-        update_fields=[
-            "subtotal_vnd",
-            "discount_amount_vnd",
-            "total_vnd",
-            "payment_status",
-            "updated_at",
-        ]
-    )
+    order.save(update_fields=[*settled, "updated_at"])
 
 
 def _apply(order, actor, lines, now):
@@ -323,7 +305,7 @@ def _apply(order, actor, lines, now):
     product_ids |= {item["product_id"] for item in added}
     _lock_products(product_ids)
     products = _store_products(added, eligible=public_product_filter(), lock=False)
-    _lock_checkout_identity(actor)
+    _lock_checkout_identity(order.buyer_user, actor=actor)
     _lock_order_memberships(order)
     today = timezone.localdate(now)
     wants_points = any(item.get("use_quota") for item in added)
@@ -369,7 +351,7 @@ def _apply(order, actor, lines, now):
     _hold_raised_quota({line.pk: line for line in lines}, extra)
     _trim_quota_holds(order, lines, now=now)
     lines = _drop_added_lines(lines)
-    _settle(order, lines)
+    _settle(order, lines, actor)
     return lines
 
 
@@ -378,7 +360,7 @@ def edit_store_order_lines(
     *, order_id, actor, idempotency_key, lines, expected_updated_at, contract_version=None
 ):
     """Save the lines of a preparing order as the Admin left them."""
-    order = StoreOrder.objects.select_for_update().select_related("buyer_user").get(pk=order_id)
+    order = StoreOrder.objects.select_for_update().get(pk=order_id)
     require_order_contract(order, contract_version)
     requested = _requested(lines)
     fingerprint = request_fingerprint(
@@ -432,9 +414,7 @@ def preview_store_order_line_edit(
     """
     try:
         with transaction.atomic():
-            order = (
-                StoreOrder.objects.select_for_update().select_related("buyer_user").get(pk=order_id)
-            )
+            order = StoreOrder.objects.select_for_update().get(pk=order_id)
             require_order_contract(order, contract_version)
             _require_current_admin(actor)
             _require_action(order, "edit_lines")

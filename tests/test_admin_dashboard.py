@@ -7,7 +7,7 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from commerce.models import StoreOrder
+from commerce.models import StoreOrder, StoreReturnRequest
 from commerce.store_orders import VIETNAM, cancel_store_order
 from content.models import AdminCreationReceipt
 from farms.models import FarmProductStockBatch, FarmSupplyRequest
@@ -657,6 +657,42 @@ def test_stock_full_batch_does_not_fetch_an_empty_page(cms, monkeypatch):
     assert read_stock() == small
 
 
+def return_row(order, *, refund_vnd, decided_at, status="approved"):
+    return StoreReturnRequest.objects.create(
+        order=order, reason="Dập", status=status, refund_vnd=refund_vnd, decided_at=decided_at
+    )
+
+
+def test_a_partial_return_counts_only_what_was_refunded(cms, active_user):
+    today = datetime.combine(timezone.localdate(), datetime.min.time(), VIETNAM)
+    order = order_row(
+        active_user,
+        status="completed",
+        payment_status="received",
+        payment_method="cash",
+        payment_received_at=today - 3 * DAY,
+    )
+    return_row(order, refund_vnd=25_000, decided_at=today)
+    goods = str(order.total_vnd - order.shipping_fee_vnd)
+    days = dashboard(cms)["receipts"]["days"]
+    assert (days[3]["store_vnd"], days[3]["store_refund_vnd"]) == (goods, "0")
+    assert (days[6]["store_vnd"], days[6]["store_refund_vnd"]) == ("0", "25000")
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected"])
+def test_a_pending_or_declined_return_counts_nothing(cms, active_user, status):
+    today = datetime.combine(timezone.localdate(), datetime.min.time(), VIETNAM)
+    order = order_row(
+        active_user,
+        status="completed",
+        payment_status="received",
+        payment_method="cash",
+        payment_received_at=today,
+    )
+    return_row(order, refund_vnd=25_000, decided_at=today, status=status)
+    assert dashboard(cms)["receipts"]["days"][6]["store_refund_vnd"] == "0"
+
+
 def test_approved_return_is_refunded_on_its_approval_day(cms, active_user):
     today = datetime.combine(timezone.localdate(), datetime.min.time(), VIETNAM)
     order = order_row(
@@ -674,6 +710,7 @@ def test_approved_return_is_refunded_on_its_approval_day(cms, active_user):
         ordered_total_vnd=90000,
         ordered_subtotal_vnd=60000,
     )
+    return_row(order, refund_vnd=60_000, decided_at=today)
     days = dashboard(cms)["receipts"]["days"]
     assert (days[3]["store_vnd"], days[3]["store_refund_vnd"]) == ("60000", "0")
     assert (days[6]["store_vnd"], days[6]["store_refund_vnd"]) == ("0", "60000")

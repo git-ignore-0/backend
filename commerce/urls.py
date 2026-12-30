@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import SimpleRouter
 
-from commerce import store_views, views
+from commerce import coin_views, store_views, views
 
 router = SimpleRouter(trailing_slash=False, use_regex_path=False)
 router.register(
@@ -41,6 +41,8 @@ urlpatterns = [
         "store-orders/<uuid:order_id>/return-request",
         store_views.SelfStoreReturnRequestView.as_view(),
     ),
+    path("coins", coin_views.SelfCoinHistoryView.as_view()),
+    path("admin/users/<uuid:user_id>/coins", coin_views.AdminCoinHistoryView.as_view()),
     path("admin/store-guest-contacts", store_views.AdminGuestContactListView.as_view()),
     path(
         "admin/store-guest-contacts/<uuid:contact_id>",
@@ -97,6 +99,10 @@ urlpatterns = [
     path(
         "admin/store-orders/<uuid:order_id>/delete",
         store_views.AdminStoreOrderDeleteView.as_view(),
+    ),
+    path(
+        "admin/store-orders/<uuid:order_id>/return/preview",
+        store_views.AdminStoreOrderReturnPreviewView.as_view(),
     ),
     path(
         "admin/store-orders/<uuid:order_id>/return/approve",

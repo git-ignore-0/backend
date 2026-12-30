@@ -10,7 +10,14 @@ from django.utils import timezone
 
 from commerce.catalog_filters import localized_product_name, public_product_filter
 from commerce.inventory import inventory_capacity
-from commerce.models import Product, StoreOrder, StoreOrderStatus, StorePaymentStatus
+from commerce.models import (
+    Product,
+    StoreOrder,
+    StoreOrderStatus,
+    StorePaymentStatus,
+    StoreReturnRequest,
+    StoreReturnStatus,
+)
 from commerce.store_orders import (
     PAID_PAYMENT_STATUSES,
     VIETNAM,
@@ -123,12 +130,15 @@ def _receipts(boundaries):
         boundaries,
         invalid=~Q(payment_status__in=PAID_PAYMENT_STATUSES),
     )
-    # A refund counts on the day it was made, so earlier days never change. A cancelled
-    # order was refunded when it was cancelled, a returned one when the return was approved.
-    refunded = StoreOrder.objects.filter(payment_status=StorePaymentStatus.REFUNDED)
-    refunds = Counter()
-    for moment in ("cancelled_at", "returned_at"):
-        refunds.update(_daily_amounts(refunded, moment, goods, boundaries))
+    # A refund counts on the day it was made, so it never changes earlier days. A cancelled
+    # order gives back all its goods; a return gives back what was approved, in coins or by
+    # hand. A deleted order was a mistake: one paid in coins leaves its day altogether.
+    cancelled = StoreOrder.objects.filter(
+        status=StoreOrderStatus.CANCELLED, payment_status=StorePaymentStatus.REFUNDED
+    )
+    refunds = Counter(_daily_amounts(cancelled, "cancelled_at", goods, boundaries))
+    returned = StoreReturnRequest.objects.filter(status=StoreReturnStatus.APPROVED)
+    refunds.update(_daily_amounts(returned, "decided_at", "refund_vnd", boundaries))
     csa = _daily_amounts(
         CSAPurchasePayment.objects.filter(status=CSAPurchasePaymentStatus.CONFIRMED),
         "confirmed_at",
