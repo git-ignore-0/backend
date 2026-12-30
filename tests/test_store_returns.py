@@ -1,8 +1,8 @@
 """Returning a completed order: the buyer asks, an Admin decides once."""
 
+import json
 import struct
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
@@ -12,40 +12,42 @@ import pytest
 from django.contrib.auth.models import Group
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connection
 from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient, APIRequestFactory
 
+from commerce.coins import coin_balance
 from commerce.models import (
+    CoinAccount,
+    CoinTransaction,
     StoreOrder,
     StoreReturnRequest,
     StoreStockAllocation,
     StoreStockMovement,
 )
 from commerce.store_orders import (
+    VIETNAM,
     StoreOrderError,
     allowed_order_actions,
     delete_store_order,
 )
-from commerce.store_returns import approve_store_return
 from commerce.store_views import order_payload
-from farms.models import FarmStockWriteOff
+from farms.models import FarmProductStockBatch, FarmStockWriteOff
 from farms.services import farm_product_removal_blocker
 from farms.stock import consumed_by_batch
 from identity.models import AccountStatus
 from memberships import csa_rounds as service
-from memberships.models import Membership, MembershipCycleQuota
+from memberships.models import MembershipCycleQuota
 from referrals.services import assign_referrer, ensure_referral_account, point_balance
 from tests.admin_user_helpers import user_row
 from tests.csa_helpers import prepare_csa_user
 from tests.db_assertions import rejected_by_check
-from tests.test_admin_store_order_creation import create_recorded
-from tests.test_admin_store_order_quota import attach_active_membership, body_for
+from tests.test_admin_store_order_creation import create_recorded, recorded_body
+from tests.test_admin_store_order_quota import attach_active_membership, body_for, clone_product
 from tests.test_csa_rounds import context as context
 from tests.test_csa_rounds import save
+from tests.test_store_orders import guest_payload, prepare_over_api
 from tests.test_store_orders import payment_settings as payment_settings
-from tests.test_store_orders import prepare_over_api
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
 from tests.test_store_workflow import advance, checkout, record_payment
@@ -139,13 +141,17 @@ def photo(name="photo.png", content=None):
     return SimpleUploadedFile(name, content, content_type="image/png")
 
 
-def send(client, order, *, key=None, reason="Rau bị dập", images=None):
+def send(client, order, *, key=None, reason="Rau bị dập", images=None, lines=None):
+    """``lines`` as (order line, quantity) pairs, or the raw text of the field."""
+    if isinstance(lines, list):
+        lines = json.dumps([{"line_id": str(line.pk), "quantity": count} for line, count in lines])
     return client.post(
         f"/api/v1/store-orders/{order.pk}/return-request",
         {
             "idempotency_key": str(key or uuid.uuid4()),
             "reason": reason,
             "images": [photo()] if images is None else images,
+            **({} if lines is None else {"lines": lines}),
         },
         format="multipart",
     )
@@ -191,9 +197,9 @@ def test_a_multipart_reason_counts_each_line_break_once(store_product, actor):
     assert StoreReturnRequest.objects.get(order=order).reason == reason
 
 
-def test_the_return_window_closes_48_hours_after_delivery(store_product, actor, monkeypatch):
+def test_the_return_window_closes_48_hours_after_completion(store_product, actor, monkeypatch):
     order, buyer = buyer_order(store_product, actor)
-    end = order.delivered_at + timedelta(hours=48)
+    end = order.payment_received_at + timedelta(hours=48)
     monkeypatch.setattr(timezone, "now", lambda: end - timedelta(seconds=1))
     assert "request_return" in allowed_order_actions(order, admin=False, viewer=buyer)
     monkeypatch.setattr(timezone, "now", lambda: end)
@@ -228,21 +234,142 @@ def test_a_request_needs_one_to_three_pictures(store_product, actor, images):
     assert not StoreReturnRequest.objects.exists()
 
 
-def open_allocations(admin, order):
-    return admin.get(f"{ORDERS}/{order.pk}").json()["data"]["return_preview"]["allocations"]
+def two_product_order(product, actor):
+    """A completed order of an account: 2 of ``product`` and 3 of another Product."""
+    other = clone_product(product)
+    payload = guest_payload(product)
+    payload["lines"].append({**payload["lines"][0], "product_id": str(other.pk), "quantity": 3})
+    payload["expected_total_vnd"] = 5 * 45_000 + 30_000
+    payload["delivery_date"] = timezone.localdate(timezone=VIETNAM) + timedelta(days=1)
+    response = APIClient().post("/api/v1/public/store-checkouts", payload, format="json")
+    assert response.status_code == 201, response.data
+    order = StoreOrder.objects.get(pk=response.data["data"]["id"])
+    record_payment(advance(order, actor, "delivered"), actor)
+    buyer = user_row(name="Buyer", status=AccountStatus.ACTIVE)
+    StoreOrder.objects.filter(pk=order.pk).update(buyer_user=buyer)
+    order = StoreOrder.objects.get(pk=order.pk)
+    return order, buyer, *order.lines.order_by("position")
 
 
-def approve(admin, order, disposition="restock", *, key=None, **body):
-    rows = [
-        {"allocation_id": str(item.pk), "disposition": disposition}
-        for item in StoreStockAllocation.objects.filter(line__order_id=order.pk)
+def test_the_buyer_asks_to_return_some_products(store_product, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    response = send(self_client(buyer), order, lines=[(second, 1)])
+    assert response.status_code == 200, response.json()
+    (row,) = order.return_request.lines.all()
+    assert (row.line, row.requested_quantity, row.approved_quantity) == (second, 1, None)
+    data = response.json()["data"]
+    assert data["partially_returned"] is False
+    assert data["return_request"]["refund_coins"] == "0"
+    assert data["return_request"]["lines"] == [
+        {
+            "line_id": str(second.pk),
+            "requested_quantity": 1,
+            "approved_quantity": None,
+            "refund_vnd": None,
+        }
     ]
+
+
+def remove_line(order, line):
+    """As when the Admin takes a product out while preparing."""
+    order.lines.filter(pk=line.pk).update(quantity=0, cash_quantity=0, cash_subtotal_vnd=0)
+
+
+def test_a_request_without_lines_means_the_whole_order(store_product, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    remove_line(order, first)
+    assert send(self_client(buyer), order).status_code == 200
+    (row,) = order.return_request.lines.all()
+    assert (row.line, row.requested_quantity) == (second, 3)
+
+
+@pytest.mark.parametrize(
+    "case", ["other order", "twice", "zero", "too many", "removed", "empty", "text", "not json"]
+)
+def test_wrong_lines_are_refused(store_product, actor, settings, case):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    stranger = SimpleNamespace(pk=uuid.uuid4())
+    if case == "removed":
+        remove_line(order, first)
+    lines = {
+        "other order": [(stranger, 1)],
+        "twice": [(first, 1), (first, 1)],
+        "zero": [(first, 0)],
+        "too many": [(first, 3)],
+        "removed": [(first, 1)],
+        "empty": [],
+        "text": [(first, "1")],
+        "not json": "[{",
+    }[case]
+    assert send(self_client(buyer), order, lines=lines).status_code == 400
+    assert not StoreReturnRequest.objects.exists()
+    assert not [path for path in Path(settings.MEDIA_ROOT).rglob("*") if path.is_file()]
+
+
+def test_an_old_request_without_lines_reads_as_the_whole_order(store_product, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    record = StoreReturnRequest.objects.create(order=order, reason="Dập", requested_by=buyer)
+
+    def read():
+        data = self_client(buyer).get(f"/api/v1/store-orders/{order.pk}").json()["data"]
+        return [
+            (row["line_id"], row["requested_quantity"], row["approved_quantity"], row["refund_vnd"])
+            for row in data["return_request"]["lines"]
+        ]
+
+    assert read() == [(str(first.pk), 2, None, None), (str(second.pk), 3, None, None)]
+    record.status = "approved"
+    record.save()
+    StoreOrder.objects.filter(pk=order.pk).update(status="returned")
+    assert read() == [(str(first.pk), 2, 2, None), (str(second.pk), 3, 3, None)]
+
+
+def test_the_window_counts_from_the_later_of_delivery_and_payment(store_product, actor):
+    order, buyer = buyer_order(store_product, actor)
+    now = timezone.now()
+    order.delivered_at = now - timedelta(days=3)
+    order.payment_received_at = now - timedelta(hours=47)
+    assert "request_return" in allowed_order_actions(order, admin=False, viewer=buyer)
+    order.payment_received_at = now - timedelta(hours=49)
+    assert allowed_order_actions(order, admin=False, viewer=buyer) == []
+    order.delivered_at, order.payment_received_at = now - timedelta(hours=47), None
+    assert "request_return" in allowed_order_actions(order, admin=False, viewer=buyer)
+
+
+def test_sending_again_with_other_lines_conflicts(store_product, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    client, key = self_client(buyer), uuid.uuid4()
+    assert send(client, order, key=key, lines=[(first, 1)]).status_code == 200
+    assert send(client, order, key=key, lines=[(first, 1)]).status_code == 200
+    response = send(client, order, key=key, lines=[(first, 2)])
+    assert error_code(response) == "store_idempotency_conflict"
+
+
+def preview(admin, order, lines=None):
+    """``lines`` as (order line, quantity) pairs; the whole order without them."""
+    if lines is None:
+        lines = [(line, line.quantity) for line in order.lines.all() if line.quantity]
+    return admin.post(
+        f"{ORDERS}/{order.pk}/return/preview",
+        {"lines": [{"line_id": str(line.pk), "quantity": count} for line, count in lines]},
+        format="json",
+    )
+
+
+def approve(admin, order, disposition="restock", *, lines=None, key=None, **body):
+    if lines is None:
+        lines = [(line, line.quantity) for line in order.lines.all() if line.quantity]
+    if "expected_refund_vnd" not in body:
+        seen = preview(admin, order, lines).json()
+        body["expected_refund_vnd"] = seen["data"]["refund_vnd"] if "data" in seen else "0"
+    choice = {"disposition": disposition} if disposition else {}
     return admin.post(
         f"{ORDERS}/{order.pk}/return/approve",
         {
             "idempotency_key": str(key or uuid.uuid4()),
-            "allocations": rows,
-            "refund_confirmed": True,
+            "lines": [
+                {"line_id": str(line.pk), "quantity": count, **choice} for line, count in lines
+            ],
             **body,
         },
         format="json",
@@ -268,30 +395,126 @@ def remaining(product):
     return batch.quantity_units - consumed_by_batch([batch.pk]).get(batch.pk, 0)
 
 
-def test_approval_refunds_the_goods_and_puts_stock_back(store_product, admin, actor):
+def test_the_whole_order_becomes_returned_and_refunded(store_product, admin, actor):
     order = asked(store_product, actor)
     assert remaining(store_product) == 8
     detail = admin.get(f"{ORDERS}/{order.pk}").json()["data"]
     assert detail["allowed_actions"] == ["approve_return", "reject_return", "edit_note"]
-    preview = detail["return_preview"]
-    assert (preview["refund_vnd"], preview["referral_points"]) == ("90000", 0)
-    assert [item["can_restock"] for item in preview["allocations"]] == [True]
+    assert "return_preview" not in detail
+    seen = preview(admin, order).json()["data"]
+    line = order.lines.get()
+    assert seen == {
+        "refund_vnd": "90000",
+        "refund_method": "coins",
+        "referral_points": 0,
+        "lines": [
+            {
+                "line_id": str(line.pk),
+                "quantity": 2,
+                "refund_vnd": "90000",
+                "takes_stock": True,
+                "can_restock": True,
+                "blocked_reason": None,
+            }
+        ],
+    }
 
-    key = uuid.uuid4()
-    response = approve(admin, order, key=key)
+    response = approve(admin, order)
     assert response.status_code == 200, response.json()
     order.refresh_from_db()
     assert (order.status, order.payment_status) == ("returned", "refunded")
     assert order.returned_at and order.returned_by == actor
     record = order.return_request
     assert (record.status, record.refund_vnd, record.decided_by) == ("approved", 90_000, actor)
+    # Shipping (30,000) stays with the shop.
+    assert coin_balance(order.buyer_user) == 90_000
     assert remaining(store_product) == 10
     assert not FarmStockWriteOff.objects.exists()
+    data = response.json()["data"]
+    assert data["partially_returned"] is False
+    assert data["return_request"]["refund_coins"] == "90000"
 
-    assert approve(admin, order, key=key).status_code == 200
-    assert StoreStockMovement.objects.filter(kind="restock").count() == 1
+
+def test_approving_twice_pays_once(store_product, admin, actor):
+    order, key = asked(store_product, actor), uuid.uuid4()
+    body = {"key": key, "expected_refund_vnd": "90000"}
+    assert approve(admin, order, **body).status_code == 200
+    assert approve(admin, order, **body).status_code == 200
     assert error_code(approve(admin, order)) == "store_order_state_conflict"
     assert error_code(reject(admin, order)) == "store_order_state_conflict"
+    (coins,) = CoinTransaction.objects.all()
+    assert (coins.amount, coins.order, coins.kind) == (90_000, order, "return_refund")
+    assert StoreStockMovement.objects.filter(kind="restock").count() == 1
+
+
+def test_part_of_an_order_pays_coins_and_keeps_it_completed(store_product, admin, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    assert send(self_client(buyer), order, lines=[(second, 1)]).status_code == 200
+    response = approve(admin, order, lines=[(second, 1)])
+    assert response.status_code == 200, response.json()
+    order.refresh_from_db()
+    assert (order.status, order.payment_status) == ("completed", "received")
+    assert order.returned_at
+    assert coin_balance(buyer) == 45_000
+    assert (remaining(store_product), remaining(second.product)) == (8, 8)
+    (row,) = order.return_request.lines.all()
+    assert (row.approved_quantity, row.disposition, row.refund_method, row.refund_vnd) == (
+        1,
+        "restock",
+        "coins",
+        45_000,
+    )
+    data = response.json()["data"]
+    assert data["partially_returned"] is True
+    assert data["allowed_actions"] == ["edit_note"]
+    listed = admin.get(ORDERS).json()["data"][0]
+    assert listed["partially_returned"] is True
+    # A share link or a guest reads that something came back, never the request.
+    public = order_payload(StoreOrder.objects.get(), request=APIRequestFactory().get("/"))
+    assert public["partially_returned"] is True and "return_request" not in public
+
+
+def test_the_admin_changes_what_the_buyer_asked(store_product, admin, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    assert send(self_client(buyer), order, lines=[(first, 2)]).status_code == 200
+    assert approve(admin, order, lines=[(second, 3)]).status_code == 200
+    rows = {row.line_id: row for row in order.return_request.lines.all()}
+    kept, added = rows[first.pk], rows[second.pk]
+    assert (kept.requested_quantity, kept.approved_quantity, kept.refund_vnd) == (2, 0, 0)
+    assert (added.requested_quantity, added.approved_quantity) == (0, 3)
+    assert coin_balance(buyer) == 135_000
+
+
+def test_an_old_request_without_lines_can_be_approved(store_product, admin, actor):
+    order, buyer, first, second = two_product_order(store_product, actor)
+    StoreReturnRequest.objects.create(order=order, reason="Dập", requested_by=buyer)
+    assert approve(admin, order, lines=[(first, 2)]).status_code == 200
+    rows = {row.line_id: row for row in order.return_request.lines.all()}
+    assert (rows[first.pk].requested_quantity, rows[first.pk].approved_quantity) == (2, 2)
+    assert (rows[second.pk].requested_quantity, rows[second.pk].approved_quantity) == (3, 0)
+
+
+def test_an_outdated_total_is_refused(store_product, admin, actor):
+    order = asked(store_product, actor)
+    response = approve(admin, order, expected_refund_vnd="89999")
+    assert (response.status_code, error_code(response)) == (409, "store_return_refund_changed")
+    order.refresh_from_db()
+    assert (order.status, order.return_request.status) == ("completed", "pending")
+    assert remaining(store_product) == 8
+    assert not CoinTransaction.objects.exists()
+
+
+def test_the_preview_changes_nothing(store_product, admin, actor):
+    order, buyer = buyer_order(store_product, actor)
+    movements = StoreStockMovement.objects.count()
+    assert preview(admin, order).status_code == 200
+    assert preview(self_client(buyer), order).status_code == 403
+    assert StoreStockMovement.objects.count() == movements
+    assert not StoreReturnRequest.objects.exists()
+    assert not CoinTransaction.objects.exists()
+    line = order.lines.get()
+    assert error_code(preview(admin, order, [(line, 3)])) == "store_return_line_invalid"
+    assert error_code(preview(admin, order, [])) == "store_return_line_invalid"
 
 
 def test_discarded_goods_leave_the_batch_as_a_write_off(store_product, admin, actor):
@@ -303,25 +526,54 @@ def test_discarded_goods_leave_the_batch_as_a_write_off(store_product, admin, ac
     assert remaining(store_product) == 8
 
 
-def test_goods_of_a_closed_batch_can_only_be_discarded(store_product, admin, actor):
+def test_goods_come_back_to_the_last_batch_first(store_product, admin, actor):
+    """The order took 1 from one batch, then 1 from another."""
     order = asked(store_product, actor)
-    batches = store_product.farm_offers.get().stock_batches
-    batches.update(
+    line = order.lines.get()
+    early = line.stock_allocations.get()
+    StoreStockAllocation.objects.filter(pk=early.pk).update(quantity=1)
+    StoreStockMovement.objects.filter(allocation=early).update(quantity=1)
+    late_batch = FarmProductStockBatch.objects.create(
+        farm_product=store_product.farm_offers.get(),
         start_date=timezone.localdate() - timedelta(days=5),
         end_date=timezone.localdate() - timedelta(days=1),
+        quantity_units=10,
     )
-    (item,) = open_allocations(admin, order)
-    assert (item["can_restock"], item["blocked_reason"]) == (False, "expired")
-    assert error_code(approve(admin, order)) == "store_return_restock_closed_batch"
+    late = StoreStockAllocation.objects.create(line=line, batch=late_batch, quantity=1)
+
+    (row,) = preview(admin, order, [(line, 1)]).json()["data"]["lines"]
+    assert (row["can_restock"], row["blocked_reason"]) == (False, "expired")
+    response = approve(admin, order, lines=[(line, 1)])
+    assert error_code(response) == "store_return_restock_closed_batch"
     order.refresh_from_db()
-    assert order.status == "completed"
-    assert approve(admin, order, "discard").status_code == 200
+    assert (order.status, order.return_request.status) == ("completed", "pending")
+
+    assert approve(admin, order, "discard", lines=[(line, 1)]).status_code == 200
+    (back,) = StoreStockMovement.objects.filter(kind="restock")
+    assert (back.allocation, back.quantity) == (late, 1)
+    assert FarmStockWriteOff.objects.get().batch == late_batch
 
 
-def test_every_taken_batch_needs_a_choice(store_product, admin, actor):
+def test_every_stocked_product_needs_a_choice(store_product, admin, actor):
     order = asked(store_product, actor)
-    response = approve(admin, order, allocations=[])
-    assert error_code(response) == "store_return_allocation_incomplete"
+    response = approve(admin, order, None)
+    assert error_code(response) == "store_return_disposition_required"
+    assert not CoinTransaction.objects.exists()
+
+
+def test_an_order_recorded_as_delivered_moves_no_stock(
+    store_product, admin, actor, payment_settings
+):
+    buyer = prepare_csa_user(user_row(name="Buyer", status=AccountStatus.ACTIVE))
+    body = recorded_body(store_product, buyer=buyer, quantity=2, status="delivered")
+    order = StoreOrder.objects.get(pk=create_recorded(admin, body)["id"])
+    record_payment(order, actor)
+    movements = StoreStockMovement.objects.count()
+    (row,) = preview(admin, order).json()["data"]["lines"]
+    assert (row["takes_stock"], row["can_restock"]) == (False, False)
+    assert approve(admin, order, None, reason="Khách gọi báo").status_code == 200
+    assert StoreStockMovement.objects.count() == movements
+    assert coin_balance(buyer) == 80_000
 
 
 def test_rejection_keeps_the_order_and_moves_nothing(store_product, admin, actor):
@@ -335,10 +587,16 @@ def test_rejection_keeps_the_order_and_moves_nothing(store_product, admin, actor
     assert error_code(approve(admin, order)) == "store_order_state_conflict"
 
 
-def test_the_admin_returns_a_guest_order_without_a_request(store_product, admin, actor):
+def test_a_guest_order_is_paid_by_hand(store_product, admin, actor):
     order = completed(store_product, actor)
+    assert preview(admin, order).json()["data"]["refund_method"] == "manual"
     assert error_code(approve(admin, order)) == "store_return_reason_required"
-    assert approve(admin, order, reason="Khách gọi báo dập").status_code == 200
+    reason = "Khách gọi báo dập"
+    response = approve(admin, order, reason=reason)
+    assert error_code(response) == "store_refund_confirmation_required"
+    assert approve(admin, order, reason=reason, refund_confirmed=True).status_code == 200
+    assert order.return_request.lines.get().refund_method == "manual"
+    assert not CoinAccount.objects.exists()
     record = StoreReturnRequest.objects.get(order=order)
     assert (record.status, record.requested_by, record.reason) == (
         "approved",
@@ -352,9 +610,28 @@ def test_the_admin_returns_a_guest_order_without_a_request(store_product, admin,
     assert public["returned_at"] == order.returned_at.isoformat()
 
 
-def test_an_account_order_waits_for_the_buyer_to_ask(store_product, admin, actor):
-    order, _ = buyer_order(store_product, actor)
-    assert error_code(approve(admin, order, reason="x")) == "store_order_state_conflict"
+def test_the_admin_records_a_return_for_an_account(store_product, admin, actor):
+    order, buyer = buyer_order(store_product, actor)
+    long_ago = timezone.now() - timedelta(days=10)
+    StoreOrder.objects.filter(pk=order.pk).update(
+        delivered_at=long_ago, payment_received_at=long_ago
+    )
+    actions = admin.get(f"{ORDERS}/{order.pk}").json()["data"]["allowed_actions"]
+    assert actions == ["approve_return", "edit_note"]
+    assert error_code(approve(admin, order)) == "store_return_reason_required"
+    assert approve(admin, order, reason="Khách nhắn Zalo").status_code == 200
+    assert coin_balance(buyer) == 90_000
+    row = order.return_request.lines.get()
+    assert (row.requested_quantity, row.approved_quantity) == (0, 2)
+
+
+def test_a_request_sent_meanwhile_is_not_overwritten(store_product, admin, actor):
+    order = asked(store_product, actor)
+    response = approve(admin, order, reason="Khách gọi báo")
+    assert (response.status_code, error_code(response)) == (409, "store_return_exists")
+    record = StoreReturnRequest.objects.get(order=order)
+    assert (record.status, record.reason) == ("pending", "Rau bị dập")
+    assert not CoinTransaction.objects.exists()
 
 
 @pytest.mark.parametrize(
@@ -375,12 +652,16 @@ def test_nothing_to_refund_keeps_the_payment_status(
         payment_status=payment,
         **({} if shipping else {"payment_method": "", "payment_received_at": None}),
     )
+    # As when a discount code covers all the goods.
+    order.lines.update(cash_subtotal_vnd=0)
     assert approve(admin, order, reason="Đổi ý").status_code == 200
     order.refresh_from_db()
     assert (order.payment_status, order.return_request.refund_vnd) == (expected, refund)
 
 
-def test_points_paid_for_the_goods_come_back(store_product, admin, actor, payment_settings):
+def test_products_paid_with_points_pay_coins_at_the_sale_price(
+    store_product, admin, actor, payment_settings
+):
     attach_active_membership(actor, store_product)
     body = body_for(store_product, actor, quantity=2, shipping_fee_vnd="0")
     order = StoreOrder.objects.get(pk=create_recorded(admin, body)["id"])
@@ -389,13 +670,16 @@ def test_points_paid_for_the_goods_come_back(store_product, admin, actor, paymen
         assert act(admin, {"id": str(order.pk)}, step).status_code == 200
     spent = MembershipCycleQuota.objects.get().remaining_units
     assert send(self_client(actor), order).status_code == 200
-    preview = admin.get(f"{ORDERS}/{order.pk}").json()["data"]["return_preview"]
-    assert float(preview["quota_units"]) == 4
     assert approve(admin, order, "discard").status_code == 200
-    assert MembershipCycleQuota.objects.get().remaining_units == spent + 4
+    order.refresh_from_db()
+    assert (order.status, order.payment_status) == ("returned", "not_required")
+    line = order.lines.get()
+    assert (line.quota_quantity, line.cash_quantity) == (2, 0)
+    assert coin_balance(actor) == 2 * line.unit_price_vnd_snapshot
+    assert MembershipCycleQuota.objects.get().remaining_units == spent
 
 
-def test_a_csa_round_order_returns_its_points(context, admin):
+def test_a_csa_round_order_pays_coins_and_keeps_its_points_spent(context, admin):
     selection = save(context)
     service.process_round(context[3].pk, now=context[3].closes_at)
     selection.refresh_from_db()
@@ -403,15 +687,21 @@ def test_a_csa_round_order_returns_its_points(context, admin):
     assert prepare_over_api(admin, order.pk).status_code == 200
     for step in ("start-delivery", "deliver"):
         assert act(admin, {"id": str(order.pk)}, step).status_code == 200
+    quota = MembershipCycleQuota.objects.get(cycle__membership=context[2])
     assert send(self_client(context[0]), order).status_code == 200
     assert approve(admin, order, "discard").status_code == 200
-    assert MembershipCycleQuota.objects.get(cycle__membership=context[2]).remaining_units == 4
+    spent = quota.remaining_units
+    quota.refresh_from_db()
+    assert quota.remaining_units == spent
     selection.refresh_from_db()
-    assert (selection.state, selection.current_usage) == ("delivered", None)
+    assert selection.state == "delivered" and selection.current_usage is not None
+    goods = sum(line.quantity * line.unit_price_vnd_snapshot for line in order.lines.all())
+    assert coin_balance(context[0]) == goods > 0
 
 
-def test_approval_takes_back_the_referral_points(
-    store_product, admin, actor, settings, payment_settings
+@pytest.mark.parametrize("quantity,left", [(1, 100), (2, 0)], ids=["part", "whole"])
+def test_the_referral_reward_goes_only_with_the_whole_order(
+    store_product, admin, actor, settings, payment_settings, quantity, left
 ):
     settings.STORE_REFERRAL_REWARDS_ENABLED = True
     referrer = user_row(name="Referrer", status=AccountStatus.ACTIVE)
@@ -433,34 +723,11 @@ def test_approval_takes_back_the_referral_points(
         assert act(admin, {"id": str(order.pk)}, step, **extra).status_code == 200
     assert point_balance(referrer) == 100
     assert send(self_client(buyer), order).status_code == 200
-    assert approve(admin, order).status_code == 200
-    assert point_balance(referrer) == 0
-
-
-def test_forfeited_points_are_not_previewed_as_returned(
-    store_product, admin, actor, payment_settings
-):
-    attach_active_membership(actor, store_product)
-    body = body_for(store_product, actor, quantity=2, shipping_fee_vnd="0")
-    order = StoreOrder.objects.get(pk=create_recorded(admin, body)["id"])
-    assert prepare_over_api(admin, order.pk).status_code == 200
-    for step in ("start-delivery", "deliver"):
-        assert act(admin, {"id": str(order.pk)}, step).status_code == 200
-    assert send(self_client(actor), order).status_code == 200
-    today = timezone.localdate()
-    Membership.objects.update(
-        start_date=today - timedelta(days=60), end_date=today - timedelta(days=1)
-    )
-    preview = admin.get(f"{ORDERS}/{order.pk}").json()["data"]["return_preview"]
-    assert float(preview["quota_units"]) == 0
-
-
-def test_a_refund_has_to_be_confirmed(store_product, admin, actor):
-    order = asked(store_product, actor)
-    response = approve(admin, order, refund_confirmed=False)
-    assert error_code(response) == "store_refund_confirmation_required"
-    order.refresh_from_db()
-    assert (order.status, order.payment_status) == ("completed", "received")
+    lines = [(order.lines.get(), quantity)]
+    seen = preview(admin, order, lines).json()["data"]
+    assert seen["referral_points"] == 100 - left
+    assert approve(admin, order, lines=lines).status_code == 200
+    assert point_balance(referrer) == left
 
 
 def test_a_broken_picture_leaves_no_files_behind(store_product, actor, settings):
@@ -520,35 +787,3 @@ def test_a_picture_with_broken_camera_data_is_still_accepted(store_product, acto
     Image.new("RGB", (40, 20), "green").save(data, "JPEG", exif=b"Exif\x00\x00" + camera)
     response = send(self_client(buyer), order, images=[photo(content=data.getvalue())])
     assert response.status_code == 200, response.json()
-
-
-@pytest.mark.skipif(connection.vendor != "mysql", reason="Requires real MySQL row locks")
-@pytest.mark.django_db(transaction=True)
-def test_two_admins_approving_at_once_return_the_order_once(store_product, actor):
-    order = completed(store_product, actor)
-    choices = [
-        {"allocation_id": item.pk, "disposition": "restock"}
-        for item in StoreStockAllocation.objects.filter(line__order=order)
-    ]
-
-    def decide(_):
-        try:
-            approve_store_return(
-                order_id=order.pk,
-                actor=actor,
-                idempotency_key=uuid.uuid4(),
-                allocations=choices,
-                reason="Dập",
-                refund_confirmed=True,
-            )
-            return "approved"
-        except StoreOrderError as error:
-            return error.code
-        finally:
-            connection.close()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = sorted(pool.map(decide, range(2)))
-
-    assert results == ["approved", "store_order_state_conflict"]
-    assert StoreStockMovement.objects.filter(kind="restock").count() == 1

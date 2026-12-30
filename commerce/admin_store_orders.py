@@ -8,6 +8,7 @@ from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
 from commerce.catalog_filters import public_product_filter
+from commerce.coins import coin_balance
 from commerce.guest_contacts import save_from_order
 from commerce.inventory import inventory_capacity, inventory_wire_quantity
 from commerce.models import (
@@ -24,6 +25,7 @@ from commerce.models import (
     StoreQuotaReservation,
     StoreStockReservation,
 )
+from commerce.order_coins import spend_order_coins
 from commerce.sale_quantity import line_subtotal_vnd, price_basis_quantity
 from commerce.store_delivery import VIETNAM
 from commerce.store_orders import (
@@ -37,6 +39,7 @@ from commerce.store_orders import (
     _store_products,
     allocate_quota,
     delivered_status,
+    mark_paid_with_coins,
     request_fingerprint,
     validate_store_sale_line,
 )
@@ -255,6 +258,9 @@ def _recorded_quote(*, user, payload, products, lock=False):
         raise StoreOrderError("store_requote_required", context={"reason": "quota_changed"})
     # All locks have been taken; decide the dates against the clock now.
     _check_recorded_dates(payload, now=timezone.now())
+    coins_used = 0
+    if payload.get("use_coins"):
+        coins_used = None if total is None else min(coin_balance(user), total)
     return {
         "address": address,
         "address_version": _store_address_version(saved_address, address),
@@ -266,6 +272,7 @@ def _recorded_quote(*, user, payload, products, lock=False):
         "shipping_fee": shipping_fee,
         "suggested_shipping_fee": suggested_fee,
         "total": total,
+        "coins_used": coins_used,
         "delivery_date": payload["delivery_date"],
     }
 
@@ -336,6 +343,8 @@ def _recorded_preview(quote, payload, *, core=False):
         "total_vnd": money(quote["total"]),
         "lines": lines,
     }
+    if "use_coins" in payload:
+        preview["coins_used"] = money(quote["coins_used"])
     if not core:
         preview["suggested_shipping_fee_vnd"] = money(quote["suggested_shipping_fee"])
     return preview
@@ -500,6 +509,7 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
         total_vnd=total,
         ordered_subtotal_vnd=quote["subtotal"],
         ordered_total_vnd=total,
+        coins_used=quote["coins_used"],
         delivery_date=quote["delivery_date"],
         placed_at=placed_at,
         admin_initial_status=status,
@@ -510,6 +520,8 @@ def _record_recorded_order(*, actor, user, payload, receipt, quote, products):
     if status == StoreOrderInitialStatus.DELIVERED:
         order.delivered_at = payload["delivered_at"]
         order.delivered_by = actor
+        if order.coins_used and not order.amount_due_vnd:
+            mark_paid_with_coins(order, timezone.now())
         order.status = delivered_status(order)
         order.save(force_insert=True)
         _create_recorded_lines(order, payload, quote)
@@ -620,6 +632,8 @@ def create_admin_store_order(*, actor, payload):
         )
         if payload.get("save_guest_contact"):
             save_from_order(quote["address"])
+        if not spend_order_coins(order, actor=actor):
+            raise StoreOrderError("store_requote_required", context={"reason": "coins_changed"})
     except CreationIdempotencyConflict as error:
         find_receipt()  # A concurrent close has the same unique slot.
         raise StoreOrderError("store_idempotency_conflict") from error

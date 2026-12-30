@@ -311,6 +311,8 @@ class StoreOrderInitialStatus(models.TextChoices):
 class StorePaymentMethod(models.TextChoices):
     BANK_TRANSFER = "bank_transfer", "Bank transfer"
     CASH = "cash", "Cash"
+    # Set by the system when coins cover the whole order; an Admin never records it.
+    COINS = "coins", "Coins"
 
 
 class StoreStockMovementKind(models.TextChoices):
@@ -429,6 +431,9 @@ class StoreOrder(models.Model):
     ordered_discount_amount_vnd = models.PositiveBigIntegerField(
         db_default=0, default=0, editable=False
     )
+    # Coins (xu) paying part of the total, taken when the order is placed. Never raised after;
+    # kept once the order is cancelled, when the ledger shows them given back.
+    coins_used = models.PositiveBigIntegerField(db_default=0, default=0, editable=False)
     delivery_date = models.DateField(null=True, blank=True)
     shipping_benefit_snapshot = models.JSONField(null=True, blank=True, editable=False)
     shipping_discount_reason = models.CharField(max_length=80, blank=True)
@@ -518,7 +523,6 @@ class StoreOrder(models.Model):
             models.Index(fields=["buyer_user", "-created_at"], name="commerce_order_buyer_idx"),
             models.Index(fields=["reference_code"], name="commerce_order_reference_idx"),
             models.Index(fields=["placed_at", "id"], name="commerce_order_placed_idx"),
-            models.Index(fields=["returned_at"], name="store_returned_idx"),
         ]
         constraints = [
             models.CheckConstraint(
@@ -635,10 +639,23 @@ class StoreOrder(models.Model):
                 ),
                 name="store_coupon_snapshot_complete",
             ),
+            models.CheckConstraint(
+                condition=Q(coins_used__lte=models.F("total_vnd")),
+                name="store_order_coins_within_total",
+            ),
+            models.CheckConstraint(
+                condition=Q(coins_used=0) | Q(buyer_user__isnull=False),
+                name="store_order_coins_need_account",
+            ),
         ]
 
     def __str__(self):
         return self.reference_code
+
+    @property
+    def amount_due_vnd(self):
+        """What the buyer pays in money; ``payment_status`` tells whether they have."""
+        return self.total_vnd - self.coins_used
 
     @property
     def has_no_stock_sources(self):
@@ -926,6 +943,7 @@ class StoreReturnRequest(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+        indexes = [models.Index(fields=["decided_at"], name="store_return_decided_idx")]
         constraints = [
             models.CheckConstraint(
                 condition=Q(status__in=StoreReturnStatus.values),
@@ -935,6 +953,53 @@ class StoreReturnRequest(models.Model):
 
     def __str__(self):
         return f"{self.order_id}:{self.status}"
+
+
+class StoreReturnDisposition(models.TextChoices):
+    RESTOCK = "restock", "Back into stock"
+    DISCARD = "discard", "Written off"
+
+
+class StoreRefundMethod(models.TextChoices):
+    COINS = "coins", "Coins"
+    MANUAL = "manual", "Paid by hand"
+
+
+class StoreReturnLine(models.Model):
+    """One product of a return: what was asked, then what the Admin accepted.
+
+    Requests older than this table have no lines and mean the whole order.
+    """
+
+    request = models.ForeignKey(StoreReturnRequest, related_name="lines", on_delete=models.CASCADE)
+    line = models.ForeignKey(StoreOrderLine, related_name="return_lines", on_delete=models.PROTECT)
+    # 0 when the Admin added a product the buyer did not ask about.
+    requested_quantity = models.PositiveIntegerField()
+    # None until the request is approved; 0 when the Admin did not accept this product.
+    approved_quantity = models.PositiveIntegerField(null=True, blank=True)
+    # Blank until approved, and for orders that never took Farm stock.
+    disposition = models.CharField(
+        max_length=10, choices=StoreReturnDisposition.choices, blank=True
+    )
+    refund_method = models.CharField(max_length=10, choices=StoreRefundMethod.choices, blank=True)
+    refund_vnd = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        ordering = ["line__position", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["request", "line"], name="store_return_line_unique"),
+            models.CheckConstraint(
+                condition=Q(disposition__in=["", *StoreReturnDisposition.values]),
+                name="store_return_line_disposition_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(refund_method__in=["", *StoreRefundMethod.values]),
+                name="store_return_line_refund_method_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.request_id}:{self.line_id}"
 
 
 class StoreReturnImage(models.Model):
@@ -970,3 +1035,69 @@ class StoreGuestLookupSession(models.Model):
 
     def __str__(self):
         return f"{self.order_id}:{self.expires_at.isoformat()}"
+
+
+class CoinAccount(models.Model):
+    """An account's coins (xu). 1 coin pays 1 VND. Only ``commerce.coins`` writes it."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        primary_key=True,
+        related_name="coin_account",
+        on_delete=models.PROTECT,
+    )
+    balance = models.PositiveBigIntegerField(default=0)
+
+    def __str__(self):
+        return f"{self.user_id}:{self.balance}"
+
+
+class CoinTransactionKind(models.TextChoices):
+    RETURN_REFUND = "return_refund", "Return refund"
+    ORDER_PAYMENT = "order_payment", "Order payment"
+    ORDER_RELEASE = "order_release", "Order release"
+
+
+class CoinTransaction(models.Model):
+    """One change of an account's coins, always caused by an order. Never edited or deleted."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, related_name="coin_transactions", on_delete=models.PROTECT
+    )
+    kind = models.CharField(max_length=20, choices=CoinTransactionKind.choices)
+    # Positive when coins are added, negative when they are spent.
+    amount = models.BigIntegerField()
+    balance_after = models.PositiveBigIntegerField()
+    order = models.ForeignKey(
+        StoreOrder, related_name="coin_transactions", on_delete=models.PROTECT
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="+",
+        on_delete=models.SET_NULL,
+    )
+    idempotency_key = models.UUIDField(unique=True, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [models.Index(fields=["user", "-created_at"], name="store_coin_user_idx")]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(kind=CoinTransactionKind.ORDER_PAYMENT, amount__lt=0)
+                | Q(
+                    kind__in=[
+                        CoinTransactionKind.RETURN_REFUND,
+                        CoinTransactionKind.ORDER_RELEASE,
+                    ],
+                    amount__gt=0,
+                ),
+                name="store_coin_amount_sign",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.user_id}:{self.kind}:{self.amount}"
