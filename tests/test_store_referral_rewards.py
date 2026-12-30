@@ -11,7 +11,7 @@ from commerce.models import StoreOrder, StoreOrderLine, StoreOrderStatus
 from commerce.store_orders import deliver_store_order, record_store_payment
 from identity.models import AccountStatus, User
 from memberships.models import CSACoupon
-from referrals.models import PointTransaction
+from referrals.models import PointTransaction, StoreReferralReward
 from referrals.services import assign_referrer, point_balance
 from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import payment_settings as payment_settings
@@ -685,3 +685,18 @@ def test_threshold_uses_the_ordered_goods(
     complete(order, referral_pair[0])
 
     assert point_balance(referral_pair[0]) == want
+
+
+@pytest.mark.django_db
+def test_a_reward_taken_back_by_an_earlier_release_frees_its_milestone(
+    order_factory, referral_pair
+):
+    referrer = referral_pair[0]
+    first = order_factory()
+    complete(first, referrer)
+    StoreReferralReward.objects.filter(order=first).update(
+        active_milestone=None, revoked_at=timezone.now()
+    )
+    second = order_factory()
+    complete(second, referrer)
+    assert second.referral_reward.milestone == 100

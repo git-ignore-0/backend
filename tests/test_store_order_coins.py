@@ -15,6 +15,7 @@ from commerce.serializers import StoreRecordPaymentSerializer
 from commerce.store_lines_edit import edit_store_order_lines, preview_store_order_line_edit
 from commerce.store_returns import approve_store_return
 from identity.models import User
+from tests.admin_user_helpers import second_admin
 from tests.db_assertions import rejected_by_check
 from tests.test_store_orders import guest_payload, make_store_product
 from tests.test_store_orders import payment_settings as payment_settings
@@ -82,6 +83,12 @@ def pay_with(buyer, active_user, product, earlier):
         return StoreOrder.objects.get(pk=response.json()["data"]["id"])
 
     return place
+
+
+@pytest.fixture
+def approver():
+    """``admin`` is the buyer here, and nobody approves the return of their own order."""
+    return second_admin()
 
 
 def ledger(order):
@@ -321,12 +328,12 @@ def test_an_admin_cannot_record_coins_as_the_payment():
     ).is_valid()
 
 
-def test_returning_an_order_paid_in_coins_refunds_the_goods(pay_with, admin):
+def test_returning_an_order_paid_in_coins_refunds_the_goods(pay_with, admin, approver):
     order = deliver(start_delivery(prepared(pay_with(TOTAL), admin), admin), admin)
 
     order = approve_store_return(
         order_id=order.pk,
-        actor=admin,
+        actor=approver,
         idempotency_key=uuid.uuid4(),
         lines=[{"line_id": order.lines.get().pk, "quantity": 4, "disposition": "restock"}],
         expected_refund_vnd=400_000,
@@ -358,7 +365,7 @@ def test_editing_locks_the_order_without_its_buyer(pay_with, admin):
 
 
 def test_coins_go_round_from_a_return_to_the_next_order(
-    pay_with, buyer, active_user, admin, product
+    pay_with, buyer, active_user, admin, approver, product
 ):
     """Every step leaves the balance equal to its history."""
 
@@ -379,7 +386,7 @@ def test_coins_go_round_from_a_return_to_the_next_order(
 
     first = approve_store_return(
         order_id=first.pk,
-        actor=admin,
+        actor=approver,
         idempotency_key=uuid.uuid4(),
         lines=[{"line_id": first.lines.get().pk, "quantity": 2, "disposition": "restock"}],
         expected_refund_vnd=200_000,

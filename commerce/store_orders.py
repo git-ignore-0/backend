@@ -155,6 +155,10 @@ SOURCE_EXCLUDED_ACTIONS = {
 }
 # Money has reached the shop (and maybe gone back): such an order keeps its trail.
 PAID_PAYMENT_STATUSES = frozenset({StorePaymentStatus.RECEIVED, StorePaymentStatus.REFUNDED})
+# The goods left the shop, whether or not anyone has recorded their delivery yet.
+GOODS_SENT_STATUSES = frozenset(
+    {StoreOrderStatus.SHIPPING, StoreOrderStatus.DELIVERED, StoreOrderStatus.COMPLETED}
+)
 # Orders whose goods have not reached the buyer; past their delivery date they are late.
 OVERDUE_STATUSES = (
     StoreOrderStatus.PENDING_REVIEW,
@@ -271,6 +275,25 @@ def partially_returned(order):
     )
 
 
+def needs_another_admin(order, action, admin):
+    """An Admin who is the buyer may not hand coins or CSA points back to themselves.
+
+    A return always pays coins. Cancelling or deleting gives back what paid for the order, so
+    it is theirs to do only until the goods leave the shop.
+    """
+    if order.buyer_user_id is None or order.buyer_user_id != getattr(admin, "pk", None):
+        return False
+    if action == "approve_return":
+        return True
+    if action not in ("cancel", "delete") or order.status not in GOODS_SENT_STATUSES:
+        return False
+    if order.coins_used:
+        return True
+    # Lists load the lines up front.
+    lines = getattr(order, "payload_lines", None)
+    return any(line.quota_quantity for line in (order.lines.all() if lines is None else lines))
+
+
 def allowed_order_actions(order, *, admin, viewer=None):
     """What the viewer may do next, so clients never infer it from the status."""
     if not admin:
@@ -283,7 +306,11 @@ def allowed_order_actions(order, *, admin, viewer=None):
         ):
             actions.append("request_return")
         return actions
-    return [action for action in ADMIN_ORDER_ACTIONS if order_action_allowed(order, action)]
+    return [
+        action
+        for action in ADMIN_ORDER_ACTIONS
+        if order_action_allowed(order, action) and not needs_another_admin(order, action, viewer)
+    ]
 
 
 def store_order_payment_qr(order):
@@ -2172,6 +2199,8 @@ def cancel_store_order(
     _require_current_admin(actor)
     # A delivered order has its goods with the buyer; only its payment is left to confirm.
     _require_action(order, "cancel")
+    if needs_another_admin(order, "cancel", actor):
+        raise StoreOrderError("store_order_cancel_own")
     # The system moves no money: the Admin pays a received payment back and says so.
     refunded = order.payment_status == StorePaymentStatus.RECEIVED
     if _took_money(order) and not refund_confirmed:
@@ -2236,6 +2265,8 @@ def delete_store_order(*, order_id, actor, idempotency_key, contract_version=Non
         raise StoreOrderError("store_order_delete_paid")
     if StoreReturnRequest.objects.filter(order=order).exists():
         raise StoreOrderError("store_order_delete_returned")
+    if needs_another_admin(order, "delete", actor):
+        raise StoreOrderError("store_order_delete_own")
     now = timezone.now()
     fields = ["deleted_at", "deleted_by", "updated_at"]
     # An order cancelled earlier already gave its stock back.

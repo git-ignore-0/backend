@@ -1,6 +1,7 @@
 """Admin user and order data shared by list, summary and Dashboard tests."""
 
 from datetime import timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -8,7 +9,7 @@ from django.contrib.auth.models import Group
 from rest_framework.test import APIClient
 
 from commerce.models import StoreOrder
-from identity.models import User
+from identity.models import AccountStatus, User
 from memberships.models import Membership, MembershipPackage, MembershipPackagePriceOption
 
 USERS = "/api/v1/admin/users"
@@ -55,6 +56,21 @@ def member_row(as_of):
         )
 
     return create
+
+
+def admin_client(user):
+    """Signed in to the CMS as ``user``, who becomes an Admin."""
+    user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    client = APIClient()
+    client.force_authenticate(user, token=SimpleNamespace(scope="profile email content:manage"))
+    return client
+
+
+def second_admin():
+    """For what an Admin may not do on an order of their own."""
+    user = user_row(name="Second Admin", status=AccountStatus.ACTIVE)
+    user.groups.add(Group.objects.get_or_create(name="website_admin")[0])
+    return user
 
 
 def user_row(**fields):

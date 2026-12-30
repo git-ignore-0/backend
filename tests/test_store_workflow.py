@@ -11,6 +11,7 @@ from rest_framework.test import APIClient
 from commerce import store_orders as services
 from commerce.models import StoreOrder, StoreOrderAction, StoreStockMovement
 from commerce.sale_quantity import line_subtotal_vnd
+from tests.admin_user_helpers import second_admin
 from tests.test_store_orders import guest_payload
 from tests.test_store_orders import store_product as store_product
 from tests.test_store_orders import supported_area as supported_area
@@ -660,8 +661,10 @@ def test_cancel_returns_held_or_spent_quota_once(store_product, member, access_t
     spent = status != "preparing"
     assert MembershipCycleQuota.objects.get().remaining_units == (0 if spent else 4)
     key = uuid.uuid4()
-    cancel(order, member, key=key)
-    cancel(order, member, key=key)
+    # The member is an Admin here, who may not take their own points back once goods left.
+    actor = second_admin() if status == "shipping" else member
+    cancel(order, actor, key=key)
+    cancel(order, actor, key=key)
     assert MembershipCycleQuota.objects.get().remaining_units == 4
     assert MembershipUsageReversal.objects.count() == int(spent)
     assert stock(store_product) == 10

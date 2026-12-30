@@ -320,7 +320,8 @@ class StoreReferralReward(models.Model):
     reward_month = models.DateField(null=True, blank=True)
     skip_reason = models.CharField(max_length=40, blank=True)
     # The milestone while the reward stands; NULL frees it for a later order. MySQL has no
-    # partial unique index, and NULLs never collide.
+    # partial unique index, and NULLs never collide. Returns no longer take rewards back;
+    # only rows from an earlier release are revoked.
     active_milestone = models.PositiveSmallIntegerField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
     revocation_transaction = models.OneToOneField(

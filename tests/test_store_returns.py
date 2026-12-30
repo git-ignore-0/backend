@@ -39,7 +39,7 @@ from identity.models import AccountStatus
 from memberships import csa_rounds as service
 from memberships.models import MembershipCycleQuota
 from referrals.services import assign_referrer, ensure_referral_account, point_balance
-from tests.admin_user_helpers import user_row
+from tests.admin_user_helpers import admin_client, second_admin, user_row
 from tests.csa_helpers import prepare_csa_user
 from tests.db_assertions import rejected_by_check
 from tests.test_admin_store_order_creation import create_recorded, recorded_body
@@ -390,6 +390,11 @@ def asked(product, actor):
     return order
 
 
+def another_admin():
+    """The shared ``admin`` client signs in as ``actor``, who may not approve their own order."""
+    return admin_client(second_admin())
+
+
 def remaining(product):
     batch = product.farm_offers.get().stock_batches.get()
     return batch.quantity_units - consumed_by_batch([batch.pk]).get(batch.pk, 0)
@@ -406,7 +411,6 @@ def test_the_whole_order_becomes_returned_and_refunded(store_product, admin, act
     assert seen == {
         "refund_vnd": "90000",
         "refund_method": "coins",
-        "referral_points": 0,
         "lines": [
             {
                 "line_id": str(line.pk),
@@ -625,6 +629,35 @@ def test_the_admin_records_a_return_for_an_account(store_product, admin, actor):
     assert (row.requested_quantity, row.approved_quantity) == (0, 2)
 
 
+@pytest.mark.parametrize("requested", [True, False], ids=["requested", "recorded"])
+def test_an_admin_cannot_take_back_their_own_order(store_product, admin, actor, requested):
+    order = completed(store_product, actor)
+    StoreOrder.objects.filter(pk=order.pk).update(buyer_user=actor)
+    order.refresh_from_db()
+    if requested:
+        assert send(self_client(actor), order).status_code == 200
+    reason = {} if requested else {"reason": "Đổi ý"}
+
+    for client, allowed in ((admin, False), (another_admin(), True)):
+        shown = client.get(f"{ORDERS}/{order.pk}").json()["data"]["allowed_actions"]
+        listed = client.get(ORDERS).json()["data"][0]["allowed_actions"]
+        assert ("approve_return" in shown, "approve_return" in listed) == (allowed, allowed)
+        # Declining gives the Admin nothing, so it stays open to them.
+        assert ("reject_return" in shown) == requested
+
+    for response in (
+        preview(admin, order),
+        approve(admin, order, expected_refund_vnd="90000", **reason),
+    ):
+        assert (response.status_code, error_code(response)) == (409, "store_return_own_order")
+    order.refresh_from_db()
+    assert order.status == "completed"
+    assert not CoinTransaction.objects.exists()
+
+    assert approve(another_admin(), order, **reason).status_code == 200
+    assert coin_balance(actor) == 90_000
+
+
 def test_a_request_sent_meanwhile_is_not_overwritten(store_product, admin, actor):
     order = asked(store_product, actor)
     response = approve(admin, order, reason="Khách gọi báo")
@@ -670,7 +703,7 @@ def test_products_paid_with_points_pay_coins_at_the_sale_price(
         assert act(admin, {"id": str(order.pk)}, step).status_code == 200
     spent = MembershipCycleQuota.objects.get().remaining_units
     assert send(self_client(actor), order).status_code == 200
-    assert approve(admin, order, "discard").status_code == 200
+    assert approve(another_admin(), order, "discard").status_code == 200
     order.refresh_from_db()
     assert (order.status, order.payment_status) == ("returned", "not_required")
     line = order.lines.get()
@@ -689,7 +722,7 @@ def test_a_csa_round_order_pays_coins_and_keeps_its_points_spent(context, admin)
         assert act(admin, {"id": str(order.pk)}, step).status_code == 200
     quota = MembershipCycleQuota.objects.get(cycle__membership=context[2])
     assert send(self_client(context[0]), order).status_code == 200
-    assert approve(admin, order, "discard").status_code == 200
+    assert approve(another_admin(), order, "discard").status_code == 200
     spent = quota.remaining_units
     quota.refresh_from_db()
     assert quota.remaining_units == spent
@@ -699,9 +732,9 @@ def test_a_csa_round_order_pays_coins_and_keeps_its_points_spent(context, admin)
     assert coin_balance(context[0]) == goods > 0
 
 
-@pytest.mark.parametrize("quantity,left", [(1, 100), (2, 0)], ids=["part", "whole"])
-def test_the_referral_reward_goes_only_with_the_whole_order(
-    store_product, admin, actor, settings, payment_settings, quantity, left
+@pytest.mark.parametrize("quantity", [1, 2], ids=["part", "whole"])
+def test_a_return_keeps_the_referral_reward(
+    store_product, admin, actor, settings, payment_settings, quantity
 ):
     settings.STORE_REFERRAL_REWARDS_ENABLED = True
     referrer = user_row(name="Referrer", status=AccountStatus.ACTIVE)
@@ -724,10 +757,8 @@ def test_the_referral_reward_goes_only_with_the_whole_order(
     assert point_balance(referrer) == 100
     assert send(self_client(buyer), order).status_code == 200
     lines = [(order.lines.get(), quantity)]
-    seen = preview(admin, order, lines).json()["data"]
-    assert seen["referral_points"] == 100 - left
     assert approve(admin, order, lines=lines).status_code == 200
-    assert point_balance(referrer) == left
+    assert point_balance(referrer) == 100
 
 
 def test_a_broken_picture_leaves_no_files_behind(store_product, actor, settings):

@@ -35,6 +35,7 @@ from commerce.store_orders import (
     _record_action,
     _require_action,
     _require_current_admin,
+    needs_another_admin,
     request_fingerprint,
     require_order_contract,
     return_window_open,
@@ -43,8 +44,6 @@ from content.serializers import media_payload
 from content.services import discard_media_files, store_media_image
 from farms.models import FarmStockWriteOff, FarmStockWriteOffKind
 from farms.stock import OPEN_STOCK_BATCH_STATUSES, stock_batch_status
-from referrals.models import StoreReferralReward
-from referrals.store_rewards import lock_store_referral_referrer, revoke_store_referral_reward
 
 
 def _digest(upload):
@@ -217,28 +216,26 @@ def _return_plan(order, lines):
     return _ReturnPlan(planned, full=quantities == _whole_order(order_lines))
 
 
+def _require_approval(order, admin):
+    if needs_another_admin(order, "approve_return", admin):
+        raise StoreOrderError("store_return_own_order")
+    _require_action(order, "approve_return")
+
+
 def _refund_method(order):
     """An account gets coins; a buyer without one is paid back by hand."""
     return StoreRefundMethod.COINS if order.buyer_user_id else StoreRefundMethod.MANUAL
 
 
-def preview_store_return(*, order_id, lines, contract_version=None):
+def preview_store_return(*, order_id, actor, lines, contract_version=None):
     """What approving these products would give back. Reads only."""
     order = StoreOrder.objects.select_related("return_request").get(pk=order_id)
     require_order_contract(order, contract_version)
-    _require_action(order, "approve_return")
+    _require_approval(order, actor)
     plan = _return_plan(order, lines)
-    reward = (
-        StoreReferralReward.objects.select_related("point_transaction")
-        .filter(order=order, point_transaction__isnull=False, revoked_at__isnull=True)
-        .first()
-        if plan.full
-        else None
-    )
     return {
         "refund_vnd": str(plan.refund_vnd),
         "refund_method": _refund_method(order),
-        "referral_points": reward.point_transaction.amount if reward else 0,
         "lines": [
             {
                 "line_id": str(line.line_id),
@@ -323,7 +320,10 @@ def approve_store_return(
     refund_confirmed=False,
     contract_version=None,
 ):
-    """Accept a return: goods, coins, referral reward and status move together."""
+    """Accept a return: goods, coins and status move together.
+
+    A referral reward stays: the order did complete, and the referrer did nothing wrong.
+    """
     order = StoreOrder.objects.select_for_update().get(pk=order_id)
     require_order_contract(order, contract_version)
     dispositions = {item["line_id"]: item.get("disposition", "") for item in lines}
@@ -340,14 +340,13 @@ def approve_store_return(
     )
     if _action_replay(order, "approve_return", idempotency_key, fingerprint):
         return order
-    lock_store_referral_referrer(order)
     _lock_order_products(order)
     # Both accounts are locked before the stock, in the order checkout uses: coins and actors
     # are written below, and a CSA purchase holds its buyer exclusively.
     _lock_checkout_identity(order.buyer_user, actor=actor)
     _lock_order_stock_sources(list(_order_stock_allocations(order)))
     _require_current_admin(actor)
-    _require_action(order, "approve_return")
+    _require_approval(order, actor)
     record = StoreReturnRequest.objects.filter(order=order).first()
     asked_by_buyer = record is not None
     if record is None:
@@ -373,7 +372,6 @@ def approve_store_return(
     record.save()
     _record_lines(record, order, plan, dispositions, method, asked_by_buyer=asked_by_buyer)
     if plan.full:
-        revoke_store_referral_reward(order=order, actor=actor)
         order.status = StoreOrderStatus.RETURNED
         if refund_vnd and order.payment_status == StorePaymentStatus.RECEIVED:
             order.payment_status = StorePaymentStatus.REFUNDED

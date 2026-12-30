@@ -161,7 +161,10 @@ def store_error(error):
         "store_order_delete_rewarded",
         "store_order_delete_paid",
         "store_order_delete_returned",
+        "store_order_delete_own",
+        "store_order_cancel_own",
         "store_return_exists",
+        "store_return_own_order",
         "store_return_refund_changed",
         "store_return_restock_closed_batch",
         "store_return_window_closed",
@@ -1115,6 +1118,7 @@ class AdminStoreOrderReturnPreviewView(StoreAPIView):
         try:
             data = preview_store_return(
                 order_id=order_id,
+                actor=request.user,
                 contract_version=commerce_contract(request),
                 **serializer.validated_data,
             )
